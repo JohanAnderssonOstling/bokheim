@@ -100,7 +100,7 @@
 		-Server
 	}
 
-	@metadata_api path /health /v4/books /v3/works /v2/audiobooks/audible
+	@metadata_api path /health /v4/books /v3/works /v2/audiobooks/audible /v3/covers/*
 	handle @metadata_api {
 		import bokheim_protobuf_compression
 		reverse_proxy 127.0.0.1:8091
