@@ -1,9 +1,9 @@
 {
   "rust_version": "stable",
   "dependencies": {
-    "GPUI-Fork": "e2b024b69568c9677859a0e0da0c4e204fb29e89",
-    "HtmlEngine": "8b367a012c97f01eb45da923c8c489861046cd07",
-    "HtmlViewCore": "4de93bd0260f8fccc05cc997efae8e0352d626d3"
+    "GPUI-Fork": "b940b72a0187c6844202bbc8fae8e60c9ef4129a",
+    "HtmlEngine": "5b4cd478b3108e9aa4595b9dce7eed447b628212",
+    "HtmlViewCore": "3a7df8eb48472c35038a679eba29afc631860a97"
   },
   "update": {
     "public_key_hex": "f9e4a3504b65243b84d497bc3b0434793803c794c0db129701ea563d0a51efa3",
