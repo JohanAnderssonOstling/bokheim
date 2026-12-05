@@ -84,9 +84,12 @@ def upgrade(source, output):
     report = {'source': str(source), 'base': base, 'output': str(output), 'tables': {}}
     byte_change = 0
     for table, field in COLUMNS.items():
-        info = c.execute(f'PRAGMA base.table_info({quoted(table)})').fetchall()
+        base_info = c.execute(f'PRAGMA base.table_info({quoted(table)})').fetchall()
+        info = c.execute(f'PRAGMA main.table_info({quoted("delta_" + table)})').fetchall()
         if not info:
-            raise ValueError(f'Missing expected base table: {table}')
+            raise ValueError(f'Missing expected overlay table: {table}')
+        if not base_info and table not in ('answer_classification', 'answer_provider'):
+            raise ValueError(f'Missing required base table: {table}')
         names = [row[1] for row in info]
         keys = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
         if not keys or field not in names:
@@ -96,6 +99,8 @@ def upgrade(source, output):
         placeholders = ','.join('?' for _ in keys)
         changed = 0
         for database, actual in [('main', 'delta_' + table), ('base', table)]:
+            if database == 'base' and not base_info:
+                continue
             last = None
             while True:
                 where = f'instr(CAST(t.{quoted(field)} AS TEXT),\'"method"\')>0'
