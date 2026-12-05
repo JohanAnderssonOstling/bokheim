@@ -5797,6 +5797,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "library-cloud-upgrade"
+version = "0.1.0"
+dependencies = [
+ "library-replica",
+ "serde_json",
+ "sync-common",
+]
+
+[[package]]
 name = "library-database"
 version = "0.1.0"
 dependencies = [

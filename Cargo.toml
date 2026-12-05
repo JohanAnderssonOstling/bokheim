@@ -20,6 +20,7 @@ members = [
     "client/library-backend/crates/library-database",
     "client/library-backend/crates/library-annotation-export",
     "client/library-backend/crates/library-replica",
+    "client/library-backend/crates/library-cloud-upgrade",
     "client/library-management/crates/registry",
     "client/library-backend/crates/thumbnail",
     "client/preferences",
