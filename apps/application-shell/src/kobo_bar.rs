@@ -1,8 +1,12 @@
 //! Kobo device chrome sits above the browser, independently of browser routes.
+use ui_components::{normal_button, content_button};
+use gpui::div;
 use ui_text::text;
 
 mod battery;
+mod brightness;
 mod wifi;
+use brightness::BrightnessControls;
 use gpui::prelude::*;
 use gpui::{Context, Div, Entity, Render, Stateful, Window, px, rems};
 use gpui_component::{Disableable, Icon, switch::Switch};
@@ -14,13 +18,13 @@ use wifi::WifiPanel;
 const DEVICE_BAR_SIZE_REM: f32 = 2.0;
 
 fn device_button(id: &'static str, label: impl Into<gpui::SharedString>, icon: impl Into<Icon>) -> Button {
-    components::base_button(id).icon(icon).tooltip(label).ghost().no_fill().border_0().size(rems(DEVICE_BAR_SIZE_REM)).px_0()
+    normal_button(id).icon(icon).tooltip(label).size(rems(DEVICE_BAR_SIZE_REM)).px_0()
 }
 
 pub(super) struct KoboDeviceBar {
     panel: Entity<WifiPanel>,
     bluetooth: Entity<BluetoothPanel>,
-    brightness: Entity<reader_ui::BrightnessControls>,
+    brightness: Entity<BrightnessControls>,
     battery: Entity<battery::BatteryPanel>,
     services: browser_ui::AppServices,
     auto_rotate: bool,
@@ -30,7 +34,7 @@ pub(super) struct KoboDeviceBar {
 }
 impl KoboDeviceBar {
     pub(super) fn new(services: browser_ui::AppServices, auto_rotate: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let brightness = cx.new(|cx| reader_ui::BrightnessControls::new(window, cx));
+        let brightness = cx.new(|cx| BrightnessControls::new(window, cx));
         let battery = cx.new(|cx| battery::BatteryPanel::new(cx));
         cx.observe(&battery, |_, _, cx| cx.notify()).detach();
         let panel = cx.new(|cx| WifiPanel::new(window, cx));
@@ -111,7 +115,7 @@ impl KoboDeviceBar {
         let bluetooth_state = bluetooth.read(cx).status.clone();
         let bluetooth_icon = if bluetooth_state.powered { "icons/bluetooth.svg" } else { "icons/bluetooth-off.svg" };
         let bluetooth_label = if bluetooth_state.available { if bluetooth_state.powered { text!(device::bluetooth_on) } else { text!(device::bluetooth_off) } } else { text!(device::bluetooth_unavailable) };
-        gpui::div()
+        div()
             .id("kobo-device-topbar")
             .flex_none()
             .flex()
@@ -138,43 +142,41 @@ impl KoboDeviceBar {
                             .child(components::kobo::panel_header(text!(device::power)).child(components::kobo::panel_close()))
                             .when(self.power_confirmation.is_none(), |panel| {
                                 panel
-                                    .child(components::base_button("kobo-sleep").label(text!(common::sleep)).ghost().no_fill().w_full().justify_start().min_h(px(52.0)).on_click(cx.listener(|bar, _, _, cx| {
+                                    .child(normal_button("kobo-sleep").label(text!(common::sleep)).w_full().justify_start().min_h(px(52.0)).on_click(cx.listener(|bar, _, _, cx| {
                                         bar.power_menu_open = false;
                                         cx.notify();
                                         gpui_kobo::request_sleep();
                                     })))
-                                    .child(components::base_button("kobo-return").label(text!(device::return_to_kobo)).ghost().no_fill().w_full().justify_start().min_h(px(52.0)).on_click(|_, _, cx| cx.quit()))
-                                    .child(components::base_button("kobo-poweroff").label(text!(device::power_off)).ghost().no_fill().w_full().justify_start().min_h(px(52.0)).on_click(cx.listener(|bar, _, _, cx| {
+                                    .child(normal_button("kobo-return").label(text!(device::return_to_kobo)).w_full().justify_start().min_h(px(52.0)).on_click(|_, _, cx| cx.quit()))
+                                    .child(normal_button("kobo-poweroff").label(text!(device::power_off)).w_full().justify_start().min_h(px(52.0)).on_click(cx.listener(|bar, _, _, cx| {
                                         bar.power_confirmation = Some("poweroff");
                                         cx.notify();
                                     })))
-                                    .child(components::base_button("kobo-restart").label(text!(common::restart)).ghost().no_fill().w_full().justify_start().min_h(px(52.0)).on_click(cx.listener(|bar, _, _, cx| {
+                                    .child(normal_button("kobo-restart").label(text!(common::restart)).w_full().justify_start().min_h(px(52.0)).on_click(cx.listener(|bar, _, _, cx| {
                                         bar.power_confirmation = Some("reboot");
                                         cx.notify();
                                     })))
                             })
                             .when_some(self.power_confirmation, |panel, action| {
                                 panel.child(if action == "reboot" { text!(common::restart) } else { text!(device::power_off) }).child(
-                                    gpui::div()
+                                    div()
                                         .flex()
                                         .justify_end()
                                         .gap(px(12.0))
-                                        .child(components::base_button("kobo-power-cancel").label(text!(common::cancel)).ghost().no_fill().on_click(cx.listener(|bar, _, _, cx| {
+                                        .child(normal_button("kobo-power-cancel").label(text!(common::cancel)).on_click(cx.listener(|bar, _, _, cx| {
                                             bar.power_confirmation = None;
                                             cx.notify();
                                         })))
                                         .child(
-                                            components::base_button("kobo-power-confirm")
-                                                .label(if action == "reboot" { text!(common::restart) } else { text!(device::power_off) })
-                                                .on_click(cx.listener(move |bar, _, _, cx| bar.exit_kobo(action, cx))),
+                                            normal_button("kobo-power-confirm").label(if action == "reboot" { text!(common::restart) } else { text!(device::power_off) }).on_click(cx.listener(move |bar, _, _, cx| bar.exit_kobo(action, cx))),
                                         ),
                                 )
                             })
                             .children(self.power_error.clone()),
                     ),
             )
-            .when(!compact, |bar| bar.child(gpui::div().flex_1()))
-            .when(has_frontlight, |bar| bar.child(reader_ui::brightness_popover(self.brightness.clone(), None, window).trigger(device_button("kobo-brightness-button", text!(common::brightness), gpui_component::IconName::Sun))))
+            .when(!compact, |bar| bar.child(div().flex_1()))
+            .when(has_frontlight, |bar| bar.child(brightness::popover(self.brightness.clone()).trigger(device_button("kobo-brightness-button", text!(common::brightness), gpui_component::IconName::Sun))))
             .when(has_gyroscope, |bar| {
                 bar.child(device_button("kobo-auto-rotate-button", rotate_label, Icon::empty().path(rotate_icon)).on_click(cx.listener(move |bar, _, _, cx| {
                     bar.auto_rotate = !bar.auto_rotate;
@@ -341,24 +343,22 @@ impl Render for BluetoothPanel {
                 .child(components::kobo::panel_close()),
         );
         if !self.status.available {
-            panel = panel.child(gpui::div().text_color(theme.text_muted).child(text!(device::bluetooth_unavailable)));
+            panel = panel.child(div().text_color(theme.text_muted).child(text!(device::bluetooth_unavailable)));
         } else if enabled {
             if self.status.devices.is_empty() && !scanning {
-                panel = panel.child(gpui::div().text_color(theme.text_muted).child(text!(device::no_devices_found_press_refresh_to_search)));
+                panel = panel.child(div().text_color(theme.text_muted).child(text!(device::no_devices_found_press_refresh_to_search)));
             }
             for (index, device) in self.status.devices.iter().enumerate() {
                 let address = device.address.clone();
                 let connected = device.connected;
                 let connecting = self.operation.as_ref() == Some(&BluetoothOperation::Connect(address.clone()));
                 panel = panel.child(
-                    components::base_button(format!("bluetooth-device-{index}"))
-                        .ghost()
-                        .no_fill()
+                    content_button(format!("bluetooth-device-{index}"))
                         .w_full()
                         .justify_start()
                         .min_h(px(52.0))
                         .when(connected, |button| button.icon(Icon::empty().path("icons/check.svg")))
-                        .child(gpui::div().flex_1().min_w_0().truncate().child(device.name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(device.name.clone()))
                         .children(connecting.then_some(text!(device::connecting)))
                         .disabled(busy && !connecting)
                         .on_click(cx.listener(move |panel, _, _, cx| {
@@ -369,7 +369,7 @@ impl Render for BluetoothPanel {
                 );
             }
         }
-        panel = panel.child(gpui::div().min_h(px(24.0)).text_color(theme.text_muted).children(self.error.clone().or_else(|| scanning.then(|| text!(device::searching).to_owned()))));
+        panel = panel.child(div().min_h(px(24.0)).text_color(theme.text_muted).children(self.error.clone().or_else(|| scanning.then(|| text!(device::searching).to_owned()))));
         panel
     }
 }

@@ -1,11 +1,12 @@
 use crate::PerformanceTrace;
-use crate::api::{SyncCredentials, encoded_request, send};
+use crate::api::{encoded_request, send};
 use crate::state::SyncRequestError;
+use content_address::BookId;
+use sync_common::LibraryId;
 use sync_common::api::assets::{
-    BlobManifestEntry, BlobManifestRequest, BlobManifestResponse, ThumbnailBatchDownloadRequest, ThumbnailBatchDownloadResponse, ThumbnailBatchEntry, ThumbnailBatchUploadRequest, ThumbnailPresenceRequest, ThumbnailPresenceResponse,
-    validate_blob_manifest_response,
+    BlobManifestEntry, BlobManifestRequest, BlobManifestResponse, PlaybackGrant, ThumbnailBatchDownloadRequest, ThumbnailBatchDownloadResponse, ThumbnailBatchEntry, ThumbnailBatchUploadRequest, ThumbnailPresenceRequest,
+    ThumbnailPresenceResponse, validate_blob_manifest_response,
 };
-use sync_common::{BookId, LibraryId};
 use url::{ParseError, Url};
 
 /// HTTP and wire-format failures during asset transfers.
@@ -64,16 +65,30 @@ pub fn blob_endpoint(server_url: &Url, library_id: &LibraryId, book_id: &BookId)
     server_url.join(&format!("api/libraries/{library_id}/blobs/{book_id}"))
 }
 
+/// Playback authorization uses a bodyless POST and a small typed response.
+pub async fn request_playback_grant(client: &reqwest::Client, server_url: &Url, access_token: &str, library_id: &LibraryId, book_id: &BookId) -> Result<PlaybackGrant, AssetResponseError> {
+    let mut endpoint = blob_endpoint(server_url, library_id, book_id).map_err(AssetResponseError::Url)?;
+    endpoint.set_path(&format!("{}/playback", endpoint.path()));
+    let response = client.post(endpoint).bearer_auth(access_token).header(reqwest::header::ACCEPT, sync_common::http::MEDIA_TYPE).send().await.map_err(AssetResponseError::Retryable)?;
+    let response = validate_streaming_asset_response(response)?;
+    if !response.status().is_success() {
+        return Err(AssetResponseError::Wire(sync_common::http::invalid("playback grant request did not succeed")));
+    }
+    let max_bytes = 16 * 1024;
+    let bytes = crate::body::read(response, max_bytes).await.map_err(AssetResponseError::from)?;
+    sync_common::http::decode(&bytes, max_bytes).map_err(AssetResponseError::Wire)
+}
+
 pub fn thumbnail_batch_endpoint(server_url: &Url, library_id: &LibraryId) -> Result<Url, ParseError> {
     server_url.join(&format!("api/libraries/{library_id}/thumbnail-batch"))
 }
-pub async fn thumbnail_presence(client: &reqwest::Client, credentials: &SyncCredentials, library_id: &LibraryId, book_ids: Vec<BookId>) -> Result<ThumbnailPresenceResponse, SyncRequestError> {
-    send(client.post(credentials.server_url().join(&format!("api/libraries/{library_id}/thumbnails/presence"))?).bearer_auth(credentials.access_token()), &ThumbnailPresenceRequest { book_ids }).await
+pub async fn thumbnail_presence(client: &reqwest::Client, server_url: &Url, access_token: &str, library_id: &LibraryId, book_ids: Vec<BookId>) -> Result<ThumbnailPresenceResponse, SyncRequestError> {
+    send(client.post(server_url.join(&format!("api/libraries/{library_id}/thumbnails/presence"))?).bearer_auth(access_token), &ThumbnailPresenceRequest { book_ids }).await
 }
 
-pub async fn negotiate_blobs(client: &reqwest::Client, credentials: &SyncCredentials, library_id: &LibraryId, blobs: Vec<BlobManifestEntry>) -> Result<BlobManifestResponse, SyncRequestError> {
+pub async fn negotiate_blobs(client: &reqwest::Client, server_url: &Url, access_token: &str, library_id: &LibraryId, blobs: Vec<BlobManifestEntry>) -> Result<BlobManifestResponse, SyncRequestError> {
     let request = BlobManifestRequest { blobs };
-    let response: BlobManifestResponse = send(client.post(credentials.server_url().join(&format!("api/libraries/{library_id}/blobs/negotiate"))?).bearer_auth(credentials.access_token()), &request).await?;
+    let response: BlobManifestResponse = send(client.post(server_url.join(&format!("api/libraries/{library_id}/blobs/negotiate"))?).bearer_auth(access_token), &request).await?;
     validate_blob_manifest_response(&request, &response).map_err(SyncRequestError::InvalidManifest)?;
     Ok(response)
 }
@@ -155,7 +170,7 @@ mod tests {
         let origin = Url::parse("data:text/plain,invalid-origin").unwrap();
         let library = LibraryId::from_u128(1);
         let hash = BookId::from_bytes([0xab; 32]);
-        let upload = upload_book_stream_with_checksum(&client, &origin, "test-token", &library, &hash, hash.content_hash(), 1, reqwest::Body::from("x")).await;
+        let upload = upload_book_stream_with_checksum(&client, &origin, "test-token", &library, &hash, Some(content_address::ContentHash::from_bytes([1; 32])), 1, reqwest::Body::from("x")).await;
         assert!(matches!(upload, Err(AssetResponseError::Url(_))));
         let upload = upload_thumbnail_batch(&client, &origin, "test-token", &library, Vec::new()).await;
         assert!(matches!(upload, Err(AssetResponseError::Url(_))));

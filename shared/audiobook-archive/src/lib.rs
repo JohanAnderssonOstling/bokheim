@@ -19,21 +19,12 @@ pub const MAX_NFO_BYTES: u64 = 256 * 1024;
 pub const MAX_CUE_BYTES: u64 = 256 * 1024;
 pub const MAX_COVER_BYTES: u64 = 20 * 1024 * 1024;
 
+/// A track or sidecar's logical archive name and local source path.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Track {
+pub struct SourceFile {
     pub name: String,
     pub path: PathBuf,
 }
-
-/// A single metadata sidecar at the root of an audiobook folder.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Nfo {
-    pub name: String,
-    pub path: PathBuf,
-}
-
-pub type Cue = Nfo;
-pub type Cover = Nfo;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArchivedTrack {
@@ -133,28 +124,28 @@ pub fn archive_hash<R: Read + Seek>(mut reader: R) -> io::Result<blake3::Hash> {
 
 /// Writes an ordinary ZIP with uncompressed MP3 entries. Stored entries can
 /// be served directly by byte range without decoding the archive on the server.
-pub fn write_archive<W: Write + Seek>(writer: W, tracks: &[Track]) -> io::Result<W> {
+pub fn write_archive<W: Write + Seek>(writer: W, tracks: &[SourceFile]) -> io::Result<W> {
     write_archive_with_sidecars(writer, tracks, None, None, None)
 }
 
-pub fn write_archive_with_sidecars<W: Write + Seek>(writer: W, tracks: &[Track], nfo: Option<&Nfo>, cue: Option<&Cue>, cover: Option<&Cover>) -> io::Result<W> {
+pub fn write_archive_with_sidecars<W: Write + Seek>(writer: W, tracks: &[SourceFile], nfo: Option<&SourceFile>, cue: Option<&SourceFile>, cover: Option<&SourceFile>) -> io::Result<W> {
     write_archive_with_formats(writer, tracks, nfo, cue, cover, &[])
 }
 
 /// Rebuild a materialized archive with its original entry order and platform metadata.
-pub fn write_archive_with_formats<W: Write + Seek>(writer: W, tracks: &[Track], nfo: Option<&Nfo>, cue: Option<&Cue>, cover: Option<&Cover>, formats: &[EntryFormat]) -> io::Result<W> {
+pub fn write_archive_with_formats<W: Write + Seek>(writer: W, tracks: &[SourceFile], nfo: Option<&SourceFile>, cue: Option<&SourceFile>, cover: Option<&SourceFile>, formats: &[EntryFormat]) -> io::Result<W> {
     write_archive_with_formats_and_reader(writer, tracks, nfo, cue, cover, formats, |path| File::open(path))
 }
 
 /// Use an instrumented or storage-specific reader for each archive member.
 pub fn write_archive_with_formats_and_reader<W: Write + Seek, R: Read>(
-    writer: W, tracks: &[Track], nfo: Option<&Nfo>, cue: Option<&Cue>, cover: Option<&Cover>, formats: &[EntryFormat], mut open: impl FnMut(&Path) -> io::Result<R>,
+    writer: W, tracks: &[SourceFile], nfo: Option<&SourceFile>, cue: Option<&SourceFile>, cover: Option<&SourceFile>, formats: &[EntryFormat], mut open: impl FnMut(&Path) -> io::Result<R>,
 ) -> io::Result<W> {
     let entries = archive_entries(tracks, nfo, cue, cover, formats)?;
     let mut zip = ZipWriter::new(writer);
-    for (name, path, maximum) in entries {
-        zip.start_file(name, entry_options(name, formats)?).map_err(io::Error::other)?;
-        let mut file = io::BufReader::with_capacity(64 * 1024, open(path)?);
+    for (source, maximum) in entries {
+        zip.start_file(&source.name, entry_options(&source.name, formats)?).map_err(io::Error::other)?;
+        let mut file = io::BufReader::with_capacity(64 * 1024, open(&source.path)?);
         if let Some(maximum) = maximum {
             if io::copy(&mut file.take(maximum + 1), &mut zip)? > maximum {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "audiobook sidecar changed while archiving"));
@@ -170,7 +161,7 @@ fn entry_options(name: &str, formats: &[EntryFormat]) -> io::Result<SimpleFileOp
     formats.iter().find(|format| format.name == name).map_or_else(|| Ok(SimpleFileOptions::default().compression_method(CompressionMethod::Stored)), EntryFormat::options)
 }
 
-fn archive_entries<'a>(tracks: &'a [Track], nfo: Option<&'a Nfo>, cue: Option<&'a Cue>, cover: Option<&'a Cover>, formats: &[EntryFormat]) -> io::Result<Vec<(&'a String, &'a PathBuf, Option<u64>)>> {
+fn archive_entries<'a>(tracks: &'a [SourceFile], nfo: Option<&'a SourceFile>, cue: Option<&'a SourceFile>, cover: Option<&'a SourceFile>, formats: &[EntryFormat]) -> io::Result<Vec<(&'a SourceFile, Option<u64>)>> {
     if tracks.is_empty() || tracks.len() > MAX_TRACKS {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "audiobook has no MP3 tracks"));
     }
@@ -180,17 +171,17 @@ fn archive_entries<'a>(tracks: &'a [Track], nfo: Option<&'a Nfo>, cue: Option<&'
         if !valid_entry_name(&track.name) || !names.insert(track.name.to_lowercase()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid or duplicate audiobook track name"));
         }
-        entries.push((&track.name, &track.path, None));
+        entries.push((track, None));
     }
     for (sidecar, maximum, kind) in [(nfo, MAX_NFO_BYTES, SidecarKind::Nfo), (cue, MAX_CUE_BYTES, SidecarKind::Cue), (cover, MAX_COVER_BYTES, SidecarKind::Cover)] {
         if let Some(sidecar) = sidecar {
             if sidecar_kind(&sidecar.name) != Some(kind) || !names.insert(sidecar.name.to_lowercase()) || fs::metadata(&sidecar.path)?.len() > maximum {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid or oversized audiobook sidecar"));
             }
-            entries.push((&sidecar.name, &sidecar.path, Some(maximum)));
+            entries.push((sidecar, Some(maximum)));
         }
     }
-    entries.sort_by_key(|(name, _, maximum)| (maximum.is_some(), formats.iter().position(|format| &format.name == *name).unwrap_or(formats.len())));
+    entries.sort_by_key(|(source, maximum)| (maximum.is_some(), formats.iter().position(|format| format.name == source.name).unwrap_or(formats.len())));
     Ok(entries)
 }
 
@@ -249,10 +240,10 @@ fn manifest_hash(entries: &[ContentEntry]) -> blake3::Hash {
 
 /// Hash each original member once. CRC calculation and archive byte hashing
 /// belong to transfer preparation, not filesystem discovery.
-pub fn folder_content_with_reader<R: Read>(tracks: &[Track], nfo: Option<&Nfo>, cue: Option<&Cue>, cover: Option<&Cover>, formats: &[EntryFormat], mut open: impl FnMut(&Path) -> io::Result<R>) -> io::Result<ContentManifest> {
+pub fn folder_content_with_reader<R: Read>(tracks: &[SourceFile], nfo: Option<&SourceFile>, cue: Option<&SourceFile>, cover: Option<&SourceFile>, formats: &[EntryFormat], mut open: impl FnMut(&Path) -> io::Result<R>) -> io::Result<ContentManifest> {
     let entries = archive_entries(tracks, nfo, cue, cover, formats)?;
     let mut buffer = vec![0; 64 * 1024];
-    let entries = entries.into_iter().map(|(name, path, maximum)| hash_member(name, open(path)?, maximum, &mut buffer)).collect::<io::Result<Vec<_>>>()?;
+    let entries = entries.into_iter().map(|(source, maximum)| hash_member(&source.name, open(&source.path)?, maximum, &mut buffer)).collect::<io::Result<Vec<_>>>()?;
     let checksum = manifest_hash(&entries);
     let (tracks, archive_size) = stored_layout(&entries, formats)?;
     Ok(ContentManifest { checksum, tracks, archive_size })
@@ -501,23 +492,6 @@ fn sidecar_limit(kind: SidecarKind) -> u64 {
         SidecarKind::Cue => MAX_CUE_BYTES,
         SidecarKind::Cover => MAX_COVER_BYTES,
     }
-}
-
-pub fn archived_cover<R: Read + Seek>(reader: R) -> io::Result<Option<Vec<u8>>> {
-    let mut archive = ZipArchive::new(reader).map_err(io::Error::other)?;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(io::Error::other)?;
-        if sidecar_kind(entry.name()) != Some(SidecarKind::Cover) {
-            continue;
-        }
-        if entry.size() > MAX_COVER_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized audiobook cover"));
-        }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        return Ok(Some(bytes));
-    }
-    Ok(None)
 }
 
 fn valid_entry_name(name: &str) -> bool {

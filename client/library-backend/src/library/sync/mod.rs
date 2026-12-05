@@ -1,62 +1,69 @@
 //! Synchronization status, remote registration, and refresh requests.
 
 use super::{LibraryHandle, LibraryResources};
-use crate::{BackendError, LibrarySyncState, LibrarySyncStatus};
+use crate::executor::BackendFuture;
+use crate::{LibraryError, LibrarySyncState, LibrarySyncStatus};
+use futures_util::TryFutureExt;
 use std::sync::atomic::Ordering;
 
 mod policy;
 
 impl LibraryHandle {
-    pub async fn sync_status(&self, signed_in: bool, remote_present: Option<bool>) -> Result<crate::LibrarySyncStatus, BackendError> {
+    /// Apply ownership only after management commits its registry transition.
+    pub fn set_account_owner(&self, owner: Option<String>) {
+        self.owner.resources.account.set_owner(owner);
+    }
+
+    pub async fn sync_status(&self, signed_in: bool, remote_present: Option<bool>) -> Result<crate::LibrarySyncStatus, LibraryError> {
         let library = &self.owner.resources;
         library.sync_status(signed_in, remote_present).await
     }
 
+    pub fn initialize_background(&self) {
+        let mut background = self.owner.background.lock().expect("library background task");
+        if background.is_none() && !self.is_closed() {
+            *background = Some(crate::executor::spawn(self.owner.resources.clone().background()));
+        }
+    }
+
     pub fn request_remote_refresh(&self) {
         if !self.is_closed() {
-            self.owner.resources.events.sync.request_remote_refresh();
+            self.owner.resources.request_sync(true, []);
         }
     }
 
     pub fn refresh_catalog(&self) {
         if !self.is_closed() {
-            self.owner.resources.events.refresh_contents();
+            self.owner.resources.events.contents_changed();
         }
     }
 
     /// Durable confirmation used by management to resume registration after restart.
-    pub async fn remote_registration_identity(&self) -> Result<Option<String>, BackendError> {
-        let database = self.database();
-        Ok(database.server_library_created().await?)
+    pub fn remote_registration_identity(&self) -> impl BackendFuture<Result<Option<String>, LibraryError>> + use<> {
+        self.database().local(move |database| database.server_library_created()).map_err(LibraryError::from)
     }
 
-    /// Management has created or discovered this library for the captured account.
-    /// Wake remote work only after the confirmation is durably recorded.
-    pub async fn mark_remote_registered(&self, identity: String) -> Result<(), BackendError> {
-        self.run_io(async {
-            let library = &self.owner.resources;
-            let account = library.account.require_session().await.map_err(BackendError::operation)?;
-            if account.identity() != identity {
-                return Err(BackendError::message("account changed during library registration"));
-            }
-            library.sync.bind_account(account.server_url().as_str()).map_err(BackendError::operation)?;
-            let database = &library.database;
-            if database.server_library_created().await?.as_deref() != Some(identity.as_str()) {
-                database.set_server_library_created(&identity).await?;
-                library.events.sync.request_remote_refresh();
-                library.events.wake_assets();
-            }
-            Ok(())
-        })
-        .await
+    /// Record management's confirmation of this library's server registration.
+    /// A newly registered library can sync without waiting for account discovery.
+    pub async fn mark_remote_registered(&self, identity: String) -> Result<(), LibraryError> {
+        let library = &self.owner.resources;
+        let account = library.account.require_session().await?;
+        if account.identity() != identity {
+            return Err(LibraryError::from(operation_failure::Failure::AccountChanged));
+        }
+        library.bind_account(account.server_url().as_str())?;
+        if library.database.run(move |database| database.set_server_library_created(&identity)).await? {
+            library.request_sync(true, []);
+        }
+        Ok(())
     }
 }
 
 impl LibraryResources {
     /// Combines library-owned durable sync details with the application-owned
     /// account/discovery snapshot for settings presentation.
-    pub(crate) async fn sync_status(&self, signed_in: bool, remote_present: Option<bool>) -> Result<LibrarySyncStatus, BackendError> {
-        let sync_details = self.database.stored_sync_status().await?;
+    pub(crate) async fn sync_status(&self, signed_in: bool, remote_present: Option<bool>) -> Result<LibrarySyncStatus, LibraryError> {
+        let sync_details = self.database.run(move |database| database.stored_sync_status()).await?;
         let state = match signed_in {
             false => LibrarySyncState::LocalOnly,
             true if self.upload_quota_blocked.load(Ordering::Acquire) => LibrarySyncState::CloudStorageFull,
@@ -72,15 +79,13 @@ impl LibraryResources {
             true => LibrarySyncState::Synced,
         };
         Ok(LibrarySyncStatus {
-            book_file_activity: self.activity.snapshot(sync_details.has_download_requests),
-            asset_storage_enabled: self.transfers.asset_storage_enabled(),
+            book_file_activity: self.events.activity(),
+            asset_storage_enabled: self.asset_storage_enabled(),
             storage: sync_details.storage,
             library_id: self.id,
             state,
             has_unsynced_changes: sync_details.has_unsynced_changes,
             last_synced_at: sync_details.last_synced_at,
-            issues: sync_details.issues,
-            issue_details: sync_details.issue_details,
         })
     }
 }

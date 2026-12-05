@@ -1,5 +1,5 @@
-use audiobook_archive::{Track, archived_cover, archived_tracks, write_archive};
-use library_model::{CardKey, CatalogImportProgress};
+use audiobook_archive::{archive_hash, archived_tracks, write_archive, SourceFile};
+use library_model::{CardKey, ImportProgress};
 use rusqlite::Connection;
 use std::{
     cell::RefCell,
@@ -29,8 +29,9 @@ async fn audiobook_archive_is_unchanged_and_thumbnail_source_bypasses_browsing_c
     let path = std::env::temp_dir().join(format!("bokheim-audio-cover-test-{}.mp3", std::process::id()));
     let audio = b"unchanged audio frames";
     fs::write(&path, audio).unwrap();
-    let archive = write_archive(Cursor::new(Vec::new()), &[Track { name: "chapter.mp3".into(), path: path.clone() }]).unwrap().into_inner();
+    let archive = write_archive(Cursor::new(Vec::new()), &[SourceFile { name: "chapter.mp3".into(), path: path.clone() }]).unwrap().into_inner();
     let archive_bytes = archive.len() as u64;
+    let content_hash = archive_hash(Cursor::new(&archive)).unwrap();
     fs::remove_file(path).unwrap();
     let old = b"\xff\xd8old cover";
     let selected = b"\xff\xd8selected cover";
@@ -52,11 +53,11 @@ async fn audiobook_archive_is_unchanged_and_thumbnail_source_bypasses_browsing_c
     let progress = RefCell::new(Vec::new());
     let downloaded = library_catalog::download_audiobook_file_with_progress(key, &std::env::temp_dir(), &|update| progress.borrow_mut().push(update)).await.unwrap();
     let downloaded = fs::read(downloaded.path()).unwrap();
-    assert_eq!(progress.borrow().last(), Some(&CatalogImportProgress::Importing));
-    assert!(progress.borrow().contains(&CatalogImportProgress::Downloading { downloaded_bytes: archive_bytes, total_bytes: Some(archive_bytes) }));
+    assert_eq!(progress.borrow().last(), Some(&ImportProgress::Importing { name: String::new() }));
+    assert!(progress.borrow().contains(&ImportProgress::Downloading { downloaded_bytes: archive_bytes, total_bytes: Some(archive_bytes) }));
     assert_eq!(library_catalog::fresh_catalog_cover(key).await.unwrap().unwrap(), selected);
     server.join().unwrap();
-    assert_eq!(archived_cover(Cursor::new(&downloaded)).unwrap(), None);
+    assert_eq!(archive_hash(Cursor::new(&downloaded)).unwrap(), content_hash);
     let track = &archived_tracks(Cursor::new(&downloaded)).unwrap()[0];
     let bytes = &downloaded[track.offset as usize..(track.offset + track.length) as usize];
     assert_eq!(bytes, audio);

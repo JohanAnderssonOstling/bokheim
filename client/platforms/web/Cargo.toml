@@ -3,16 +3,16 @@ name = "client-platform-web"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+host = ["dep:wasm_thread"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-operation-failure = { path = "../../client-protocol/crates/operation-failure", features = ["sqlite", "web"] }
-futures-channel = "0.3"
+operation-failure = { path = "../../operation-failure", features = ["sqlite", "web"] }
 futures-util = { version = "0.3", features = ["io"] }
 async-channel = "2"
-client-platform-runtime = { path = "../runtime" }
-book-model = { path = "../../../shared/book-model" }
+client-platform-runtime-core = { path = "../runtime/crates/core" }
 content-address = { path = "../../../shared/content-address", features = ["sqlite"] }
 blake3 = "1"
-sync-common = { path = "../../../shared/sync-common" }
 sqlite-wasm-vfs = "0.2.0"
 rusqlite = { version = "0.40.0", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "js"] }
@@ -25,14 +25,10 @@ log = "0.4"
 tokio = { version = "1", features = ["sync"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
+wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937", optional = true }
 wasm-callback = { path = "crates/wasm-callback" }
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["WebSocket", "BinaryType", "Url", "File", "RequestInit", "WorkerGlobalScope", "Blob", "MessagePort", "MessageChannel", "MessageEvent", "MessageEventInit", "Event", "EventTarget", "Worker", "WorkerOptions", "WorkerType", "DedicatedWorkerGlobalScope", "AbortController", "AbortSignal", "Request", "Response", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamDefaultController", "Window", "Location", "PageTransitionEvent"] }
 
 [dev-dependencies]
-client-platform-runtime = { path = "../runtime" }
-futures-channel = "0.3"
-async-channel = "2"
-futures-util = "0.3"
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
 rusqlite = { version = "0.40.0", features = ["bundled"] }

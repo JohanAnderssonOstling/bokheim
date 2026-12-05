@@ -64,7 +64,7 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use book_model::{PdfAnnotationAnchor, PdfAnnotationRect};
+    use book_model::{PdfAnnotationAnchor, NormalizedRect};
     use content_address::BookId;
     use library_model::BookLocator;
     use uuid::Uuid;
@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn reader_links_round_trip_epub_pdf_and_selection_destinations() {
-        for anchor in [AnnotationAnchor::epub_publication_cfi("epubcfi(/8/2[chapter]!/4/2,/1:0,/1:7)"), AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(4, vec![PdfAnnotationRect::new(0.1, 0.2, 0.3, 0.4)], None))] {
+        for anchor in [AnnotationAnchor::epub_publication_cfi("epubcfi(/8/2[chapter]!/4/2,/1:0,/1:7)"), AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(4, vec![NormalizedRect::new(0.1, 0.2, 0.3, 0.4)]))] {
             let mut link = source(anchor);
             assert_eq!(ReaderLink::parse(&link.to_url()), Ok(link.clone()));
             link.annotation_id = None;
@@ -90,7 +90,7 @@ mod tests {
             assert!(ReaderLink::parse(&invalid).is_err(), "{invalid}");
         }
         assert!(ReaderLink::parse(&source(AnnotationAnchor::epub_cfi("not a CFI")).to_url()).is_err());
-        assert!(ReaderLink::parse(&source(AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(0, vec![PdfAnnotationRect::new(-0.1, 0.0, 0.2, 0.2)], None))).to_url()).is_err());
+        assert!(ReaderLink::parse(&source(AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(0, vec![NormalizedRect::new(-0.1, 0.0, 0.2, 0.2)]))).to_url()).is_err());
     }
 
     #[test]

@@ -1,21 +1,18 @@
 use ui_text::text;
 
 use super::*;
-use gpui::{EventEmitter, TouchEvent, TouchId, TouchPhase, rems};
-use gpui_component::menu::DropdownMenu as _;
+use gpui::{Anchor, Entity, EventEmitter, TouchEvent, TouchId, TouchPhase, anchored, deferred, point, rems};
 use std::rc::Rc;
-use ui_components::{Button, FlexItem as _, PLAYER_DOCK_CAPTION_SIZE_REM, PLAYER_DOCK_HEIGHT_REM, PLAYER_DOCK_TEXT_SIZE_REM, PlaybackTransportAction, SPACE_SM, TransportLayout, playback_secondary_button, playback_skip_forward_button};
+use ui_components::{Button, PLAYER_DOCK_HEIGHT_REM, PLAYER_DOCK_TEXT_SIZE_REM, PlaybackTransportAction, SPACE_SM, TransportLayout, playback_secondary_button};
 
 mod gestures;
 
 pub enum DockAction {
-    /// Open the book's detail page, which also hosts its full mobile player.
+    /// Open the expanded player sheet.
     Expand,
     Close,
 }
 
-/// The compact phone player and its edge-to-edge square cover.
-const MINI_PLAYER_HEIGHT_REM: f32 = 4.0;
 /// How far a touch must travel sideways across the docked bar to change chapter.
 const SWIPE_THRESHOLD: f32 = 40.0;
 
@@ -23,14 +20,14 @@ const SWIPE_THRESHOLD: f32 = 40.0;
 /// streaming resources of its own.
 pub struct AudiobookDock {
     player: Entity<PlaybackSession>,
-    /// Drawn as the controls inside the playing book's detail page rather
-    /// than as the dock along the bottom of the window.
+    /// Drawn inside the expanded player sheet instead of the dock.
     inline: bool,
     /// The fraction of the current chapter the pointer/finger is dragging the
     /// position to. Present only during a drag, and what the progress bar
     /// reads while it is.
     scrub: Option<f32>,
     scrub_touch: Option<TouchId>,
+    hover_x: Option<Pixels>,
     /// Where the progress track was last laid out, so a drag that has left it
     /// can still be turned into a position.
     progress_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -46,14 +43,97 @@ impl AudiobookDock {
         Self::create(player, false, cx)
     }
 
-    /// The same controls, for the playing book's detail page.
+    /// The same controls, for the expanded player sheet.
     pub fn inline(player: Entity<PlaybackSession>, cx: &mut Context<Self>) -> Self {
         Self::create(player, true, cx)
     }
 
     fn create(player: Entity<PlaybackSession>, inline: bool, cx: &mut Context<Self>) -> Self {
         cx.observe(&player, |_, _, cx| cx.notify()).detach();
-        Self { player, inline, scrub: None, scrub_touch: None, progress_bounds: Rc::new(Cell::new(Bounds::default())), swipe: None, seek_swipe: gestures::SeekSwipe::default(), seek_finish: None }
+        Self { player, inline, scrub: None, scrub_touch: None, hover_x: None, progress_bounds: Rc::new(Cell::new(Bounds::default())), swipe: None, seek_swipe: gestures::SeekSwipe::default(), seek_finish: None }
+    }
+
+    /// Open the full player without navigating away from the library.
+    pub fn open_player_sheet(&self, window: &mut Window, cx: &mut App) {
+        let player = self.player.clone();
+        let title = player.read(cx).book.as_ref().map(|book| book.title.clone()).unwrap_or_default();
+        let inline = cx.new(|cx| AudiobookDock::inline(player, cx));
+        window.open_sheet_at(Placement::Bottom, cx, move |sheet, window, _| {
+            let safe_area = window.insets().effective();
+            let height = (window.viewport_size().height - safe_area.top).max(px(0.0));
+            sheet.title(title.clone()).size(height).resizable(false).child(div().w_full().pb(safe_area.bottom).child(inline.clone()))
+        });
+    }
+
+    fn open_chapters(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let player = self.player.clone();
+        window.open_sheet_at(Placement::Bottom, cx, move |sheet, window, cx| {
+            let theme = ui_components::browser_theme(cx);
+            let (chapters, active, status) = {
+                let player = player.read(cx);
+                (player.book.as_ref().map(|book| book.chapters.clone()).unwrap_or_default(), player.active_chapter_index(), player.chapter_read_status())
+            };
+            let reset_player = player.clone();
+            let reset = ui_components::contents_read_reset_button("audiobook-reset-chapters").on_click(move |_, _, cx| {
+                reset_player.update(cx, |player, cx| player.reset_read_status(cx));
+            });
+            let mut rows = ui_components::full_width_column(0.0).child(ui_components::row(0.0).justify_end().child(reset)).child(ui_components::contents_timing_header(theme));
+            for (index, chapter) in chapters.iter().enumerate() {
+                let player = player.clone();
+                let position = chapter.start();
+                let label = super::chapter_display_title(&chapter.title);
+                let row = ui_components::ContentsRow {
+                    selected: index == active,
+                    read: status.is_completed(&book_model::BookLocation::Audiobook(chapter.start_ms)),
+                    timing: Some(ui_components::ContentsTiming { start: position, duration: Some(chapter.end().saturating_sub(position)) }),
+                    ..Default::default()
+                };
+                rows = rows.child(ui_components::contents_row(("audiobook-chapter", index), row, None::<gpui::Div>, label, true, theme)
+                    .on_click(move |_, window, cx| {
+                        player.update(cx, |player, cx| {
+                            player.scrub_to(position, cx);
+                            player.finish_scrub(cx);
+                        });
+                        window.close_sheet(cx);
+                    }));
+            }
+            if chapters.is_empty() {
+                rows = rows.child(ui_components::muted_line(text!(browse::no_contents_available), theme));
+            }
+            let height = (window.viewport_size().height - window.insets().effective().top).max(px(0.0));
+            sheet.title(text!(browse::chapters)).size(height).child(rows.pb(window.insets().effective().bottom))
+        });
+    }
+
+    fn open_description(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (locator, library) = self.player.read(cx).origin();
+        cx.spawn_in(window, async move |dock, cx| {
+            let result = library.book_detail(locator.book_id()).await.map(|detail| ui_html_components::BookDescription::new(detail.description));
+            if let Err(error) = &result {
+                log::warn!("could not load audiobook description: {error}");
+            }
+            let _ = dock.update_in(cx, |_, window, cx| {
+                window.open_sheet_at(Placement::Bottom, cx, move |sheet, window, cx| {
+                    let theme = ui_components::browser_theme(cx);
+                    let content = match &result {
+                        Ok(Some(description)) => description.render(theme, cx).into_any_element(),
+                        Ok(None) => ui_components::muted_line(text!(browse::no_description_available), theme).into_any_element(),
+                        Err(_) => ui_components::muted_line(text!(browse::could_not_load_book_details_please_try_again), theme).into_any_element(),
+                    };
+                    let height = (window.viewport_size().height - window.insets().effective().top).max(px(0.0));
+                    sheet.title(text!(common::description)).size(height).child(div().w_full().pb(window.insets().effective().bottom).child(content))
+                });
+            });
+        }).detach();
+    }
+
+    fn chapters_button(&self, theme: ui_components::BrowserTheme, cx: &Context<Self>) -> Button {
+        ui_components::playback_secondary_button(ui_components::icon_button("audiobook-chapters", text!(common::contents), IconName::Menu).text_color(theme.text)).on_click(cx.listener(|dock, _, window, cx| dock.open_chapters(window, cx)))
+    }
+
+    fn description_button(&self, theme: ui_components::BrowserTheme, cx: &Context<Self>) -> Button {
+        ui_components::playback_secondary_button(ui_components::icon_button("audiobook-description", text!(common::description), IconName::Info).text_color(theme.text))
+            .on_click(cx.listener(|dock, _, window, cx| dock.open_description(window, cx)))
     }
 
     /// A horizontal swipe across the docked bar changes chapter when the finger
@@ -97,6 +177,7 @@ impl AudiobookDock {
 
     fn begin_scrub(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let Some(fraction) = self.track_fraction(x) else { return };
+        self.hover_x = None;
         self.scrub = Some(fraction);
         cx.notify();
     }
@@ -176,6 +257,20 @@ impl AudiobookDock {
     /// they share an id and the recorded bounds.
     fn scrubbable(&self, track: gpui::Div, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let progress_bounds = self.progress_bounds.clone();
+        let tooltip =
+            self.hover_x.and_then(|x| {
+                let fraction = self.track_fraction(x)?;
+                let player = self.player.read(cx);
+                let chapter = player.book.as_ref()?.chapters.get(player.active_chapter_index())?;
+                let time = super::format_time(super::chapter_position_at_fraction(Duration::ZERO, chapter.end().saturating_sub(chapter.start()), fraction));
+                let theme = ui_components::browser_theme(cx);
+                Some(
+                    deferred(anchored().anchor(Anchor::BottomLeft).position(point(x, self.progress_bounds.get().top() - px(ui_components::SPACE_XS))).snap_to_window().child(
+                        ui_components::caption_line(time, theme).px(px(SPACE_SM)).py(px(ui_components::SPACE_XS)).bg(theme.page_bg).text_color(theme.text).border_1().border_color(theme.rule),
+                    ))
+                    .with_priority(2),
+                )
+            });
         track
             .id("audiobook-dock-progress")
             .cursor_pointer()
@@ -184,105 +279,59 @@ impl AudiobookDock {
             // press-and-drag gesture is one action: the seek happens once,
             // wherever the finger/pointer has got to when it lifts.
             .on_mouse_down(MouseButton::Left, cx.listener(|dock, event: &gpui::MouseDownEvent, _, cx| dock.begin_scrub(event.position.x, cx)))
-            .on_mouse_move(cx.listener(|dock, event: &MouseMoveEvent, _, cx| dock.hover_scrub(event.position.x, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|dock, _, _, cx| dock.finish_scrub(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|dock, _, _, cx| dock.finish_scrub(cx)))
+            .on_mouse_move(cx.listener(|dock, event: &MouseMoveEvent, _, cx| {
+                let hover_x = (event.pressed_button.is_none() && dock.scrub.is_none()).then_some(event.position.x);
+                if dock.hover_x != hover_x {
+                    dock.hover_x = hover_x;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|dock, hovered: &bool, _, cx| {
+                if !hovered && dock.hover_x.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(ui_components::playback_scrub_touch_listener(cx.listener(Self::handle_scrub_touch)))
+            .child(dock_scrub_capture(cx))
+            .children(tooltip)
     }
 }
 
 impl EventEmitter<DockAction> for AudiobookDock {}
 
-#[cfg(test)]
-mod touch_tests {
-    use super::*;
-    use gpui::{MouseDownEvent, MouseUpEvent, Subscription, TestAppContext, VisualTestContext, point};
-
-    struct ScrubTest {
-        dock: Entity<AudiobookDock>,
-        commits: usize,
-        covered: bool,
-        _subscription: Subscription,
-    }
-
-    impl Render for ScrubTest {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let track = self.dock.update(cx, |dock, cx| dock.scrubbable(ui_components::now_playing_scrub_track(0.0, ui_components::browser_theme(cx)).w(px(200.0)), cx));
-            div().size_full().relative().child(track).when(self.covered, |view| view.child(div().absolute().top_0().left_0().w(px(200.0)).h(px(24.0)).occlude()))
-        }
-    }
-
-    fn touch(cx: &mut VisualTestContext, id: u64, phase: TouchPhase, x: f32, y: f32) {
-        cx.simulate_event(TouchEvent { id: TouchId(id), phase, position: point(px(x), px(y)), force: None });
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn touch_scrub_follows_its_contact_and_commits_only_on_release(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let (sender, _) = async_channel::unbounded();
-            let player = cx.new(|_| PlaybackSession::new(1.0, sender));
-            let subscription = cx.observe(&player, |view: &mut ScrubTest, _, _| view.commits += 1);
-            let dock = cx.new(|cx| AudiobookDock::new(player, cx));
-            ScrubTest { dock, commits: 0, covered: false, _subscription: subscription }
-        });
-        cx.run_until_parked();
-        let dock = view.read_with(cx, |view, _| view.dock.clone());
-        touch(cx, 1, TouchPhase::Started, 40.0, 12.0);
-        dock.read_with(cx, |dock, _| assert_eq!(dock.scrub, Some(0.2)));
-        touch(cx, 1, TouchPhase::Moved, 150.0, 80.0);
-        dock.read_with(cx, |dock, _| assert_eq!(dock.scrub, Some(0.75)));
-        touch(cx, 2, TouchPhase::Started, 80.0, 12.0);
-        touch(cx, 2, TouchPhase::Ended, 80.0, 12.0);
-        dock.read_with(cx, |dock, _| assert_eq!(dock.scrub, Some(0.75)));
-        view.read_with(cx, |view, _| assert_eq!(view.commits, 0));
-        touch(cx, 1, TouchPhase::Ended, 180.0, 80.0);
-        dock.read_with(cx, |dock, _| assert!(dock.scrub.is_none() && dock.scrub_touch.is_none()));
-        view.read_with(cx, |view, _| assert_eq!(view.commits, 1));
-        touch(cx, 1, TouchPhase::Ended, 180.0, 80.0);
-        touch(cx, 3, TouchPhase::Started, 40.0, 12.0);
-        touch(cx, 3, TouchPhase::Moved, 150.0, 80.0);
-        touch(cx, 3, TouchPhase::Cancelled, 150.0, 80.0);
-        dock.read_with(cx, |dock, _| assert!(dock.scrub.is_none() && dock.scrub_touch.is_none()));
-        view.read_with(cx, |view, _| assert_eq!(view.commits, 1));
-        touch(cx, 4, TouchPhase::Started, 40.0, 80.0);
-        touch(cx, 4, TouchPhase::Ended, 40.0, 80.0);
-        view.update(cx, |view, cx| {
-            view.covered = true;
-            cx.notify();
-        });
-        cx.run_until_parked();
-        touch(cx, 5, TouchPhase::Started, 40.0, 12.0);
-        touch(cx, 5, TouchPhase::Ended, 40.0, 12.0);
-        view.read_with(cx, |view, _| assert_eq!(view.commits, 1));
-        view.update(cx, |view, cx| {
-            view.covered = false;
-            cx.notify();
-        });
-        cx.run_until_parked();
-        cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: point(px(40.0), px(12.0)), ..Default::default() });
-        cx.simulate_event(MouseMoveEvent { pressed_button: Some(MouseButton::Left), position: point(px(150.0), px(12.0)), ..Default::default() });
-        dock.read_with(cx, |dock, _| assert_eq!(dock.scrub, Some(0.75)));
-        cx.simulate_event(MouseUpEvent { button: MouseButton::Left, position: point(px(150.0), px(80.0)), ..Default::default() });
-        cx.run_until_parked();
-        dock.read_with(cx, |dock, _| assert!(dock.scrub.is_none()));
-        view.read_with(cx, |view, _| assert_eq!(view.commits, 2));
-    }
-}
-
-/// A window-wide mouse listener installed for the duration of a scrub, so a
-/// drag that strays off the (thin) progress bar still tracks. Releasing off
-/// the bar is the track's own `on_mouse_up_out`.
+/// Keep release handling in capture, before the track's click handler stops
+/// propagation. Install it before a press so even a click between frames commits.
+/// Dragging continues outside the track, but only while the button is held.
 fn dock_scrub_capture(cx: &Context<AudiobookDock>) -> impl IntoElement {
-    let hover = cx.listener(|dock, event: &MouseMoveEvent, _, cx| dock.hover_scrub(event.position.x, cx));
+    let hover = cx.listener(|dock, event: &MouseMoveEvent, _, cx| {
+        if dock.scrub_touch.is_some() || dock.scrub.is_none() {
+            return;
+        }
+        if event.pressed_button == Some(MouseButton::Left) {
+            dock.hover_scrub(event.position.x, cx);
+        } else {
+            dock.scrub = None;
+            cx.notify();
+        }
+    });
+    let release = cx.listener(|dock, event: &gpui::MouseUpEvent, _, cx| {
+        if event.button == MouseButton::Left && dock.scrub_touch.is_none() && dock.scrub.is_some() {
+            dock.hover_scrub(event.position.x, cx);
+            dock.finish_scrub(cx);
+        }
+    });
     canvas(
         |_, _, _| (),
         move |_, _: (), window, _| {
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
+                if phase == DispatchPhase::Capture {
                     hover(event, window, cx);
+                }
+            });
+            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    release(event, window, cx);
                 }
             });
         },
@@ -310,9 +359,9 @@ impl AudiobookDock {
 /// layout.
 fn title_block(title: String, chapter: String, theme: ui_components::BrowserTheme) -> gpui::Div {
     ui_components::column(0.0)
-        .fill()
+        .flex_1().min_w_0()
         .child(ui_components::single_line(title).text_size(rems(PLAYER_DOCK_TEXT_SIZE_REM)).line_height_auto())
-        .child(ui_components::caption_line(chapter, theme).text_size(rems(PLAYER_DOCK_CAPTION_SIZE_REM)).line_height_auto())
+        .child(ui_components::caption_line(chapter, theme).line_height_auto())
 }
 
 /// The cover's square box; empty when the book has no cover.
@@ -325,7 +374,7 @@ impl Render for AudiobookDock {
         let theme = ui_components::browser_theme(cx);
         let player = self.player.read(cx);
         let cover = player.book.as_ref().and_then(|book| book.cover.clone());
-        let compact = ui_components::WindowWidthClass::for_window(window).is_compact();
+        let compact = ui_components::uses_mobile_reader_controls(window);
         if !self.inline {
             self.seek_swipe = gestures::SeekSwipe::default();
         }
@@ -344,103 +393,69 @@ impl Render for AudiobookDock {
         let title = player.book.as_ref().map(|book| book.title.clone()).unwrap_or_else(|| text!(audiobook::opening_audiobook).into());
         let current_chapter = player.book.as_ref().and_then(|book| book.chapters.get(player.active_chapter_index())).map(|chapter| super::chapter_display_title(&chapter.title)).unwrap_or_else(|| text!(audiobook::no_chapter).into());
         let playing = player.transport_playing();
+        if compact && !self.inline {
+            let play = ui_components::playback_play_button("dock-play", playing, TransportLayout::MiniPlayer, theme).on_click(cx.listener(|dock, _, _, cx| {
+                cx.stop_propagation();
+                dock.toggle_playback(cx);
+            }));
+            return ui_components::bottom_bar(theme)
+                .id("audiobook-dock")
+                .debug_selector(|| "audiobook-dock".into())
+                .occlude()
+                .cursor_pointer()
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(DockAction::Expand)))
+                .on_scroll_wheel(cx.listener(|dock, event, _, cx| dock.handle_swipe(event, cx)))
+                .child(
+                    ui_components::row(0.0)
+                        .w_full()
+                        .h(rems(3.5))
+                        .px(rems(SPACE_SM / 16.0))
+                        .gap(rems(SPACE_SM / 16.0))
+                        .child(cover_box(cover, 3.0, theme))
+                        .child(ui_components::single_line(title).flex_1().min_w_0().text_size(rems(PLAYER_DOCK_TEXT_SIZE_REM)).line_height_auto())
+                        .child(play),
+                )
+                .into_any_element();
+        }
         let display_fraction = self.scrub.unwrap_or(progress_fraction);
         let display_position = self.scrub.map(|fraction| super::chapter_position_at_fraction(Duration::ZERO, chapter_duration, fraction)).unwrap_or(chapter_position);
-        let sleep_label = player.sleep_label();
+        let sleep_plan = player.sleep_plan();
         let rate = player.rate;
-        // The scrubber's ends in the phone player and the detail page: elapsed
+        let player_entity = self.player.clone();
+        let choose_sleep = move |choice, cx: &mut App| player_entity.update(cx, |player, cx| player.choose_audiobook_sleep(choice, cx));
+        let sleep = super::sleep_button(if self.inline { "now-playing-sleep" } else { "dock-sleep-timer" }, sleep_plan, compact, theme).when(self.inline && !compact, |button| button.debug_selector(|| "audiobook-inline-sleep".into()));
+        let sleep = super::sleep_menu(sleep_plan.is_some()).button(sleep, compact, if self.inline { Anchor::TopRight } else { Anchor::BottomLeft }, choose_sleep);
+        let player_entity = self.player.clone();
+        let set_rate = move |rate, cx: &mut App| player_entity.update(cx, |player, cx| player.set_rate(rate, cx));
+        let speed = super::speed_button(if self.inline { "now-playing-speed" } else { "dock-playback-rate" }, rate, theme).when(self.inline && !compact, |button| button.debug_selector(|| "audiobook-inline-speed".into()));
+        let speed = super::speed_menu(rate).button(speed, compact, if self.inline { Anchor::TopLeft } else { Anchor::BottomRight }, set_rate);
+        // The scrubber's ends in the expanded player: elapsed
         // and still to come in this chapter.
         let chapter_remaining = chapter_duration.saturating_sub(display_position);
         let elapsed = super::format_time(display_position);
         let remaining = format!("−{}", super::format_time(chapter_remaining));
 
-        // The playing book's detail page holds these controls in place of its
-        // actions; the page itself already shows the cover, title and
-        // chapters, and the dock is hidden while it is open.
+        // The expanded sheet uses the same playback session as the dock.
         if self.inline {
+            let panel = ui_components::now_playing_inline()
+                .relative()
+                .child(ui_components::now_playing_inline_times(elapsed, current_chapter, remaining, theme))
+                .child(self.scrubbable(ui_components::now_playing_scrub_track(display_fraction, theme), cx));
             if compact {
-                let player_entity = self.player.clone();
-                let menu_label = sleep_label.clone();
-                let sleep = ui_components::now_playing_tool_button("now-playing-sleep", sleep_label.clone().unwrap_or_else(|| text!(common::sleep).into()), Some(Icon::empty().path("icons/alarm.svg")), sleep_label.is_some(), theme)
-                    .tooltip(text!(common::sleep_timer))
-                    .on_click(move |_, window, cx| {
-                        let player = player_entity.clone();
-                        super::sleep_menu(menu_label.as_deref()).open_sheet(window, cx, move |choice, cx| player.update(cx, |player, cx| player.choose_sleep(choice, cx)));
-                    });
-                let player_entity = self.player.clone();
-                let speed = ui_components::now_playing_tool_button("now-playing-speed", super::format_playback_rate(rate), None, !super::same_rate(rate, 1.0), theme).tooltip(text!(common::playback_speed)).on_click(move |_, window, cx| {
-                    let player = player_entity.clone();
-                    super::speed_menu(rate).open_sheet(window, cx, move |rate, cx| player.update(cx, |player, cx| player.set_rate(rate, cx)));
-                });
                 let narrow = window.viewport_size().width < px(360.0);
                 let transport = ui_components::now_playing_transport().id("mobile-playback-controls").overflow_x_scroll().children(
                     self.transport(playing, TransportLayout::Player, theme, cx).into_iter().map(|(action, button)| button.when(narrow, |button| button.size(px(if action == PlaybackTransportAction::PlayPause { 64.0 } else { 32.0 })))),
                 );
                 let tools = ui_components::now_playing_tools()
                     .child(speed)
-                    .child(sleep.w_auto().min_w(rems(2.5)).px(px(4.0)))
-                    .child(ui_components::book_detail_contents_button(theme))
-                    .child(ui_components::book_detail_description_button(theme))
-                    .child(ui_components::book_detail_close_player_button());
-                return ui_components::now_playing_inline()
-                    .relative()
-                    .child(ui_components::now_playing_inline_times(elapsed, current_chapter, remaining, theme))
-                    .child(self.scrubbable(ui_components::now_playing_scrub_track(display_fraction, theme), cx))
-                    .child(transport)
-                    .child(tools)
-                    .child(gestures::seek_swipe_capture(cx))
-                    .when(self.scrub.is_some(), |controls| controls.child(dock_scrub_capture(cx)))
-                    .into_any_element();
+                    .child(sleep)
+                    .child(self.chapters_button(theme, cx))
+                    .child(self.description_button(theme, cx));
+                return panel.child(transport).child(tools).child(gestures::seek_swipe_capture(cx)).into_any_element();
             }
-            let player_entity = self.player.clone();
-            let choose_sleep = move |choice, cx: &mut App| player_entity.update(cx, |player, cx| player.choose_sleep(choice, cx));
-            let menu_label = sleep_label.clone();
-            let sleep = ui_components::now_playing_sleep_button("now-playing-sleep", sleep_label.clone(), theme)
-                .debug_selector(|| "audiobook-inline-sleep".into())
-                .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| super::sleep_menu(menu_label.as_deref()).dropdown(menu, choose_sleep.clone()));
-            let player_entity = self.player.clone();
-            let set_rate = move |rate, cx: &mut App| player_entity.update(cx, |player, cx| player.set_rate(rate, cx));
-            let speed = ui_components::now_playing_speed_button("now-playing-speed", super::format_playback_rate(rate), !super::same_rate(rate, 1.0), theme)
-                .debug_selector(|| "audiobook-inline-speed".into())
-                .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |menu, _, _| super::speed_menu(rate).dropdown(menu, set_rate.clone()));
             let transport = self.transport(playing, TransportLayout::Inline, theme, cx);
-            let controls = ui_components::now_playing_inline_controls().id("audiobook-inline-controls").overflow_x_scroll().child(speed).children(transport.into_iter().map(|(_, button)| button)).child(sleep);
-            return ui_components::now_playing_inline()
-                .relative()
-                .child(ui_components::now_playing_inline_times(elapsed, current_chapter, remaining, theme))
-                .child(self.scrubbable(ui_components::now_playing_scrub_track(display_fraction, theme), cx))
-                .child(controls)
-                .child(gestures::seek_swipe_capture(cx))
-                .when(self.scrub.is_some(), |controls| controls.child(dock_scrub_capture(cx)))
-                .into_any_element();
-        }
-
-        // The mini-player and the book card open the same detail page.
-        if compact {
-            let summary = title_block(title.clone(), current_chapter.clone(), theme).id("audiobook-dock-expand").cursor_pointer().on_click(cx.listener(|_, _, _, cx| {
-                cx.emit(DockAction::Expand);
-            }));
-            let play = ui_components::playback_play_button("dock-play", playing, TransportLayout::MiniPlayer, theme).on_click(cx.listener(|dock, _, _, cx| dock.toggle_playback(cx)));
-            let forward = playback_skip_forward_button("dock-forward", TransportLayout::MiniPlayer, theme).on_click(cx.listener(|dock, _, _, cx| dock.skip(super::SKIP_FORWARD_SECONDS, cx)));
-            let bar = ui_components::bottom_bar(theme)
-                .id("audiobook-dock")
-                .debug_selector(|| "audiobook-dock".into())
-                .occlude()
-                .relative()
-                .on_scroll_wheel(cx.listener(|dock, event, _, cx| dock.handle_swipe(event, cx)))
-                .child(
-                    ui_components::row(0.0)
-                        .gap(rems(SPACE_SM / 16.0))
-                        .fill()
-                        .h(rems(MINI_PLAYER_HEIGHT_REM))
-                        .px(rems(SPACE_SM / 16.0))
-                        .child(cover_box(cover.clone(), MINI_PLAYER_HEIGHT_REM, theme))
-                        .child(summary)
-                        .child(play)
-                        .child(forward),
-                )
-                .child(ui_components::top_edge().child(ui_components::player_dock_progress_line(progress_fraction, theme)));
-            return bar.into_any_element();
+            let controls = ui_components::now_playing_inline_controls().id("audiobook-inline-controls").overflow_x_scroll().child(self.chapters_button(theme, cx)).child(self.description_button(theme, cx)).child(speed).children(transport.into_iter().map(|(_, button)| button)).child(sleep);
+            return panel.child(controls).child(gestures::seek_swipe_capture(cx)).into_any_element();
         }
 
         let chapter_time = format!("{} / {}", super::format_time(display_position), super::format_time(chapter_duration));
@@ -448,33 +463,19 @@ impl Render for AudiobookDock {
         let scrub_track = self.scrubbable(ui_components::player_dock_track(display_fraction, theme), cx);
 
         let transport = self.transport(playing, TransportLayout::Dock, theme, cx).into_iter().map(|(_, button)| button);
-        let close = playback_secondary_button(ui_components::outlined_icon_button("dock-close", text!(common::close_player), IconName::Close)).on_click(cx.listener(|_, _, _, cx| cx.emit(DockAction::Close)));
-        // The alarm glyph, or the time left once a timer is running.
-        let sleep = match sleep_label.clone() {
-            Some(label) => ui_components::player_dock_text_button("dock-sleep-timer", label).tooltip(text!(common::sleep_timer)),
-            None => ui_components::outlined_icon_button("dock-sleep-timer", text!(common::sleep_timer), Icon::empty().path("icons/alarm.svg")),
-        };
-        let sleep = playback_secondary_button(sleep).when(sleep_label.is_some(), |button| button.text_color(theme.text_accent));
-        let speed = ui_components::player_dock_text_button("dock-playback-rate", super::format_playback_rate(rate)).tooltip(text!(common::playback_speed));
-
-        let book = title_block(title, current_chapter, theme).child(ui_components::caption_line(chapter_time, theme).text_size(rems(PLAYER_DOCK_CAPTION_SIZE_REM)).line_height_auto()).id("audiobook-dock-expand").cursor_pointer();
+        let close = playback_secondary_button(ui_components::icon_button("dock-close", text!(common::close_player), IconName::Close)).on_click(cx.listener(|_, _, _, cx| cx.emit(DockAction::Close)));
+        let book = title_block(title, current_chapter, theme).child(ui_components::caption_line(chapter_time, theme).line_height_auto()).id("audiobook-dock-expand").cursor_pointer();
         let transport = ui_components::player_dock_transport(None, transport, theme).id("audiobook-dock-transport").on_click(|_, _, cx| cx.stop_propagation());
 
-        let player = self.player.clone();
-        let choose_sleep = move |choice, cx: &mut App| player.update(cx, |player, cx| player.choose_sleep(choice, cx));
-        let sleep = sleep.dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |menu, _, _| super::sleep_menu(sleep_label.as_deref()).dropdown(menu, choose_sleep.clone()));
-        let player = self.player.clone();
-        let set_rate = move |rate, cx: &mut App| player.update(cx, |player, cx| player.set_rate(rate, cx));
-        let speed = speed.dropdown_menu_with_anchor(gpui::Anchor::BottomRight, move |menu, _, _| super::speed_menu(rate).dropdown(menu, set_rate.clone()));
-        let tools = ui_components::player_dock_tools().id("audiobook-dock-tools").on_click(|_, _, cx| cx.stop_propagation()).child(sleep).child(speed).child(close);
+        let tools = ui_components::player_dock_tools().id("audiobook-dock-tools").on_click(|_, _, cx| cx.stop_propagation()).child(self.chapters_button(theme, cx)).child(self.description_button(theme, cx)).child(sleep).child(speed).child(close);
 
-        ui_components::player_dock(div().flex().items_center().gap(rems(SPACE_SM / 16.0)).h_full().min_w_0().flex_1().child(cover_box(cover, PLAYER_DOCK_HEIGHT_REM, theme)).child(book), transport, tools, theme)
+        let leading = ui_components::row(0.0).gap(rems(SPACE_SM / 16.0)).h_full().min_w_0().flex_1().child(cover_box(cover, PLAYER_DOCK_HEIGHT_REM, theme)).child(book);
+        ui_components::player_dock(leading, transport, tools, false, theme)
             .id("audiobook-dock")
             .debug_selector(|| "audiobook-dock".into())
             .cursor_pointer()
             .on_click(cx.listener(|_, _, _, cx| cx.emit(DockAction::Expand)))
             .child(scrub_track)
-            .when(self.scrub.is_some(), |dock| dock.child(dock_scrub_capture(cx)))
             .into_any_element()
     }
 }

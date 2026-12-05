@@ -1,16 +1,16 @@
 use super::*;
-use pdf_view_common::{PdfStoredAnnotation, PdfStoredAnnotationKind as Kind};
+use book_model::{PdfStoredAnnotation, PdfStoredAnnotationKind as Kind};
 
 pub(super) fn inspect(page: &PdfPage<'_>, page_index: usize, budget: &mut usize) -> Vec<PdfStoredAnnotation> {
     let config = PdfRenderConfig::new().set_target_size(10000, 10000);
-    let normalized = |bounds: PdfRect| -> Option<[f32; 4]> {
+    let normalized = |bounds: PdfRect| -> Option<NormalizedRect> {
         let a = page.points_to_pixels(bounds.left(), bounds.bottom(), &config).ok()?;
         let b = page.points_to_pixels(bounds.right(), bounds.top(), &config).ok()?;
         let left = (a.0.min(b.0) as f32 / 10000.0).clamp(0.0, 1.0);
         let top = (a.1.min(b.1) as f32 / 10000.0).clamp(0.0, 1.0);
         let right = (a.0.max(b.0) as f32 / 10000.0).clamp(0.0, 1.0);
         let bottom = (a.1.max(b.1) as f32 / 10000.0).clamp(0.0, 1.0);
-        (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
+        (right > left && bottom > top).then_some(NormalizedRect::new(left, top, right - left, bottom - top))
     };
     page.annotations()
         .iter()

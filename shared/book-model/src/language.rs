@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 pub struct LanguageTag(String);
 
 impl LanguageTag {
-    pub fn parse(value: impl AsRef<str>) -> Result<Self, LanguageTagError> {
+    pub fn parse(value: impl AsRef<str>) -> io::Result<Self> {
         let value = value.as_ref().trim().replace('_', "-");
-        let tag = language_tags::LanguageTag::parse(&value).map_err(|_| LanguageTagError)?;
-        tag.validate().map_err(|_| LanguageTagError)?;
+        let tag = language_tags::LanguageTag::parse(&value).map_err(|_| invalid_language_tag())?;
+        tag.validate().map_err(|_| invalid_language_tag())?;
         Ok(Self(tag.canonicalize().unwrap_or(tag).into_string()))
     }
 
@@ -51,13 +51,7 @@ impl<'de> Deserialize<'de> for LanguageTag {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LanguageTagError;
-
-impl fmt::Display for LanguageTagError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("language must be a valid BCP-47 tag")
-    }
+fn invalid_language_tag() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "language must be a valid BCP-47 tag")
 }
 
-impl Error for LanguageTagError {}

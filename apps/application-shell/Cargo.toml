@@ -10,7 +10,8 @@ mobile = ["browser-ui/mobile", "reader-ui/mobile"]
 packaged-pdfium = ["reader-ui/packaged-pdfium"]
 
 [dependencies]
-operation-failure = { path = "../../client/client-protocol/crates/operation-failure", features = ["web"] }
+library-backend = { path = "../../client/library-backend", default-features = false }
+operation-failure = { path = "../../client/operation-failure", features = ["web"] }
 ui-text = { path = "../ui-text" }
 book-model = { path = "../../shared/book-model" }
 async-channel = "2"
@@ -27,7 +28,6 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "js"] }
 web-time = "1"
 reader-ui = { path = "../reader", default-features = false }
-sync-common = { path = "../../shared/sync-common" }
 
 gpui-component.workspace = true
 ui-components = { path = "../components", default-features = false }
@@ -36,6 +36,7 @@ ui-components = { path = "../components", default-features = false }
 web-sys = { version = "0.3", features = ["Storage", "Window"] }
 
 [dev-dependencies]
+content-address = { path = "../../shared/content-address" }
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 ui-components = { path = "../components", default-features = false }

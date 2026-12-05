@@ -5,11 +5,11 @@
 //! policy that treats a whole [`BookMetadata`] value as a single
 //! last-writer-wins register lives with the mutation protocol, not here.
 
+use crate::validation::bounded;
 use crate::{BookSubject, Identifier, LanguageTag, MarcRelatorCode};
-use crate::{IdentifierError, LanguageTagError, SubjectError};
 use content_address::BookId;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::HashSet, io};
 
 pub type AgentId = uuid::Uuid;
 pub type AuthorId = AgentId;
@@ -29,11 +29,11 @@ pub struct Contributor {
 
 impl Contributor {
     #[cfg(feature = "random-ids")]
-    pub fn new(name: impl AsRef<str>, role: MarcRelatorCode) -> Result<Self, BookMetadataError> {
+    pub fn new(name: impl AsRef<str>, role: MarcRelatorCode) -> io::Result<Self> {
         Self::with_id(ContributorId::new_v4(), name, role)
     }
 
-    pub fn with_id(contributor_id: ContributorId, name: impl AsRef<str>, role: MarcRelatorCode) -> Result<Self, BookMetadataError> {
+    pub fn with_id(contributor_id: ContributorId, name: impl AsRef<str>, role: MarcRelatorCode) -> io::Result<Self> {
         Ok(Self { contributor_id, name: normalized_book_text(name.as_ref())?, role })
     }
 
@@ -83,13 +83,13 @@ pub struct BookMetadata {
 impl BookMetadata {
     /// Promote ISBNs embedded in uncontrolled subject metadata while preserving
     /// declarations and existing identifiers.
-    pub fn infer_embedded_subject_isbns(&mut self) -> Result<(), BookMetadataError> {
+    pub fn infer_embedded_subject_isbns(&mut self) -> io::Result<()> {
         for subject in &self.subjects {
             if !subject.source().rsplit(':').next().is_some_and(|source| source.eq_ignore_ascii_case("subject")) || subject.authority().is_some_and(|authority| !authority.eq_ignore_ascii_case("isbn")) {
                 continue;
             }
             for isbn in crate::from_text(subject.name()) {
-                crate::push_isbn(&mut self.identifiers, isbn, crate::Scope::Book)?;
+                crate::push_isbn(&mut self.identifiers, isbn, crate::Scope::Book).map_err(|_| invalid_book_metadata())?;
             }
         }
         Ok(())
@@ -106,8 +106,10 @@ pub struct BookDetails {
     pub book: BookMetadata,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Serde is used by catalog JSON and client MessagePack; synchronized storage uses the metadata contract’s record codec.
 pub struct BookRecord {
+    #[serde(flatten)]
     pub metadata: BookDetails,
     pub description: String,
 }
@@ -130,52 +132,16 @@ impl BookDetails {
     }
 }
 
-// Preserve the existing flat JSON and positional binary formats. These adapters
-// borrow or deserialize the canonical fields; they do not define another value model.
-impl Serialize for BookRecord {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if !serializer.is_human_readable() {
-            return (&self.title, &self.subtitle, &self.contributors, &self.description, &self.book).serialize(serializer);
-        }
-        #[derive(Serialize)]
-        struct Fields<'a> {
-            #[serde(flatten)]
-            metadata: &'a BookDetails,
-            description: &'a str,
-        }
-        Fields { metadata: &self.metadata, description: &self.description }.serialize(serializer)
-    }
-}
-impl<'de> Deserialize<'de> for BookRecord {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if !deserializer.is_human_readable() {
-            let (title, subtitle, contributors, description, book) = Deserialize::deserialize(deserializer)?;
-            return Ok(Self { metadata: BookDetails { title, subtitle, contributors, book }, description });
-        }
-        #[derive(Deserialize)]
-        struct Fields {
-            #[serde(flatten)]
-            metadata: BookDetails,
-            description: String,
-        }
-        let fields = Fields::deserialize(deserializer)?;
-        Ok(Self { metadata: fields.metadata, description: fields.description })
-    }
-}
-
 /// One entry in a book's own hierarchical navigation document, shared by
 /// content parsing, library storage, readers, bookmarks, and annotation exports.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookTocEntry {
     pub title: String,
-    pub target: String,
+    pub target: crate::BookLocation,
     pub children: Vec<BookTocEntry>,
 }
 
-/// A synchronized navigation document: the book's own entries, plus an
-/// audiobook's total duration when the writer knows it. The duration is what
-/// turns the last chapter's start into its end, so a replica that only
-/// receives entries can show navigation but cannot play the book.
+/// Playback timing and ZIP location for one MP3 member.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudiobookTrack {
     pub name: String,
@@ -183,11 +149,6 @@ pub struct AudiobookTrack {
     pub end_ms: u64,
     pub offset: u64,
     pub length: u64,
-    /// Book identity associated with this transport index. Offsets depend on
-    /// packaging and must be resolved against the opened ZIP revision.
-    /// Provider readers also pin the file revision across reads.
-    #[serde(default)]
-    pub archive_hash: Option<BookId>,
 }
 
 impl AudiobookTrack {
@@ -201,19 +162,36 @@ impl AudiobookTrack {
     }
 }
 
-pub fn tracks_match_archive(tracks: &[AudiobookTrack], hash: BookId) -> bool {
-    !tracks.is_empty() && tracks.iter().all(|track| track.valid() && track.archive_hash == Some(hash))
+/// Transport navigation belongs to one book; offsets still require checking
+/// against the actual ZIP revision opened for playback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudiobookTrackIndex {
+    pub items: Vec<AudiobookTrack>,
+    pub book_id: BookId,
+}
+
+impl AudiobookTrackIndex {
+    pub fn valid_for(&self, book: &BookId) -> bool {
+        let mut end = 0;
+        let mut names = HashSet::new();
+        self.book_id == *book
+            && !self.items.is_empty()
+            && self.items.len() <= 1024
+            && self.items.iter().all(|track| {
+                let valid = track.valid() && track.start_ms == end && names.insert(&track.name);
+                end = track.end_ms;
+                valid
+            })
+    }
 }
 
 /// Complete value of the navigation register. Replacement includes absence:
 /// `None` clears a prior duration or track index; empty entries clear the TOC.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookTocDocument {
-    #[serde(with = "crate::toc_transport")]
     pub entries: Vec<BookTocEntry>,
     pub duration_ms: Option<u64>,
-    #[serde(default)]
-    pub tracks: Option<Vec<AudiobookTrack>>,
+    pub tracks: Option<AudiobookTrackIndex>,
 }
 
 impl BookTocDocument {
@@ -222,47 +200,11 @@ impl BookTocDocument {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BookMetadataError;
-
-impl fmt::Display for BookMetadataError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("book metadata must contain bounded valid text")
-    }
+fn invalid_book_metadata() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "book metadata must contain bounded valid text")
 }
 
-impl std::error::Error for BookMetadataError {}
-
-impl From<IdentifierError> for BookMetadataError {
-    fn from(_: IdentifierError) -> Self {
-        Self
-    }
-}
-
-impl From<SubjectError> for BookMetadataError {
-    fn from(_: SubjectError) -> Self {
-        Self
-    }
-}
-
-impl From<LanguageTagError> for BookMetadataError {
-    fn from(_: LanguageTagError) -> Self {
-        Self
-    }
-}
-
-const MAX_BOOK_TEXT_BYTES: usize = 4096;
-
-fn bounded_book_text(value: &str) -> Result<String, BookMetadataError> {
-    let value = value.trim();
-    if value.is_empty() || value.len() > MAX_BOOK_TEXT_BYTES || value.chars().any(char::is_control) {
-        return Err(BookMetadataError);
-    }
-    Ok(value.to_owned())
-}
-
-fn normalized_book_text(value: &str) -> Result<String, BookMetadataError> {
-    let value = bounded_book_text(value)?;
-    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    (normalized.len() <= MAX_BOOK_TEXT_BYTES).then_some(normalized).ok_or(BookMetadataError)
+fn normalized_book_text(value: &str) -> io::Result<String> {
+    let value = bounded(value).map_err(|_| invalid_book_metadata())?;
+    Ok(value.split_whitespace().collect::<Vec<_>>().join(" "))
 }

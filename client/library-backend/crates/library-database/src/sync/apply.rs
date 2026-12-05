@@ -1,9 +1,8 @@
 //! Pull-page commit: wire decoding plus one atomic apply transaction.
 
 use crate::query_methods::{query_last, query_rows, text_column};
-pub(crate) use crate::sync::{SyncApplySql, invalid_integer_column, nonnegative_u64, parse_uuid_column, read_pull_cursor, storage_i64, write_pull_cursor};
-#[cfg(test)]
-pub use crate::transactions::commit;
+pub(crate) use crate::sync::{SyncApplySql, invalid_integer_column, nonnegative_u64, parse_uuid_column, storage_i64};
+use crate::transactions::WriteTransaction;
 pub(crate) use crate::{Database, DatabaseError};
 pub(crate) use library_replica::{LibraryStateEntry, VersionKey};
 use std::collections::BTreeSet;
@@ -47,7 +46,7 @@ pub(crate) struct PreparedBook {
 }
 
 pub(crate) fn project_book(metadata: &book_model::BookMetadata) -> Result<PreparedBook, DatabaseError> {
-    let invalid = |error: String| DatabaseError::message(format!("book projection failed: {error}"));
+    let invalid = |error: String| DatabaseError::from(format!("book projection failed: {error}"));
     let mut metadata = metadata.clone();
     metadata.infer_embedded_subject_isbns().map_err(|e| invalid(e.to_string()))?;
     let subject_codes = subject_projection::project_subject_codes(&metadata.subjects);
@@ -60,7 +59,7 @@ pub(crate) mod pull;
 pub(crate) mod registers;
 
 /// Replace a book's complete local subject projection inside the caller's transaction.
-pub(crate) fn write_subject_projection(tx: &rusqlite::Transaction<'_>, book_id: i64, projected: &PreparedBook) -> Result<(), DatabaseError> {
+pub(crate) fn write_subject_projection(tx: &WriteTransaction<'_>, book_id: i64, projected: &PreparedBook) -> Result<(), DatabaseError> {
     let concepts = retained_subject_concepts(tx, book_id, projected)?;
 
     tx.subject_projection_clear_subjects(book_id)?;
@@ -81,7 +80,7 @@ pub(crate) fn write_subject_projection(tx: &rusqlite::Transaction<'_>, book_id: 
 
 /// Resolve manual identities while their old evidence is still present. Both
 /// single-book edits and batched projections use the same retention rules.
-pub(crate) fn retained_subject_concepts(tx: &rusqlite::Transaction<'_>, book_id: i64, projected: &PreparedBook) -> Result<Vec<(usize, i64)>, DatabaseError> {
+pub(crate) fn retained_subject_concepts(tx: &WriteTransaction<'_>, book_id: i64, projected: &PreparedBook) -> Result<Vec<(usize, i64)>, DatabaseError> {
     let mut concepts = projected.concepts.clone();
     // Read retained manual identities before deleting their old evidence.
     // Their source paths may have changed after a taxonomy rename/reparenting.
@@ -120,7 +119,7 @@ mod subject_projection_tests {
     fn database() -> (Database, i64, i64) {
         let db = Database::open(":memory:").unwrap();
         db.initialize_library().unwrap();
-        let hash = sync_common::BookId::new(&"d".repeat(64));
+        let hash = content_address::BookId::from_bytes([0xdd; 32]);
         db.connection.fixtures_insert_book(&hash).unwrap();
         let book = db.connection.fixtures_read_book_row_id(&hash, |row| row.get(0)).unwrap();
         let concept = db.connection.fixtures_first_curated_concept(|row| row.get(0)).unwrap();

@@ -2,7 +2,7 @@
 //! Portable messages and host interfaces are owned by `cpu-contract`.
 pub use cpu_contract::*;
 
-use content_address::BookId;
+use content_address::ContentHash;
 #[cfg(test)]
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -15,7 +15,7 @@ mod text_search;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::NativeHost;
 
-pub fn execute(request: CpuRequest) -> Result<CpuResponse, BackendError> {
+pub fn execute(request: CpuRequest) -> Result<CpuResponse, CpuError> {
     match request {
         CpuRequest::Book { .. } => Err("book request requires a range source".into()),
         CpuRequest::HashStart { key } => HASHERS.with(|hashers| {
@@ -34,14 +34,14 @@ pub fn execute(request: CpuRequest) -> Result<CpuResponse, BackendError> {
         }),
         CpuRequest::HashFinish { key } => HASHERS.with(|hashers| {
             let hasher = hashers.borrow_mut().remove(&key).ok_or("hash session was lost; retry the job")?;
-            Ok(CpuResponse::Hash(BookId::from(hasher.finalize())))
+            Ok(CpuResponse::Hash(ContentHash::from(hasher.finalize())))
         }),
         CpuRequest::HashAbort { key } => {
             HASHERS.with(|hashers| hashers.borrow_mut().remove(&key));
             Ok(CpuResponse::Done)
         }
         CpuRequest::Cover { bytes } => {
-            let versions = cover_thumbnails(&bytes).map_err(BackendError::operation)?;
+            let versions = cover_thumbnails(&bytes)?;
             Ok(CpuResponse::Thumbnail(Some(versions)))
         }
         CpuRequest::Resize { width, bytes } => {
@@ -49,7 +49,7 @@ pub fn execute(request: CpuRequest) -> Result<CpuResponse, BackendError> {
             if ![thumbnail::BROWSE_THUMBNAIL_WIDTH, thumbnail::THUMBNAIL_WIDTH].contains(&width) {
                 return Err("unsupported thumbnail width".into());
             }
-            resize_cover(&bytes, width).map(CpuResponse::Bytes).map_err(BackendError::operation)
+            resize_cover(&bytes, width).map(CpuResponse::Bytes)
         }
     }
 }
@@ -70,23 +70,19 @@ thread_local! {
     static HASHERS: std::cell::RefCell<std::collections::HashMap<String, blake3::Hasher>> = Default::default();
 }
 
-pub fn execute_book_with_mobi<R: Read + Seek + Send + Sync + 'static>(task: BookTask, reader: R, mobi_pages: fn(&book_model::BookRecord, &str) -> Result<book_model::BookMetadata, BackendError>) -> Result<CpuResponse, BackendError> {
+pub fn execute_book_with_mobi<R: Read + Seek + Send + Sync + 'static>(task: BookTask, reader: R, mobi_pages: fn(&book_model::BookRecord, &str) -> Result<book_model::BookMetadata, CpuError>) -> Result<CpuResponse, CpuError> {
     match task {
-        BookTask::HashAudiobookContent {} => book_inspection::audiobook_content_hash(reader).map(|hash| CpuResponse::Hash(BookId::from(hash))).map_err(BackendError::operation),
+        BookTask::HashAudiobookContent {} => book_inspection::audiobook_content_hash(reader).map(|hash| CpuResponse::Hash(ContentHash::from(hash))).map_err(Into::into),
         BookTask::TextMatches { format, locations, query } => text_search::previews(format, Box::new(reader), locations, &query).map(CpuResponse::TextMatches),
         BookTask::IndexText { format } => text_search::index(format, Box::new(reader)).map(CpuResponse::TextIndex),
         BookTask::Inspect { source_name, format, book_id, cached_pdf, declared_pdf } => {
             let path = Path::new(&source_name);
             if format != book_model::BookFormat::Mobi {
-                return book_inspection::inspect_book_reader_with_pdf_metadata(path, format, reader, book_id, cached_pdf, declared_pdf).map(CpuResponse::Inspection).map_err(BackendError::operation);
+                return book_inspection::inspect_book_reader_with_pdf_metadata(path, format, reader, book_id, cached_pdf, declared_pdf).map(CpuResponse::Inspection);
             }
-            book_inspection::inspect_mobi_with_frontmatter(path, reader, |book, text| mobi_pages(book, text).ok()).map(CpuResponse::Inspection).map_err(BackendError::operation)
+            book_inspection::inspect_mobi_with_frontmatter(path, reader, |book, text| mobi_pages(book, text).ok()).map(CpuResponse::Inspection)
         }
-        BookTask::InspectEpubMetadata { source_name } => {
-            let inspected = book_inspection::inspect_epub_metadata_reader(Path::new(&source_name), reader).map_err(BackendError::operation)?;
-            Ok(CpuResponse::Inspection(book_inspection::InspectedBook { metadata: inspected.metadata, toc: inspected.toc, pdf: None, audiobook: None }))
-        }
-        BookTask::Thumbnail { extension } => thumbnail::generate_thumbnail_versions_with_pdf_renderer(&extension, reader, thumbnail::render_pdf_cover).map(CpuResponse::Thumbnail).map_err(BackendError::operation),
+        BookTask::Thumbnail { extension } => thumbnail::generate_thumbnail_versions_with_pdf_renderer(&extension, reader, thumbnail::render_pdf_cover).map(CpuResponse::Thumbnail),
     }
 }
 
@@ -98,20 +94,6 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&request).unwrap();
         let response = execute(rmp_serde::from_slice(&bytes).unwrap()).unwrap();
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&response).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn reader_epub_operation_roundtrips_and_omits_page_evidence() {
-        let task = InspectEpubMetadata { source_name: "book.epub".into() }.task();
-        let encoded = rmp_serde::to_vec_named(&task).unwrap();
-        let task = rmp_serde::from_slice(&encoded).unwrap();
-        let bytes = include_bytes!("../../book-inspection/tests/fixtures/back-matter-evidence.epub");
-        let response = execute_book_with_mobi(task, Cursor::new(bytes.to_vec()), |_, _| panic!("EPUB metadata must not invoke MOBI inspection")).unwrap();
-        let CpuResponse::Inspection(inspection) = response else { panic!("expected EPUB metadata") };
-        assert_eq!(inspection.metadata.title, "Science History");
-        assert!(inspection.metadata.book.identifiers.is_empty());
-        assert!(inspection.pdf.is_none());
-        assert!(inspection.audiobook.is_none());
     }
 
     #[test]
@@ -149,7 +131,7 @@ mod tests {
         roundtrip(CpuRequest::HashUpdate { key: key.clone(), bytes: b"book bytes".to_vec() });
         let response = roundtrip(CpuRequest::HashFinish { key });
         let CpuResponse::Hash(hash) = &response else { panic!("expected hash") };
-        assert_eq!(*hash, BookId::from(blake3::hash(b"book bytes")));
+        assert_eq!(*hash, ContentHash::from(blake3::hash(b"book bytes")));
         let encoded = rmp_serde::to_vec_named(&response).unwrap();
         assert!(encoded.windows(32).any(|bytes| bytes == hash.as_bytes()));
         assert!(!encoded.windows(64).any(|bytes| bytes == hash.to_hex().as_bytes()));

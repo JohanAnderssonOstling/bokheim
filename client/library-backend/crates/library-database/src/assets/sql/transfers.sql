@@ -1,9 +1,5 @@
 -- Asset transfer pages. The database owns pending work.
 
--- name: transfer_upload_intent?
--- param: content_hash: &BookId
-SELECT upload_id, upload_size, upload_checksum FROM book_transfer WHERE content_hash=:content_hash AND upload_id IS NOT NULL;
-
 -- name: transfer_upload_snapshot_intent?
 -- param: content_hash: &BookId
 SELECT upload_id, upload_size, upload_checksum
@@ -14,22 +10,17 @@ FROM book_transfer WHERE content_hash=:content_hash AND upload_id IS NOT NULL;
 SELECT format,duration_ms,CAST(toc_json AS BLOB),CAST(tracks_json AS BLOB)
 FROM book WHERE content_hash=:content_hash AND deleted_at IS NULL;
 
--- name: transfer_download_occupied_names?
--- param: content_hash: &BookId
-SELECT occupied.dir_id,occupied.file_name
-FROM book b JOIN book_dir placement ON placement.book_row_id=b.row_id
-JOIN book_dir occupied ON occupied.dir_id=placement.dir_id AND occupied.deleted_at IS NULL
-WHERE b.content_hash=:content_hash AND b.deleted_at IS NULL AND placement.deleted_at IS NULL
-ORDER BY occupied.dir_id,occupied.book_row_id;
-
 -- name: transfer_pending_book_uploads?
 -- param: after: i64
 -- param: limit: i64
+-- param: affected_dirs: &str
 SELECT transfer.upload_id, transfer.content_hash, transfer.upload_size, transfer.upload_checksum
 FROM book_transfer transfer
 JOIN book b ON b.content_hash = transfer.content_hash AND b.deleted_at IS NULL
-WHERE transfer.upload_id > :after AND transfer.upload_prepared = transfer.upload_id
+WHERE transfer.upload_id > :after
   AND EXISTS(SELECT 1 FROM book_dir bd WHERE bd.book_row_id = b.row_id AND bd.deleted_at IS NULL)
+  AND NOT EXISTS(SELECT 1 FROM book_dir bd WHERE bd.book_row_id=b.row_id AND bd.dir_id IN (SELECT value FROM json_each(:affected_dirs)))
+  AND NOT EXISTS(SELECT 1 FROM local_file_projection fp WHERE fp.content_hash=b.content_hash AND fp.dir_id IN (SELECT value FROM json_each(:affected_dirs)))
 ORDER BY transfer.upload_id LIMIT :limit;
 
 -- Covers are derived work, not an intent queue: select them directly from
@@ -72,15 +63,6 @@ JOIN book b ON b.content_hash = unhex(requested.value)
 JOIN book_dir bd ON bd.book_row_id = b.row_id AND bd.deleted_at IS NULL
 WHERE b.deleted_at IS NULL;
 
--- name: transfer_queue_materialization!
--- param: content_hash: &BookId
--- param: dir_id: &str
-INSERT OR IGNORE INTO local_file_work(operation,content_hash,dir_id) VALUES ('materialize',:content_hash,:dir_id);
-
--- name: transfer_download_placement ->
--- param: content_hash: &BookId
-SELECT EXISTS(SELECT 1 FROM book b JOIN book_dir bd ON bd.book_row_id=b.row_id WHERE b.content_hash=:content_hash AND b.deleted_at IS NULL AND bd.deleted_at IS NULL);
-
 -- name: transfer_mark_stored_book!
 -- param: content_hash: &BookId
 -- param: size_bytes: i64
@@ -96,38 +78,6 @@ SELECT b.content_hash, bd.dir_id, :checksum
 FROM book b JOIN book_dir bd ON bd.book_row_id=b.row_id
 WHERE b.content_hash=:content_hash AND b.deleted_at IS NULL AND bd.deleted_at IS NULL
 ON CONFLICT(book_id,dir_id) DO UPDATE SET byte_hash=excluded.byte_hash;
-
--- name: book_download_requests?
--- param: after_at: i64
--- param: after_hash: Option<&BookId>
--- param: limit: i64
--- Requested downloads, oldest first. Advance across failures as well as successes.
-SELECT content_hash, book_download_at FROM book_transfer
-WHERE book_download IS NOT NULL
-  AND (book_download_at > :after_at OR (book_download_at = :after_at AND content_hash > COALESCE(:after_hash,X'')))
-ORDER BY book_download_at, content_hash LIMIT :limit;
-
--- name: book_download_origin?
--- param: content_hash: &BookId
-SELECT book_download FROM book_transfer WHERE content_hash=:content_hash AND book_download IS NOT NULL;
-
--- Durable download state in one row: bytes marked downloaded anywhere, and
--- a live placement with a queued request. Single-row existence checks only.
--- name: transfer_download_state ->
--- param: content_hash: &BookId
-SELECT
-    EXISTS (
-        SELECT 1 FROM library_book_presence presence
-        WHERE presence.book_row_id=(SELECT row_id FROM book WHERE content_hash=:content_hash)
-          AND presence.downloaded=1
-    ),
-    EXISTS (
-        SELECT 1
-        FROM book_transfer transfer
-        JOIN book ON book.content_hash = transfer.content_hash
-        JOIN book_dir placement ON placement.book_row_id = book.row_id AND placement.deleted_at IS NULL
-        WHERE transfer.content_hash = :content_hash AND transfer.book_download IS NOT NULL
-    );
 
 -- name: record_remote_asset!
 -- param: kind: &str
@@ -145,10 +95,6 @@ UPDATE book_transfer SET
     server_has_book = server_has_book AND :kind != 'book',
     server_has_cover = server_has_cover AND :kind != 'thumbnail'
 WHERE content_hash = :content_hash;
-
--- name: remote_asset_hashes?
--- param: kind: &str
-SELECT content_hash FROM book_transfer WHERE CASE :kind WHEN 'book' THEN server_has_book ELSE server_has_cover END;
 
 -- name: record_cover_presence_present!
 -- param: hashes: &str
@@ -184,3 +130,8 @@ UPDATE book_dir SET is_downloaded=0,local_hash=NULL,size_bytes=NULL WHERE book_r
 -- name: asset_clear_book_paths !
 -- param: content_hash: &SqlParam<'_>
 DELETE FROM local_file_projection WHERE content_hash=:content_hash;
+
+-- name: is_book_downloaded ->
+-- param: content_hash: &BookId
+SELECT EXISTS (SELECT 1 FROM library_book_presence
+WHERE book_row_id=(SELECT row_id FROM book WHERE content_hash=:content_hash) AND downloaded=1);

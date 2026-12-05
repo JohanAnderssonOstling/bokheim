@@ -1,20 +1,19 @@
 use library_management::management::ManagementClient;
+use operation_failure::Classified;
 use ui_text::text;
 
-use ui_components::user_facing_error;
-
 use crate::BOOK_IMPORT_EXTENSIONS;
-use crate::services::{book_transfer_error_message, import_failure_message, notify_error, notify_warning};
-use gpui::{App, Context, Entity, FileDialogFilter, PathPromptOptions, WeakEntity, Window};
-use library_backend::{BackendError, DownloadState, ImportFailure, LibraryClient, ThumbnailResolution};
-use library_model::{BookCardRow, BookDetail, BookLocator, BookSource};
+use crate::ui::{book_transfer_error_message, notify_error};
+use content_address::BookId;
+use gpui::{App, Context, Entity, EventEmitter, FileDialogFilter, PathPromptOptions, Subscription, WeakEntity};
+use library_backend::{DownloadState, ImportSelection, LibraryClient, LibraryError};
+use library_model::{BookLocator, DirId, ReaderDestination};
 use std::future::Future;
-use std::rc::Rc;
-use sync_common::{BookId, DirId};
 
-use super::{CoverSubscription, DownloadSubscription, LibraryUpdateBridge, UndoEntry};
-use crate::navigation::LibrarySession;
-pub(crate) type OpenBook = Rc<dyn Fn(BookLocator, String, Option<String>, &mut Window, &mut App)>;
+use super::update_bridge::BookUpdates;
+use super::{LibraryUpdateBridge, UndoStack, watch_import};
+use crate::library::LibrarySession;
+use crate::library::widgets::mobile_context_menu::ContextMenu;
 
 /// UI state associated with one selected library.
 ///
@@ -23,56 +22,20 @@ pub(crate) type OpenBook = Rc<dyn Fn(BookLocator, String, Option<String>, &mut W
 #[derive(Clone)]
 pub(crate) struct LibraryContext {
     management: ManagementClient,
-    backend: Rc<LibraryClient>,
-    open_book: OpenBook,
+    backend: LibraryClient,
     updates: Entity<LibraryUpdateBridge>,
     session: WeakEntity<LibrarySession>,
-    now_playing: Entity<crate::NowPlaying>,
-}
-
-#[cfg(test)]
-pub(crate) fn empty_detail(book: BookCardRow, description: String) -> BookDetail {
-    BookDetail {
-        book,
-        external_url: None,
-        audiobook_chapter_count: None,
-        description,
-        subjects: Vec::new(),
-        year: None,
-        source_directory_id: None,
-        path: Vec::new(),
-        authors: Vec::new(),
-        credits: Vec::new(),
-        current_entry: None,
-        current_target: None,
-        chapter_read_status: Default::default(),
-        toc: Vec::new(),
-    }
+    // Menus retain command contexts, so this link must remain weak.
+    context_menu: WeakEntity<ContextMenu>,
 }
 
 impl LibraryContext {
-    /// Resolves details identically for book pages and card overlays.
-    pub(crate) async fn book_detail(self, book: BookCardRow) -> Result<BookDetail, BackendError> {
-        match book.source {
-            BookSource::Library { book_id } | BookSource::Catalog { book_id } => self.backend.book_detail(book_id).await,
-            BookSource::ExternalCatalog { entry, .. } => self.backend.external_catalog_detail(entry).await,
-        }
+    pub(crate) fn new(management: ManagementClient, backend: LibraryClient, updates: Entity<LibraryUpdateBridge>, session: WeakEntity<LibrarySession>, context_menu: WeakEntity<ContextMenu>) -> Self {
+        Self { management, backend, updates, session, context_menu }
     }
 
-    /// Resolution selects cropped card art or the unmodified detail cover.
-    pub(crate) async fn book_cover(self, source: BookSource, resolution: ThumbnailResolution) -> Result<Option<Vec<u8>>, BackendError> {
-        match source {
-            BookSource::ExternalCatalog { entry, .. } => self.management.external_catalog_cover(entry, resolution).await,
-            BookSource::Library { book_id } | BookSource::Catalog { book_id } => self.backend.thumbnail(book_id, resolution).await,
-        }
-    }
-
-    pub(crate) fn new(management: ManagementClient, backend: Rc<LibraryClient>, open_book: OpenBook, updates: Entity<LibraryUpdateBridge>, session: WeakEntity<LibrarySession>, now_playing: Entity<crate::NowPlaying>) -> Self {
-        Self { management, backend, open_book, updates, session, now_playing }
-    }
-
-    pub(crate) fn now_playing(&self) -> &Entity<crate::NowPlaying> {
-        &self.now_playing
+    pub(crate) fn context_menu(&self) -> WeakEntity<ContextMenu> {
+        self.context_menu.clone()
     }
 
     pub(crate) fn management(&self) -> &ManagementClient {
@@ -80,7 +43,7 @@ impl LibraryContext {
     }
 
     pub(crate) fn backend(&self) -> &LibraryClient {
-        self.backend.as_ref()
+        &self.backend
     }
 
     /// Pages hold a weak command target; the session owns their undo history.
@@ -88,49 +51,79 @@ impl LibraryContext {
         self.session.clone()
     }
 
-    pub(crate) fn take_undo(&self, cx: &mut App) -> Option<UndoEntry> {
-        self.session.update(cx, |session, _| session.take_undo()).ok().flatten()
+    pub(crate) fn undo(&self, cx: &mut App) -> bool {
+        let Some(entry) = self.session.update(cx, |session, _| session.take_undo()).ok().flatten() else { return false };
+        let label = entry.label.clone();
+        let library = self.backend.clone();
+        let session = self.session.clone();
+        let updates = self.updates.clone();
+        cx.spawn(async move |cx| {
+            let result = match UndoStack::apply(entry, &library).await {
+                Ok(()) => Ok(()),
+                Err(failure) => {
+                    let _ = session.update(cx, |session, _| session.push_undo(failure.remaining));
+                    Err(failure.error)
+                }
+            };
+            let _ = updates.downgrade().update_in(cx, |_, window, cx| match result {
+                Ok(()) => crate::ui::notify_info("undo", format!(text!(browse::undid_label), label = label), window, cx),
+                Err(error) => notify_error("undo-error", format!(text!(browse::could_not_undo), ui_components::user_facing_error(&error, ""), label = label), window, cx),
+            });
+        })
+        .detach();
+        true
     }
 
     pub(crate) fn updates(&self) -> Entity<LibraryUpdateBridge> {
         self.updates.clone()
     }
 
-    pub(crate) fn files_busy(&self, cx: &App) -> bool {
-        self.updates.read(cx).files_busy()
+    pub(crate) fn files_busy(&self) -> bool {
+        self.backend.book_file_activity().blocks_file_changes()
     }
 
-    pub(crate) fn importing(&self, cx: &App) -> bool {
-        self.updates.read(cx).importing()
+    pub(crate) fn subscribe_cover<T: 'static>(&self, book_id: BookId, cx: &mut Context<T>, mut callback: impl FnMut(&mut T, &mut Context<T>) + 'static) -> Subscription {
+        self.subscribe_book(book_id, cx, move |view, _: &(), cx| callback(view, cx))
     }
 
-    pub(crate) fn subscribe_cover<T: 'static>(&self, book_id: BookId, cx: &mut Context<T>, callback: impl FnMut(&mut T, &mut Context<T>) + 'static) -> CoverSubscription {
-        let source = self.updates.update(cx, |updates, cx| updates.cover_source(book_id, cx));
-        LibraryUpdateBridge::subscribe_cover(source, cx, callback)
+    pub(crate) fn subscribe_download<T: 'static>(&self, book_id: BookId, cx: &mut Context<T>, callback: impl FnMut(&mut T, &DownloadState, &mut Context<T>) + 'static) -> Subscription {
+        self.subscribe_book(book_id, cx, callback)
     }
 
-    pub(crate) fn subscribe_download<T: 'static>(&self, book_id: BookId, cx: &mut Context<T>, callback: impl FnMut(&mut T, &DownloadState, &mut Context<T>) + 'static) -> DownloadSubscription {
-        let source = self.updates.update(cx, |updates, cx| updates.download_source(book_id, cx));
-        LibraryUpdateBridge::subscribe_download(source, cx, callback)
+    fn subscribe_book<T: 'static, E: 'static>(&self, book_id: BookId, cx: &mut Context<T>, mut callback: impl FnMut(&mut T, &E, &mut Context<T>) + 'static) -> Subscription
+    where
+        BookUpdates: EventEmitter<E>,
+    {
+        let source = self.updates.update(cx, |updates, cx| updates.book_source(book_id, cx));
+        cx.subscribe(&source.clone(), move |view, _, event, cx| {
+            // The listener retains its source until the subscription is dropped.
+            let _keep_alive = &source;
+            callback(view, event, cx);
+        })
     }
 
-    /// Request ownership and immediate queued state belong to the library,
-    /// so replacing a card or detail page cannot cancel a download request.
+    /// The backend owns requests and publishes their state through the subscription.
+    /// Replacing a card cannot cancel a download request.
     pub(crate) fn download_book(&self, book: BookId, cx: &mut App) {
         let updates = self.updates.read(cx);
-        if updates.downloads_blocked() || !matches!(updates.download_state(book), Some(DownloadState::NotDownloaded)) {
+        if self.backend.book_file_activity().blocks_download_requests() || !matches!(updates.download_state(book), Some(DownloadState::NotDownloaded)) {
             return;
         }
-        self.updates.update(cx, |updates, cx| updates.set_download_state(book, DownloadState::Queued, cx));
+        self.download_books(vec![(book, None)], cx);
+    }
+
+    /// Submits an eligible selection sequentially; titles identify selection errors.
+    /// Neither submission nor error reporting depends on the originating card.
+    pub(crate) fn download_books(&self, books: Vec<(BookId, Option<String>)>, cx: &mut App) {
         let library = self.backend.clone();
         let updates = self.updates.downgrade();
         cx.spawn(async move |cx| {
-            if let Err(error) = library.download_book(book).await {
-                let _ = updates.update(cx, |updates, cx| {
-                    updates.set_download_state(book, DownloadState::NotDownloaded, cx);
-                    let owner = cx.entity_id();
-                    cx.with_window(owner, |window, cx| notify_error("book-download-error", book_transfer_error_message(error.failure()), window, cx));
-                });
+            for (book, title) in books {
+                if let Err(error) = library.download_book(book).await {
+                    let reason = book_transfer_error_message(error.failure());
+                    let message = title.map_or_else(|| reason.to_owned(), |title| format!(text!(browse::book_transfer_error), reason, title = title));
+                    let _ = updates.update_in(cx, |_, window, cx| notify_error("book-download-error", message, window, cx));
+                }
             }
         })
         .detach();
@@ -141,21 +134,23 @@ impl LibraryContext {
     /// Successful imports are observed through [`LibraryUpdateBridge`], so
     /// callers do not need to reload their page explicitly.
     pub(crate) fn choose_and_import_book<C: 'static>(&self, parent_id: DirId, cx: &mut Context<C>) {
-        if self.files_busy(cx) || self.importing(cx) {
+        if self.files_busy() || self.backend.book_file_activity().importing() {
             return;
         }
         let extensions = BOOK_IMPORT_EXTENSIONS.into_iter().map(str::to_owned).collect();
-        let selection = cx
-            .prompt_for_files_with_filters(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(text!(browse::add_book).into()) }, vec![FileDialogFilter { name: text!(browse::books).to_owned(), extensions }]);
-        let library = self.backend.clone();
+        let selection = cx.prompt_for_files_with_filters(
+            PathPromptOptions { directory: None, files: true, directories: false, multiple: false, prompt: Some(text!(browse::add_book).into()) },
+            vec![FileDialogFilter { name: text!(browse::books).to_owned(), extensions }],
+        );
         self.run_import(
+            parent_id,
             async move {
-                let selected = selection.await.unwrap_or_else(|error| Err(error.into())).map_err(|error| BackendError::message(error.to_string()))?;
-                let Some(file) = selected.and_then(|files| files.into_iter().next()) else { return Ok(Vec::new()) };
+                let selected = selection.await.unwrap_or_else(|error| Err(error.into())).map_err(|error| LibraryError::from(error.to_string()))?;
+                let Some(file) = selected.and_then(|files| files.into_iter().next()) else { return Ok(None) };
                 let mut source = file.source;
                 source.path = vec![file.name.clone()];
                 let directory = crate::directory_import(gpui::SelectedDirectory { local_path: None, name: file.name, directories: Vec::new(), files: vec![source] });
-                library.import_directory(parent_id, directory, false).await
+                Ok(Some(ImportSelection::Directory { directory, create_root: false }))
             },
             cx,
         );
@@ -175,32 +170,31 @@ impl LibraryContext {
             })
             .collect();
         let directory = crate::directory_import(gpui::SelectedDirectory { local_path: None, name: String::new(), directories: vec![], files });
-        let library = self.backend.clone();
-        self.run_import(async move { library.import_directory(parent_id, directory, false).await }, cx);
+        self.run_import(parent_id, async move { Ok(Some(ImportSelection::Directory { directory, create_root: false })) }, cx);
     }
 
     /// Imports a folder from the picker through the same copy flow as a drop.
     pub(crate) fn choose_and_import_folder<C: 'static>(&self, parent_id: DirId, cx: &mut Context<C>) {
-        if self.files_busy(cx) || self.importing(cx) {
+        if self.files_busy() || self.backend.book_file_activity().importing() {
             return;
         }
         let extensions = BOOK_IMPORT_EXTENSIONS.into_iter();
         #[cfg(not(target_arch = "wasm32"))]
         let extensions = extensions.chain(["mp3folder", "mp3", "nfo", "cue", "jpg", "jpeg", "png", "webp"]);
         let selection = cx.prompt_for_directories_with_filters(
-            PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(text!(browse::add_folder).into()) },
+            PathPromptOptions { directory: None, files: false, directories: true, multiple: false, prompt: Some(text!(browse::add_folder).into()) },
             vec![FileDialogFilter { name: text!(browse::books).to_owned(), extensions: extensions.map(str::to_owned).collect() }],
         );
-        let library = self.backend.clone();
         self.run_import(
+            parent_id,
             async move {
-                let selected = selection.await.unwrap_or_else(|error| Err(error.into())).map_err(|error| BackendError::message(error.to_string()))?;
-                let Some(directory) = selected.and_then(|directories| directories.into_iter().next()) else { return Ok(Vec::new()) };
+                let selected = selection.await.unwrap_or_else(|error| Err(error.into())).map_err(|error| LibraryError::from(error.to_string()))?;
+                let Some(directory) = selected.and_then(|directories| directories.into_iter().next()) else { return Ok(None) };
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = directory.local_path.as_ref() {
-                    return library.import_paths(parent_id, vec![path.clone()], false).await;
+                    return Ok(Some(ImportSelection::Paths { paths: vec![path.clone()], moving: false }));
                 }
-                library.import_directory(parent_id, crate::directory_import(directory), true).await
+                Ok(Some(ImportSelection::Directory { directory: crate::directory_import(directory), create_root: true }))
             },
             cx,
         );
@@ -209,36 +203,38 @@ impl LibraryContext {
     /// Copies or moves a desktop drop into the library, then imports it in place.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_dropped_paths<C: 'static>(&self, parent_id: DirId, paths: Vec<std::path::PathBuf>, moving: bool, cx: &mut Context<C>) {
-        let library = self.backend.clone();
-        self.run_import(async move { library.import_paths(parent_id, paths, moving).await }, cx);
+        self.run_import(parent_id, async move { Ok(Some(ImportSelection::Paths { paths, moving })) }, cx);
     }
 
-    /// One lifetime and feedback policy for imports from pickers and drops.
-    fn run_import<C: 'static>(&self, operation: impl Future<Output = Result<Vec<ImportFailure>, BackendError>> + 'static, cx: &mut Context<C>) {
-        if self.files_busy(cx) || self.importing(cx) {
+    /// Pickers remain UI-owned; the backend queues and retains accepted selections.
+    fn run_import(&self, parent: DirId, picker: impl Future<Output = Result<Option<ImportSelection>, LibraryError>> + 'static, cx: &mut App) {
+        if self.files_busy() {
             return;
         }
+        let library = self.backend.clone();
         let updates = self.updates.downgrade();
-        let task = cx.spawn(async move |_, cx| {
-            let result = operation.await;
-            let _ = updates.update(cx, |updates, cx| {
-                updates.set_import_task(None, cx);
-                let owner = cx.entity_id();
-                cx.with_window(owner, |window, cx| match result {
-                    Ok(failures) if !failures.is_empty() => notify_warning("library-import", failures.iter().map(import_failure_message).collect::<Vec<_>>().join("\n"), window, cx),
-                    Ok(_) => {}
-                    Err(error) => notify_error("library-import", user_facing_error(&error, text!(browse::could_not_import_items)), window, cx),
-                });
-            });
-        });
-        self.updates.update(cx, |updates, cx| updates.set_import_task(Some(task), cx));
+        cx.spawn(async move |cx| match picker.await {
+            Ok(Some(selection)) => {
+                let operation = library.submit_import(parent, selection);
+                let _ = updates.update_in(cx, |_, window, cx| watch_import(operation, window, cx));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = updates.update_in(cx, |_, window, cx| notify_error("library-import", ui_components::user_facing_error(&error, text!(browse::could_not_import_items)), window, cx));
+            }
+        })
+        .detach();
     }
 
     /// Opens the book where the reader asked for it — a contents entry rather
     /// than wherever they left off. The target is the book's own, so the
     /// reader that receives it is the one that knows how to resolve it.
-    pub(crate) fn open_book_at(&self, book_id: BookId, title: String, target: Option<String>, window: &mut Window, cx: &mut App) {
-        let locator = BookLocator::new(*self.backend.id(), book_id);
-        (self.open_book)(locator, title, target, window, cx);
+    pub(crate) fn open_book_at(&self, book_id: BookId, title: String, destination: Option<ReaderDestination>, cx: &mut App) {
+        let request = crate::OpenBookRequested { locator: BookLocator::new(*self.backend.id(), book_id), title, destination };
+        let session = self.session.clone();
+        // Notebook editor events can arrive while the session is being updated.
+        cx.defer(move |cx| {
+            let _ = session.update(cx, |_, cx| cx.emit(request));
+        });
     }
 }

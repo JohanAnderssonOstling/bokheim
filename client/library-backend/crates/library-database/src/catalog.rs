@@ -4,14 +4,10 @@
 //! Browse queries read a persisted SQLite projection. Full records are assembled
 //! only for a requested book. Chapters come from the added book's own files.
 use crate::DatabaseError;
-#[cfg(test)]
-use book_model::Contributor;
 use book_model::{BookFormat, BookRecord, BookTocEntry};
-use content_address::BookId;
+use content_address::ContentHash;
 use library_model::CardKey;
 use rusqlite::Connection;
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -21,8 +17,8 @@ pub(crate) use storage::{browse_row, read, read_snapshot};
 
 /// Only identical hosted bytes of the same format supply an import answer.
 /// Source-linked entries have catalog identities rather than content hashes.
-pub fn import_record(hash: BookId, format: BookFormat) -> Result<Option<BookRecord>, DatabaseError> {
-    Ok(entry(CardKey::from(hash))?.filter(|book| book.hash == Some(hash) && book.format() == format).map(|book| book.record))
+pub fn import_record(hash: ContentHash, format: BookFormat) -> Result<Option<BookRecord>, DatabaseError> {
+    Ok(entry(CardKey(*hash.as_bytes()))?.filter(|book| book.hash == Some(hash) && book.format() == format).map(|book| book.record))
 }
 
 /// The latest catalog snapshot layout.
@@ -31,7 +27,7 @@ pub const FORMAT_VERSION: u32 = 13;
 /// One catalog book, with what browsing filters, sorts and shows, and the
 /// record a library adding it records as its enrichment answer.
 pub struct CatalogBook {
-    pub hash: Option<BookId>,
+    pub hash: Option<ContentHash>,
     pub key: CardKey,
     pub external_url: Option<String>,
     /// An external audiobook's archive on its source, which adding the
@@ -104,98 +100,6 @@ fn visit_sources(db: &Connection, key: Option<&[u8; 32]>, mut receive: impl FnMu
     Ok(())
 }
 
-/// Some older source records put a comma-separated list of all creators in
-/// one author credit alongside their individual, role-specific credits.
-/// Resolve a list only when every member is independently named somewhere
-/// in the catalog. A surname-first credit therefore remains one person.
-/// This is a read projection; the published snapshot remains immutable.
-#[cfg(test)]
-pub(crate) fn normalize_author_lists(books: &mut [CatalogBook]) {
-    use book_model::Contributor;
-    use metadata_contract::matching::author_match_keys;
-    use std::collections::BTreeMap;
-
-    let mut named = BTreeMap::<String, Contributor>::new();
-    for credit in books.iter().flat_map(|book| &book.record.contributors).filter(|credit| !credit.name().contains(',')) {
-        for key in author_match_keys(credit.name()) {
-            named.entry(key).or_insert_with(|| credit.clone());
-        }
-    }
-    for book in books {
-        normalize_author_list(book, &named);
-    }
-}
-
-#[cfg(test)]
-fn normalize_author_list(book: &mut CatalogBook, named: &BTreeMap<String, Contributor>) {
-    use book_model::{AUTHOR_MARC_RELATOR_CODE, Contributor};
-    use metadata_contract::matching::author_match_keys;
-    use std::collections::{BTreeMap, HashSet};
-    if !book.record.authors().any(|credit| credit.name().contains(',')) {
-        return;
-    }
-    let mut local = BTreeMap::<String, Contributor>::new();
-    for credit in book.record.contributors.iter().filter(|credit| !credit.name().contains(',')) {
-        for key in author_match_keys(credit.name()) {
-            let existing = local.entry(key).or_insert_with(|| credit.clone());
-            if credit.role_code() == AUTHOR_MARC_RELATOR_CODE {
-                *existing = credit.clone();
-            }
-        }
-    }
-    let mut contributors = Vec::<Contributor>::new();
-    let mut changed = false;
-    for credit in &book.record.contributors {
-        if credit.role_code() != AUTHOR_MARC_RELATOR_CODE || !credit.name().contains(',') {
-            contributors.push(credit.clone());
-            continue;
-        }
-        // An independently credited spelling of the whole name wins over
-        // an interpretation of its comma as a list separator.
-        if author_match_keys(credit.name()).iter().any(|key| named.contains_key(key)) {
-            contributors.push(credit.clone());
-            continue;
-        }
-        let resolved = credit
-            .name()
-            .split(',')
-            .map(str::trim)
-            .map(|name| {
-                let keys = author_match_keys(name);
-                if let Some(known) = keys.iter().find_map(|key| local.get(key)) {
-                    // A separately recorded role on this book is authoritative.
-                    Some(known.clone())
-                } else {
-                    let known = keys.iter().find_map(|key| named.get(key))?;
-                    Contributor::with_id(known.agent_id(), name, AUTHOR_MARC_RELATOR_CODE).ok()
-                }
-            })
-            .collect::<Option<Vec<_>>>();
-        match resolved {
-            Some(resolved) => {
-                changed = true;
-                contributors.extend(resolved.into_iter().filter(|credit| credit.role_code() == AUTHOR_MARC_RELATOR_CODE));
-            }
-            None => contributors.push(credit.clone()),
-        }
-    }
-    if changed {
-        let mut seen = HashSet::new();
-        contributors.retain(|credit| {
-            if credit.role_code() != AUTHOR_MARC_RELATOR_CODE {
-                return true;
-            }
-            let keys = author_match_keys(credit.name());
-            let fresh = keys.iter().all(|key| !seen.contains(key));
-            seen.extend(keys);
-            fresh
-        });
-        book.record.contributors = contributors;
-        book.author = book.record.authors().map(|credit| credit.name()).collect::<Vec<_>>().join(", ");
-        book.search_author = book_model::normalize_search_text(&book.author);
-    }
-}
-
 /// Installs a verified snapshot and its browse tables atomically in the same
 /// database. Preparation runs without the active catalog lock; publication
 /// holds it only while SQLite copies the prepared pages into the active file.
@@ -203,10 +107,10 @@ pub fn store(image: &[u8], path: &Path, expected: (u64, u32)) -> Result<(), Data
     let mut source = Connection::open_in_memory()?;
     source.deserialize_read_exact("main", image, image.len(), true)?;
     if expected.1 != FORMAT_VERSION {
-        return Err(DatabaseError::message("unsupported catalog snapshot format"));
+        return Err(DatabaseError::from("unsupported catalog snapshot format"));
     }
     if release(&source)? != expected {
-        return Err(DatabaseError::message("catalog release differs from the signed manifest"));
+        return Err(DatabaseError::from("catalog release differs from the signed manifest"));
     }
     storage::store_snapshot(&source, path)
 }
@@ -216,7 +120,7 @@ pub fn stage(image: &[u8], path: &Path, expected: (u64, u32)) -> Result<bool, Da
     let mut source = Connection::open_in_memory()?;
     source.deserialize_read_exact("main", image, image.len(), true)?;
     if release(&source)? != expected || expected.1 != FORMAT_VERSION {
-        return Err(DatabaseError::message("catalog differs from the signed release"));
+        return Err(DatabaseError::from("catalog differs from the signed release"));
     }
     storage::stage_snapshot(&source, path)?;
     storage::apply_pending(path)

@@ -827,7 +827,7 @@ fn letters_only_syntax(value: &str) -> bool {
 
 pub fn parse_lcc_call(value: &str) -> Option<LccCall<'_>> {
     let value = value.trim();
-    let parsed = book_model::parse_lcc_prefix(value)?;
+    let parsed = crate::parse_lcc_prefix(value)?;
     Some(LccCall { letters: parsed.letters, number: parsed.number.parse().ok()?, remainder: parsed.remainder })
 }
 

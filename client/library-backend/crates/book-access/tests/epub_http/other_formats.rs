@@ -8,12 +8,12 @@ use std::{
 use axum::{Router, routing::get};
 use book_access::{AsyncBookSource, FetchFuture, RemoteFile, RemoteFileError, SparseBookSource, remote_file};
 use book_content::comic::ComicBook;
-use sync_common::BookId;
+use content_address::BookId;
 
 use super::opening::{Fixture, serve};
 
 async fn server(bytes: Vec<u8>, legacy: bool) -> (Fixture, reqwest::Client, reqwest::Url, tokio::task::JoinHandle<()>) {
-    let fixture = Fixture { bytes: bytes.into(), requests: Arc::default(), hash: BookId::new(&"d".repeat(64)), legacy, delay_ms: 0 };
+    let fixture = Fixture { bytes: bytes.into(), requests: Arc::default(), hash: BookId::from_bytes([0xdd; 32]), legacy, delay_ms: 0 };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/book", listener.local_addr().unwrap()).parse().unwrap();
     let app = Router::new().route("/book", get(serve)).with_state(fixture.clone());

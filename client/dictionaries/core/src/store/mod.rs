@@ -1,6 +1,8 @@
 //! Dictionary lifecycle and lookup, independent of application sessions.
+use crate::catalog::{CuratedDictionary, language};
 use crate::{
-    Body, DICT_FILE, DICTZIP_FILE, Definition, Dictionary, DictionaryFile, DictionaryInfo, DictionaryLookup, DictionaryMatches, DictionarySnapshot, IDX_FILE, IFO_FILE, MAX_INDEX_BYTES, OperationResult as Result, ReadAt, SYN_FILE, can_lookup, prepare_import,
+    Body, DICT_FILE, DICTZIP_FILE, Definition, Dictionary, DictionaryFile, DictionaryInfo, DictionaryLookup, DictionaryMatches, DictionarySnapshot, IDX_FILE, IFO_FILE, MAX_INDEX_BYTES, OperationResult as Result, ReadAt, SYN_FILE,
+    can_lookup, prepare_import,
 };
 use client_platform_runtime::executor::{BackendSend, run_blocking};
 use std::collections::{HashMap, hash_map::Entry};
@@ -80,7 +82,7 @@ impl<S: Storage> DictionaryStore<S> {
         self.install(input.read().await?, None).await
     }
 
-    async fn install(&self, input: Vec<DictionaryFile>, curated: Option<&dictionary_catalog::CuratedDictionary>) -> Result<Vec<DictionaryInfo>> {
+    async fn install(&self, input: Vec<DictionaryFile>, curated: Option<&CuratedDictionary>) -> Result<Vec<DictionaryInfo>> {
         let (mut metadata, components) = run_blocking(move || prepare_import(input)).await.map_err(crate::OperationError::operation)??;
         let _guard = self.storage.lock().await;
         let mut catalog = self.catalog().await?;
@@ -146,7 +148,7 @@ impl<S: Storage> DictionaryStore<S> {
         if !can_lookup(query) {
             return Err("Select a word or short phrase to look up".into());
         }
-        let languages: Vec<_> = languages.iter().filter_map(|tag| dictionary_catalog::language(tag)).collect();
+        let languages: Vec<_> = languages.iter().filter_map(|tag| language(tag)).collect();
         let mut indexes = self.storage.lock().await;
         let catalog = self.catalog().await?;
         indexes.retain(|id, _| catalog.iter().any(|item| &item.id == id));
@@ -158,7 +160,7 @@ impl<S: Storage> DictionaryStore<S> {
                 break;
             }
             for item in &catalog {
-                let other_language = !languages.is_empty() && item.metadata.language.as_deref().and_then(dictionary_catalog::language).is_some_and(|language| !languages.contains(&language));
+                let other_language = !languages.is_empty() && item.metadata.language.as_deref().and_then(language).is_some_and(|language| !languages.contains(&language));
                 if other_language != fallback {
                     continue;
                 }

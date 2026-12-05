@@ -1,6 +1,6 @@
 //! Android synthesizes installed offline voices; Rust retains ownership of playback.
-use crate::SpeechError;
 use super::{Audio, DeviceVoice, pcm};
+use crate::SpeechError;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{
@@ -122,7 +122,7 @@ impl Drop for Pending {
     }
 }
 
-pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -> bool, mut emit: impl FnMut(Audio) -> bool) -> Result<(), SpeechError> {
+pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -> bool) -> Result<Audio, SpeechError> {
     let request = NEXT.fetch_add(1, Ordering::Relaxed);
     let job = Arc::new(Job::default());
     jobs().lock().map_err(|_| "Local voice requests were interrupted.")?.insert(request, job.clone());
@@ -148,8 +148,7 @@ pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -
     if state.bytes.is_empty() {
         return Err("The installed local voice returned no audio. Check that its voice data is installed.".into());
     }
-    let audio = pcm::decode(&state.bytes, state.format, state.channels, state.rate)?;
-    if emit(audio) { Ok(()) } else { Err("Cancelled".into()) }
+    pcm::decode(&state.bytes, state.format, state.channels, state.rate)
 }
 
 #[cfg(test)]

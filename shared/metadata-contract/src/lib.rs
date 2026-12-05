@@ -1,4 +1,6 @@
+pub mod record_transport;
 pub mod wikidata;
+pub mod works;
 pub use wikidata::*;
 pub mod audible;
 pub mod authority_subjects;
@@ -50,7 +52,7 @@ pub struct AuthoritySubjectMatch {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EditionIdentityResult {
     pub query_id: String,
-    pub status: EditionIdentityStatus,
+    pub status: IdentityStatus,
     /// Present only for a uniquely supported edition identity.
     pub matched: Option<EditionIdentityMatch>,
     /// Bounded alternatives for an ambiguous result. Empty for other statuses.
@@ -61,8 +63,8 @@ pub struct EditionIdentityResult {
     pub candidates_truncated: bool,
     #[serde(default)]
     pub authority_subjects: Option<AuthoritySubjectMatch>,
-    /// Computed from the complete candidate set before display truncation or
-    /// edition ranking. An empty result means the sibling fallback abstained.
+    /// Computed before display truncation or edition ranking. `sample` records
+    /// whether work-scoped evidence was bounded. Empty subjects mean abstention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sibling_subjects: Option<SiblingSubjectConsensus>,
 }
@@ -76,6 +78,16 @@ pub struct SiblingSubjectConsensus {
     /// No subject reached the threshold; only the highest support ties remain.
     #[serde(default)]
     pub used_highest_support_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<SiblingSubjectSample>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SiblingSubjectSample {
+    pub examined_editions: usize,
+    pub classified_edition_limit: usize,
+    /// Support fractions describe the selected sample when more evidence exists.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -86,15 +98,17 @@ pub struct SiblingSubjectSupport {
     pub path: String,
     pub supporting_editions: usize,
     /// Each edition splits one vote across its distinct deepest subjects.
-    /// The denominator is all directly classified compatible editions.
+    /// The denominator is the directly classified compatible observations used
+    /// by the consensus, which may be a bounded sample.
     #[serde(default)]
     pub support_fraction: f64,
     pub evidence: Vec<ClassificationEvidence>,
 }
 
+/// Resolution status shared by edition and work identity lookups.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EditionIdentityStatus {
+pub enum IdentityStatus {
     Matched,
     NoMatch,
     Ambiguous,
@@ -148,7 +162,7 @@ pub struct RichIsbnMetadataResult {
     pub matches: Vec<RichWorkMetadataMatch>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RichWorkMetadataMatch {
     pub open_library_work_id: Option<String>,
     pub exact_edition_ids: Vec<String>,
@@ -224,14 +238,6 @@ pub struct SnapshotDescription {
     pub imported_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct IsbnClassificationResult {
-    pub requested_isbn: String,
-    pub canonical_isbn13: Option<String>,
-    pub status: LookupStatus,
-    pub matches: Vec<WorkClassificationMatch>,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LookupStatus {
@@ -241,24 +247,17 @@ pub enum LookupStatus {
     Ambiguous,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct WorkClassificationMatch {
-    pub open_library_work_id: Option<String>,
-    pub exact_edition_ids: Vec<String>,
-    pub classifications: Vec<Classification>,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AuthorMetadata {
     pub open_library_author_id: String,
     pub name: Option<String>,
-    pub identifiers: Vec<AuthorIdentifier>,
-    pub source: AuthorSource,
+    pub identifiers: Vec<AuthorityIdentifier>,
+    pub source: EvidenceScope,
     pub position: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct AuthorIdentifier {
+#[derive(Clone, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct AuthorityIdentifier {
     pub authority: String,
     pub value: String,
 }
@@ -273,9 +272,10 @@ impl AuthorMetadata {
     }
 }
 
+/// Whether evidence belongs to the exact edition or its work.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AuthorSource {
+pub enum EvidenceScope {
     ExactEdition,
     Work,
 }
@@ -287,7 +287,7 @@ pub struct Classification {
     pub evidence: Vec<ClassificationEvidence>,
     pub scheme: ClassificationScheme,
     pub notation: String,
-    pub source: ClassificationSource,
+    pub source: EvidenceScope,
 }
 
 /// Provenance for classification evidence.
@@ -308,13 +308,6 @@ pub enum ClassificationScheme {
     Bisac,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClassificationSource {
-    ExactEdition,
-    Work,
-}
-
 /// Normalizes a bibliographic call number to the stable class notation used
 /// for cross-edition consensus. LCC cutters and item years must not create
 /// separate votes. Dewey segmentation marks are normalized.
@@ -327,7 +320,7 @@ pub fn classification_consensus_notation(scheme: ClassificationScheme, notation:
             valid.then_some(value)
         }
         ClassificationScheme::LibraryOfCongress => {
-            let parsed = book_model::parse_lcc_prefix(notation)?;
+            let parsed = subject_taxonomy::parse_lcc_prefix(notation)?;
             Some(format!("{}{}", parsed.letters, parsed.number))
         }
 
@@ -360,7 +353,7 @@ impl EditionClassificationConsensus {
                 edition_ids.join(",")
             };
             matched.classifications.retain(|classification| {
-                if classification.source == ClassificationSource::ExactEdition {
+                if classification.source == EvidenceScope::ExactEdition {
                     if let Some(notation) = classification_consensus_notation(classification.scheme, &classification.notation) {
                         self.support.entry((classification.scheme, notation)).or_default().insert(edition_group.clone());
                     }
@@ -370,9 +363,7 @@ impl EditionClassificationConsensus {
                 }
             });
             for author in &mut matched.authors {
-                if author.source == AuthorSource::ExactEdition {
-                    author.source = AuthorSource::Work;
-                }
+                author.source = EvidenceScope::Work;
             }
         }
     }
@@ -380,7 +371,7 @@ impl EditionClassificationConsensus {
     /// Returns normalized classifications supported by at least two distinct
     /// edition groups.
     pub fn classifications(self) -> Vec<Classification> {
-        self.support.into_iter().filter_map(|((scheme, notation), edition_groups)| (edition_groups.len() >= 2).then_some(Classification { evidence: Vec::new(), scheme, notation, source: ClassificationSource::Work })).collect()
+        self.support.into_iter().filter_map(|((scheme, notation), edition_groups)| (edition_groups.len() >= 2).then_some(Classification { evidence: Vec::new(), scheme, notation, source: EvidenceScope::Work })).collect()
     }
 }
 
@@ -398,7 +389,7 @@ where
             *support.entry(classification).or_default() += 1;
         }
     }
-    support.into_iter().filter_map(|((scheme, notation), votes)| (votes >= 2).then_some(Classification { evidence: Vec::new(), scheme, notation, source: ClassificationSource::Work })).collect()
+    support.into_iter().filter_map(|((scheme, notation), votes)| (votes >= 2).then_some(Classification { evidence: Vec::new(), scheme, notation, source: EvidenceScope::Work })).collect()
 }
 
 /// Keeps classification consensus across editions while removing small,
@@ -409,7 +400,7 @@ where
 /// call-number counts here cannot distinguish sparse evidence from an outlier.
 pub fn filter_classification_outliers(classifications: impl IntoIterator<Item = Classification>, similarity_keys: impl Fn(ClassificationScheme, &str) -> Vec<String>) -> Vec<Classification> {
     let mut evidence = BTreeMap::<(ClassificationScheme, String), BTreeSet<ClassificationEvidence>>::new();
-    let mut unique = BTreeMap::<(ClassificationScheme, String), ClassificationSource>::new();
+    let mut unique = BTreeMap::<(ClassificationScheme, String), EvidenceScope>::new();
     for classification in classifications {
         evidence.entry((classification.scheme, classification.notation.clone())).or_default().extend(classification.evidence);
         unique.entry((classification.scheme, classification.notation)).and_modify(|source| *source = (*source).min(classification.source)).or_insert(classification.source);
@@ -435,7 +426,7 @@ pub fn filter_classification_outliers(classifications: impl IntoIterator<Item = 
     unique
         .into_iter()
         .filter_map(|((scheme, notation), source)| {
-            let keep = if source == ClassificationSource::ExactEdition || scheme == ClassificationScheme::LibraryOfCongress {
+            let keep = if source == EvidenceScope::ExactEdition || scheme == ClassificationScheme::LibraryOfCongress {
                 true
             } else {
                 let keys = classification_keys.get(&(scheme, notation.clone())).map(Vec::as_slice).unwrap_or_default();
@@ -453,7 +444,7 @@ mod classification_merge_tests {
     #[test]
     fn lcc_merges_preserve_secondary_evidence_and_deduplicate_variants() {
         let codes = (3370..3380).map(|number| format!("B{number}")).chain(["BC135".into(), "BC135".into()]);
-        let classifications = codes.map(|notation| Classification { evidence: Vec::new(), scheme: ClassificationScheme::LibraryOfCongress, notation, source: ClassificationSource::Work });
+        let classifications = codes.map(|notation| Classification { evidence: Vec::new(), scheme: ClassificationScheme::LibraryOfCongress, notation, source: EvidenceScope::Work });
         let merged = filter_classification_outliers(classifications, |_, notation| vec![if notation.starts_with("BC") { "Logic".into() } else { "Author".into() }]);
         assert_eq!(merged.len(), 11);
         assert_eq!(merged.iter().filter(|code| code.notation == "BC135").count(), 1);

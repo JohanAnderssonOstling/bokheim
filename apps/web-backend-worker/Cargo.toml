@@ -10,7 +10,8 @@ crate-type = ["cdylib"]
 [features]
 
 [dependencies]
-operation-failure = { path = "../../client/client-protocol/crates/operation-failure" }
+cpu-contract = { path = "../../client/cpu-contract" }
+operation-failure = { path = "../../client/operation-failure" }
 blake3 = "1"
 book-model = { path = "../../shared/book-model" }
 app = { path = "../../client/app", default-features = false }

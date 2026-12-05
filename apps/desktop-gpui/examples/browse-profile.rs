@@ -15,7 +15,9 @@ fn main() {
     let backend = BackendLaunch::initialize(AppDataLocation::native_path(directory)).expect("open profile directory");
     let input = std::env::var("BOKHEIM_BROWSE_PROFILE_INPUT").ok();
     gpui_platform::application().with_assets(ui_components::Assets).run(move |cx| {
-        desktop_gpui::open_ui(backend, desktop_gpui::UiLaunchOptions::DESKTOP, None, None, cx);
+        if let Some((_, backend)) = desktop_gpui::open_ui(backend, desktop_gpui::UiLaunchOptions::DESKTOP, None, None, cx) {
+            backend.start_background();
+        }
         if let Some(input) = input {
             let window = cx.windows()[0];
             cx.spawn(async move |cx| {

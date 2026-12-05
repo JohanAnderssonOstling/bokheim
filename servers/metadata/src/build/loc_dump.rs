@@ -1,20 +1,12 @@
 //! ISBN/LCC evidence imported into the existing metadata snapshot from LC MARC.
 
 use crate::Isbn13;
-use crate::{
-    Classification, ClassificationScheme, ClassificationSource, Connection, LookupStatus, MAX_DESCRIPTION_BYTES, MetadataError, RichIsbnMetadataResult, RichWorkMetadataMatch, SubjectHeading, WorkClassificationMatch, error, sql_placeholders,
-};
+use crate::{error, sql_placeholders, Classification, ClassificationScheme, Connection, EvidenceScope, LookupStatus, MetadataError, RichIsbnMetadataResult, RichWorkMetadataMatch, SubjectHeading, MAX_DESCRIPTION_BYTES};
 use rusqlite::params_from_iter;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn lookup_lcc(connection: &Connection, isbn13: Isbn13) -> Result<BTreeSet<String>, MetadataError> {
-    let mut statement = connection.prepare_cached("SELECT DISTINCT notation FROM isbn_lcc WHERE isbn13=?1 ORDER BY notation").map_err(error)?;
-    let rows = statement.query_map([isbn13], |row| row.get::<_, String>(0)).map_err(error)?;
-    rows.collect::<Result<BTreeSet<_>, _>>().map_err(error)
-}
-
-pub(crate) fn merge_lcc(matches: &mut Vec<WorkClassificationMatch>, codes: BTreeSet<String>) {
+pub(crate) fn merge_lcc(matches: &mut Vec<RichWorkMetadataMatch>, codes: BTreeSet<String>) {
     // Do not attach one ISBN's evidence to conflicting Open Library works.
     if matches.len() > 1 {
         return;
@@ -25,14 +17,14 @@ pub(crate) fn merge_lcc(matches: &mut Vec<WorkClassificationMatch>, codes: BTree
     }
     if matches.is_empty() {
         // An authority record is not an Open Library edition: never manufacture OL IDs.
-        matches.push(WorkClassificationMatch { open_library_work_id: None, exact_edition_ids: Vec::new(), classifications: Vec::new() });
+        matches.push(RichWorkMetadataMatch::default());
     }
     let classifications = &mut matches[0].classifications;
     for notation in codes {
         if let Some(existing) = classifications.iter_mut().find(|c| c.scheme == ClassificationScheme::LibraryOfCongress && c.notation == notation) {
-            existing.source = ClassificationSource::ExactEdition;
+            existing.source = EvidenceScope::ExactEdition;
         } else {
-            classifications.push(Classification { evidence: Vec::new(), scheme: ClassificationScheme::LibraryOfCongress, notation, source: ClassificationSource::ExactEdition });
+            classifications.push(Classification { evidence: Vec::new(), scheme: ClassificationScheme::LibraryOfCongress, notation, source: EvidenceScope::ExactEdition });
         }
     }
     classifications.sort();

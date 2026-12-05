@@ -209,6 +209,7 @@ pub struct TreeState {
     scroll_handle: ListState,
     pending_scroll: Option<(usize, ScrollStrategy)>,
     selected_ix: Option<usize>,
+    keyboard_navigation: bool,
     right_clicked_ix: Option<usize>,
     render_item: Rc<dyn Fn(usize, &TreeEntry, bool, &mut Window, &mut App) -> ListItem>,
     context_menu_builder: Option<
@@ -223,6 +224,7 @@ impl TreeState {
     pub fn new(cx: &mut App) -> Self {
         Self {
             selected_ix: None,
+            keyboard_navigation: true,
             right_clicked_ix: None,
             focus_handle: cx.focus_handle(),
             scroll_handle: ListState::new(0, ListAlignment::Top, px(500.)),
@@ -231,6 +233,12 @@ impl TreeState {
             render_item: Rc::new(|_, _, _, _, _| ListItem::new(0)),
             context_menu_builder: None,
         }
+    }
+
+    /// Enable arrow-key navigation and Enter activation.
+    pub fn keyboard_navigation(mut self, enabled: bool) -> Self {
+        self.keyboard_navigation = enabled;
+        self
     }
 
     /// Set the tree items.
@@ -676,11 +684,7 @@ impl RenderOnce for Tree {
             .id(self.id)
             .key_context(CONTEXT)
             .track_focus(&focus_handle)
-            .on_action(window.listener_for(&self.state, TreeState::on_action_confirm))
-            .on_action(window.listener_for(&self.state, TreeState::on_action_left))
-            .on_action(window.listener_for(&self.state, TreeState::on_action_right))
-            .on_action(window.listener_for(&self.state, TreeState::on_action_up))
-            .on_action(window.listener_for(&self.state, TreeState::on_action_down))
+            .when(self.state.read(cx).keyboard_navigation, |this| this.on_action(window.listener_for(&self.state, TreeState::on_action_confirm)).on_action(window.listener_for(&self.state, TreeState::on_action_left)).on_action(window.listener_for(&self.state, TreeState::on_action_right)).on_action(window.listener_for(&self.state, TreeState::on_action_up)).on_action(window.listener_for(&self.state, TreeState::on_action_down)))
             .size_full()
             .child(self.state)
             .refine_style(&self.style)

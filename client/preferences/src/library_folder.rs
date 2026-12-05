@@ -62,7 +62,7 @@ impl crate::Client {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use client_platform_runtime::executor::run_blocking;
-            let root = self.root.clone();
+            let root = self.store.storage_root().to_owned();
             let saved = run_blocking(move || library_save_location(&root)).await.map_err(io::Error::other)??;
             Ok(Some(saved.unwrap_or_else(|| fallback.to_owned())))
         }
@@ -76,9 +76,9 @@ impl crate::Client {
     pub async fn set_default_library_save_location(&self, path: String) -> io::Result<String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use client_platform_runtime::storage_queue;
-            let root = self.root.clone();
-            storage_queue::run(move || set_library_save_location(&root, &path)).await.map_err(io::Error::other)?
+            use client_platform_runtime::executor::run_blocking;
+            let root = self.store.storage_root().to_owned();
+            run_blocking(move || set_library_save_location(&root, &path)).await.map_err(io::Error::other)?
         }
         #[cfg(target_arch = "wasm32")]
         {

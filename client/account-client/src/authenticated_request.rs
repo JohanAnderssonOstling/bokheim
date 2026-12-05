@@ -1,6 +1,6 @@
 //! One authorization attempt and at most one renewal, pinned to its account.
 
-use crate::{AccountSession, AccountSessionError, AuthError, Session, SessionFuture, SessionPersistence};
+use crate::{AccountSession, AccountSessionError, AuthError, Session, SessionFuture};
 use std::future::Future;
 
 /// Account capabilities can restrict which live session is authorized without
@@ -55,7 +55,7 @@ where
     }
 }
 
-impl<P: SessionPersistence> SessionAuthority for AccountSession<P> {
+impl SessionAuthority for AccountSession {
     fn current(&self) -> SessionFuture<'_, Result<Option<Session>, AccountSessionError>> {
         Box::pin(AccountSession::session(self))
     }

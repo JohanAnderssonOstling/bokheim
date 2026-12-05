@@ -1,10 +1,10 @@
 //! Android startup and GPUI binding. Downloads never invoke the package installer.
 pub use crate::update_binding::healthy;
-use update_client::UpdateError;
 use browser_ui::{UpdateAction, UpdateControls, UpdateView};
 use gpui::{App, Entity};
-use linux_update_host::android::AndroidHost;
+use native_update_host::android::AndroidHost;
 use std::{path::Path, sync::OnceLock};
+use update_client::UpdateError;
 
 type Bridge = dyn Fn(&str) -> Result<String, UpdateError> + Send + Sync;
 static BRIDGE: OnceLock<Box<Bridge>> = OnceLock::new();

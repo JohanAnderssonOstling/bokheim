@@ -5,16 +5,15 @@ edition = "2021"
 publish = false
 
 [dependencies]
-client-protocol = { path = "../../../client-protocol" }
+operation-failure = { path = "../../../operation-failure" }
 library-model = { path = "../../../library-model" }
-library-replica = { path = "../library-replica" }
 book-access = { path = "../book-access" }
 content-address = { path = "../../../../shared/content-address" }
 client-platform-runtime = { path = "../../../platforms/runtime" }
 thumbnail-contract = { path = "../../../../shared/thumbnail-contract" }
-sync-common = { path = "../../../../shared/sync-common" }
 blake3 = "1"
 futures-util = { version = "0.3", features = ["io"] }
+tokio = { version = "1", features = ["sync"] }
 log = "0.4"
 uuid = { version = "1", features = ["v4"] }
 
@@ -41,6 +40,3 @@ reqwest = { workspace = true, features = ["stream"] }
 zip.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tempfile = "3"
-
-[target.'cfg(target_os = "android")'.dependencies]
-client-platform-android = { path = "../../../platforms/android" }

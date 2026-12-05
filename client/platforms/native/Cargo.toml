@@ -7,7 +7,7 @@ edition = "2021"
 websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:tokio", "dep:futures-util"]
 
 [dependencies]
-client-platform-runtime = { path = "../runtime" }
+client-platform-runtime-core = { path = "../runtime/crates/core" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"], optional = true }

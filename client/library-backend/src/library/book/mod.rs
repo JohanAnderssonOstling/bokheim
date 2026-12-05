@@ -3,24 +3,26 @@
 //! Hosts provide local readers and supported
 //! streaming mechanisms; metadata selection and remote access are common.
 
-use crate::book::{BookSource, ResolvedBookData};
-use crate::library::LibraryResources;
-use crate::BackendError;
 use crate::BookId;
 use crate::BoxedBookReader;
+use crate::LibraryError;
+use crate::library::LibraryHandle;
 use book_access::{AsyncBookSource, SparseBookSource};
-use book_content::BookFormat as TextBookFormat;
-use book_model::BookFormat;
+use book_content::{BookFormat as TextBookFormat, ReadingBook};
+use book_model::{BookFormat, PdfReaderMetadata, BookLocation};
 use library_database::LocalBookInfo;
-use library_placement::LibraryState;
+use library_files::AssetStore;
+#[cfg(not(target_arch = "wasm32"))]
+use remote_book_access::RemoteBookAccess;
 use remote_book_access::{describe_archive, describe_remote_file};
+use std::sync::Arc;
 
 mod annotations;
 mod progress;
 pub(super) mod reading;
 mod reads;
 mod text_cache;
-pub use text_cache::TextCache;
+pub use text_cache::BookPreparationError;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod browser;
@@ -32,7 +34,31 @@ mod host;
 #[path = "web.rs"]
 mod host;
 pub use host::AudiobookBook;
-pub(crate) use host::Opened;
+
+/// Content ready for its format-specific reader. Text owns its prepared
+/// documents and resource access regardless of how it was opened.
+pub enum ReaderBook {
+    Text(Arc<ReadingBook>),
+    Comic(DocumentBook),
+    Pdf(PdfBook),
+    Audiobook(AudiobookBook),
+}
+
+/// A reader opening owns its canonical identity, prepared content and resume state.
+pub struct ReaderOpening {
+    pub book_id: BookId,
+    pub content: ReaderBook,
+    /// Unavailable resume state opens at the beginning.
+    pub position: Option<BookLocation>,
+}
+
+/// Audio resources and durable state selected together for one playback opening.
+pub struct PlaybackOpening {
+    pub content: AudiobookBook,
+    pub position_ms: u64,
+    pub metadata: Option<library_model::PlaybackMetadata>,
+    pub track: Option<book_model::AudiobookTrack>,
+}
 
 /// Opening a document and opening audio produce different usable resources.
 pub enum ResolvedBook {
@@ -41,27 +67,10 @@ pub enum ResolvedBook {
     Audiobook(AudiobookBook),
 }
 impl ResolvedBook {
-    pub fn format(&self) -> BookFormat {
-        match self {
-            Self::Document(book) => book.format.into(),
-            Self::Pdf(_) => BookFormat::Pdf,
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Audiobook(book) => book.format,
-            #[cfg(target_arch = "wasm32")]
-            Self::Audiobook(book) => book.metadata.format,
-        }
-    }
     pub fn into_document(self) -> Result<DocumentBook, String> {
         match self {
             Self::Document(book) => Ok(book),
             Self::Pdf(_) | Self::Audiobook(_) => Err("expected a text or comic document".into()),
-        }
-    }
-
-    pub fn into_pdf(self) -> Result<PdfBook, String> {
-        match self {
-            Self::Pdf(book) => Ok(book),
-            Self::Document(_) | Self::Audiobook(_) => Err("expected a PDF document".into()),
         }
     }
 }
@@ -74,18 +83,8 @@ pub enum DocumentFormat {
     Comic,
 }
 
-impl DocumentFormat {
-    async fn prepare_archive(self, source: SparseBookSource) -> Result<AsyncBookSource, BackendError> {
-        match self {
-            Self::Text(TextBookFormat::Epub) => book_access::prepare_epub(source).await.map_err(BackendError::operation),
-            Self::Comic => Ok(source.into()),
-            _ => Err(BackendError::message("expected an EPUB or comic archive")),
-        }
-    }
-}
-
 impl TryFrom<BookFormat> for DocumentFormat {
-    type Error = BackendError;
+    type Error = LibraryError;
 
     fn try_from(format: BookFormat) -> Result<Self, Self::Error> {
         match format {
@@ -93,54 +92,30 @@ impl TryFrom<BookFormat> for DocumentFormat {
             BookFormat::Mobi => Ok(Self::Text(TextBookFormat::Mobi)),
             BookFormat::Fb2 => Ok(Self::Text(TextBookFormat::Fb2)),
             BookFormat::Cbz => Ok(Self::Comic),
-            BookFormat::Pdf | BookFormat::M4b | BookFormat::Mp3Folder => Err(BackendError::message("expected a text or comic document format")),
-        }
-    }
-}
-
-impl From<DocumentFormat> for BookFormat {
-    fn from(format: DocumentFormat) -> Self {
-        match format {
-            DocumentFormat::Text(TextBookFormat::Epub) => Self::Epub,
-            DocumentFormat::Text(TextBookFormat::Mobi) => Self::Mobi,
-            DocumentFormat::Text(TextBookFormat::Fb2) => Self::Fb2,
-            DocumentFormat::Comic => Self::Cbz,
+            BookFormat::Pdf | BookFormat::M4b | BookFormat::Mp3Folder => Err(LibraryError::from("expected a text or comic document format")),
         }
     }
 }
 
 /// The seekable PDF input and the metadata pinned to that same file revision.
 pub struct PdfBook {
-    pub path: String,
     pub reader: BoxedBookReader,
-    pub metadata: Option<pdf_view_common::PdfReaderMetadata>,
+    pub metadata: Option<PdfReaderMetadata>,
 }
 
 pub struct DocumentBook {
-    pub path: String,
     pub format: DocumentFormat,
-    pub source: DocumentSource,
+    pub source: AsyncBookSource,
     remote: bool,
 }
-impl DocumentBook {
-    pub fn new(path: String, format: DocumentFormat, reader: BoxedBookReader) -> Self {
-        Self { path, format, source: DocumentSource::Reader(reader), remote: false }
-    }
-}
-
-/// Text books and comics share asynchronous sources; PDF retains its seekable input.
-pub enum DocumentSource {
-    Reader(BoxedBookReader),
-    Async(book_access::AsyncBookSource),
-}
 
 impl DocumentBook {
-    pub fn from_async_source(path: String, format: DocumentFormat, source: book_access::AsyncBookSource) -> Self {
-        Self { path, format, source: DocumentSource::Async(source), remote: false }
+    pub fn from_async_source(format: DocumentFormat, source: AsyncBookSource) -> Self {
+        Self { format, source, remote: false }
     }
 
-    pub fn from_remote_source(path: String, format: DocumentFormat, source: book_access::AsyncBookSource) -> Self {
-        Self { path, format, source: DocumentSource::Async(source), remote: true }
+    pub fn from_remote_source(format: DocumentFormat, source: AsyncBookSource) -> Self {
+        Self { format, source, remote: true }
     }
 
     pub fn is_remote(&self) -> bool {
@@ -148,24 +123,51 @@ impl DocumentBook {
     }
 }
 
-impl LibraryResources {
-    async fn remote_book_source(&self, storage: &LibraryState, hash: BookId, format: BookFormat) -> Result<ResolvedBookData, BackendError> {
-        if matches!(format, BookFormat::Epub | BookFormat::Cbz) {
-            let (source, tail) = describe_archive(self.sync.http_client(), &self.account, self.id, hash).await.map_err(BackendError::operation)?;
-            return Ok(ResolvedBookData { pdf_metadata: None, format, source: BookSource::RemoteArchive { source, tail } });
+impl LibraryHandle {
+    /// Open one remote source; cached text needs its resources without text prefetch.
+    async fn remote_document_source(&self, hash: BookId, format: DocumentFormat, prefetch: bool) -> Result<AsyncBookSource, LibraryError> {
+        let library = &self.owner.resources;
+        let archive = matches!(format, DocumentFormat::Text(TextBookFormat::Epub) | DocumentFormat::Comic);
+        let (source, seed) = if archive { describe_archive(&library.http_client, &library.account, library.id, hash).await? } else { describe_remote_file(&library.http_client, &library.account, library.id, hash).await? };
+        let length = source.length;
+        #[cfg(not(target_arch = "wasm32"))]
+        let access = RemoteBookAccess::new(library.http_client.clone(), library.account.clone(), library.id, source);
+        if archive {
+            let offset = length.checked_sub(seed.len() as u64).ok_or_else(|| std::io::Error::other("invalid ZIP tail"))?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let sparse = {
+                let sparse = SparseBookSource::remote(length, offset, seed, access.clone().fetch())?;
+                if prefetch { sparse.with_remote_prefetch(access.batch_fetch())? } else { sparse }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let sparse = {
+                let sparse = SparseBookSource::browser(length, offset, seed, host::range_fetch(self.clone(), source.clone()))?;
+                if prefetch { sparse.with_browser_prefetch(host::batch_fetch(self.clone(), source)) } else { sparse }
+            };
+            if prefetch && format == DocumentFormat::Text(TextBookFormat::Epub) {
+                return book_access::prepare_epub(sparse).await.map_err(LibraryError::from);
+            }
+            return Ok(sparse.into());
         }
-        let (source, prefix) = describe_remote_file(self.sync.http_client(), &self.account, self.id, hash).await.map_err(BackendError::operation)?;
-        let pdf_metadata = storage.database().pdf_metadata(&hash).await?;
-        Ok(ResolvedBookData { pdf_metadata, format, source: BookSource::Remote { source, prefix } })
+        #[cfg(not(target_arch = "wasm32"))]
+        let source = AsyncBookSource::remote(length, seed, access.fetch())?;
+        #[cfg(target_arch = "wasm32")]
+        let source = AsyncBookSource::browser(length, seed, host::range_fetch(self.clone(), source))?;
+        Ok(source)
     }
 
-    pub(crate) async fn prepare_book_for_reader(&self, storage: &LibraryState, hash: BookId) -> Result<Opened, BackendError> {
-        let info = storage.database().local_book_info(&hash).await?;
-        if let Some(book) = host::local(self, storage, hash, &info).await? {
+    pub(crate) async fn prepare_book_for_reader(&self, storage: &AssetStore, hash: BookId) -> Result<ResolvedBook, LibraryError> {
+        let resources = &self.owner.resources;
+        let info = resources.database.run(move |database| database.local_book_info(&hash)).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let library = &**resources;
+        #[cfg(target_arch = "wasm32")]
+        let library = self;
+        if let Some(book) = host::local(library, storage, hash, &info).await? {
             return Ok(book);
         }
 
-        self.account.require_session().await.map_err(|error| BackendError::classified(client_protocol::Failure::SignInRequired, error.to_string()))?;
+        resources.account.require_session().await.map_err(|error| LibraryError::from(operation_failure::OperationError::classified(operation_failure::Failure::SignInRequired, error.to_string())))?;
 
         host::remote(self, storage, hash, &info).await
     }

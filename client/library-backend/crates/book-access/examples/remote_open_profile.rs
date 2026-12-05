@@ -11,15 +11,15 @@ use std::{
     hint::black_box,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use book_access::AsyncBookSource;
 use book_content::{Book, BookFormat};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Clone)]
 struct Request {
@@ -116,7 +116,7 @@ async fn sample(bytes: Arc<[u8]>, delay_ms: u64) -> Value {
     json!({"simulated_request_delay_ms": delay_ms, "total_ms": total_ms, "prefix_ms": prefix_ms, "container_open_ms": open_ms, "eager_preparation_ms": preparation_ms,
         "requests": requests.len(), "transferred_bytes": transferred, "unique_bytes": unique, "repeated_bytes": transferred as u64 - unique,
         "peak_concurrent_requests": transfers.peak.load(Ordering::Relaxed), "readers_created": readers.load(Ordering::Relaxed),
-        "documents": reading.document_uris().len(), "spine_bytes": reading.document_weights.iter().sum::<u64>(), "phases": phases, "trace": trace})
+        "documents": reading.document_uris().len(), "spine_bytes": reading.text.document_weights.iter().sum::<u64>(), "phases": phases, "trace": trace})
 }
 
 #[tokio::main]

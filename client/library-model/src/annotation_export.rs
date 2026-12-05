@@ -1,4 +1,4 @@
-//! Values shared by the export workflow and its future user interface.
+//! Values shared by the export workflow and its user interface.
 use book_model::{Annotation, BookDetails, BookFormat, BookTocEntry};
 use content_address::{BookId, ContentHash};
 use serde::{Deserialize, Serialize};
@@ -13,12 +13,14 @@ pub enum AnnotationExportFormat {
     Readest,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AnnotationExportConflict {
-    #[default]
-    KeepBoth,
-    Replace,
-    Skip,
+impl AnnotationExportFormat {
+    pub fn supports_book(self, format: BookFormat) -> bool {
+        match self {
+            Self::Markdown => true,
+            Self::Pdf => format == BookFormat::Pdf,
+            Self::Foliate | Self::Readest => format == BookFormat::Epub,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,9 +32,6 @@ pub struct AnnotationExportOptions {
     /// JSON output for transfers and explicit backend callers.
     #[serde(default = "install_readers_by_default")]
     pub install_readers: bool,
-    pub conflict: AnnotationExportConflict,
-    #[serde(default)]
-    pub overrides: Vec<AnnotationExportDestination>,
 }
 
 fn install_readers_by_default() -> bool {
@@ -97,7 +96,6 @@ pub struct AnnotationExportPlan {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum AnnotationExportOutcome {
     Written,
-    Skipped,
     Failed(String),
 }
 
@@ -114,9 +112,48 @@ pub struct AnnotationExportReport {
     pub results: Vec<AnnotationExportResult>,
 }
 
+impl AnnotationExportResult {
+    pub fn file_written(&self) -> bool {
+        matches!(self.outcome, AnnotationExportOutcome::Written) || self.failure.is_some_and(|failure| failure.file_written)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnnotationExportSummary {
+    pub written: usize,
+    /// Failed exports that did not save a file.
+    pub failed: usize,
+    /// Includes files saved successfully whose finishing steps failed.
+    pub has_errors: bool,
+    pub readers_updated: bool,
+    pub markdown_written: bool,
+}
+
+impl AnnotationExportReport {
+    pub fn summary(&self) -> AnnotationExportSummary {
+        let mut summary = AnnotationExportSummary::default();
+        for result in &self.results {
+            let written = result.file_written();
+            if written {
+                summary.written += 1;
+                summary.markdown_written |= result.destination.format == AnnotationExportFormat::Markdown;
+            } else {
+                summary.failed += 1;
+            }
+            summary.has_errors |= matches!(result.outcome, AnnotationExportOutcome::Failed(_));
+            summary.readers_updated |= matches!(result.destination.format, AnnotationExportFormat::Foliate | AnnotationExportFormat::Readest) && matches!(result.outcome, AnnotationExportOutcome::Written);
+        }
+        summary
+    }
+}
+
 impl std::fmt::Display for AnnotationExportFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(formatter, "{:?}", self.kind) }
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:?}", self.kind)
+    }
 }
 impl operation_failure::Classified for AnnotationExportFailure {
-    fn failure(&self) -> Option<operation_failure::Failure> { self.cause }
+    fn failure(&self) -> Option<operation_failure::Failure> {
+        self.cause
+    }
 }

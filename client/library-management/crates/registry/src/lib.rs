@@ -3,6 +3,7 @@
 //! Registry and key/value behavior is identical on every target. Native code
 //! supplies real directory roots; the browser supplies SQLite VFS filenames.
 
+use account_contract::{LibraryId, LibraryStorage};
 #[cfg(not(target_arch = "wasm32"))]
 use client_platform_runtime::filesystem as fs;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,8 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::error::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::ErrorKind;
-use sync_common::LibraryId;
-use sync_common::storage::LibraryStorage;
 
 const DATABASE_FILENAME: &str = "app-state-v1.sqlite3";
 
@@ -28,16 +27,6 @@ const SCHEMA: &str = r#"
         library_id TEXT PRIMARY KEY NOT NULL,
         configuration BLOB NOT NULL
     ) STRICT;
-    CREATE TABLE IF NOT EXISTS pending_local_purge (
-        library_id TEXT PRIMARY KEY NOT NULL,
-        storage_path TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS app_value_member (
-        group_key TEXT NOT NULL,
-        member_key TEXT NOT NULL,
-        value BLOB NOT NULL,
-        PRIMARY KEY(group_key,member_key)
-    ) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS app_value (
         key TEXT PRIMARY KEY NOT NULL,
         value BLOB NOT NULL
@@ -101,9 +90,18 @@ impl LocalRegistry {
         let app_data_locator = app_data_locator.into();
         let default_library_root = default_library_root.into();
         let database_locator = LibraryRegistry::database_locator(&app_data_locator);
-        let mut connection = device_sqlite::open(database_locator, device_sqlite::OpenOptions::new().busy_timeout(std::time::Duration::from_secs(5)))?;
-        connection.execute_batch(SCHEMA)?;
-        configuration::migrate(&mut connection)?;
+        let connection = device_sqlite::open(database_locator, Some(std::time::Duration::from_secs(5)))?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let empty: bool = connection.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')", [], |row| row.get(0))?;
+        if version != 1 && !(version == 0 && empty) {
+            return Err(format!("unsupported device registry schema version {version}; expected a new registry or version 1").into());
+        }
+        if empty {
+            let transaction = connection.unchecked_transaction()?;
+            transaction.execute_batch(SCHEMA)?;
+            transaction.pragma_update(None, "user_version", 1)?;
+            transaction.commit()?;
+        }
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
             app_data_locator,
@@ -157,14 +155,6 @@ impl LocalRegistry {
             Some(locator) => locator,
             None => platform::allocate_library_location(library_root, &generated_id, requested_name)?,
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let pending_locator = fs::canonicalize(std::path::Path::new(&requested_locator)).unwrap_or_else(|_| std::path::PathBuf::from(&requested_locator)).to_string_lossy().into_owned();
-        #[cfg(target_arch = "wasm32")]
-        let pending_locator = requested_locator.clone();
-        let pending: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM pending_local_purge WHERE storage_path=?1)", [&pending_locator], |row| row.get(0))?;
-        if pending {
-            return Err("library location is pending deletion".into());
-        }
         let entry = platform::prepare_created_library(generated_id, requested_name, requested_locator)?;
         if self.is_detached(entry.library_id())? {
             return Err("library is pending deletion".into());
@@ -206,7 +196,7 @@ impl LocalRegistry {
     }
 
     pub fn is_detached(&mut self, library_id: &LibraryId) -> RegistryResult<bool> {
-        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM detached_library WHERE library_id=?1) OR EXISTS(SELECT 1 FROM pending_local_purge WHERE library_id=?1)", [library_id.to_string()], |row| row.get(0))?)
+        Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM detached_library WHERE library_id=?1)", [library_id.to_string()], |row| row.get(0))?)
     }
 
     pub fn pending_server_deletions(&mut self) -> RegistryResult<Vec<LibraryId>> {
@@ -221,36 +211,23 @@ impl LocalRegistry {
         Ok(())
     }
 
-    /// Hide the library and persist both server and local deletion intents
-    /// before physical cleanup can be interrupted.
-    pub fn begin_local_removal(&mut self, library_id: &LibraryId) -> RegistryResult<()> {
-        let entry = self.entry(library_id)?.ok_or("library is not registered")?;
-        let connection = &mut self.connection;
-        let transaction = connection.transaction()?;
-        transaction.execute("INSERT INTO pending_local_purge(library_id,storage_path) VALUES(?1,?2)", params![library_id.to_string(), entry.storage_locator()])?;
-        transaction.execute("INSERT OR IGNORE INTO detached_library(library_id) VALUES(?1)", [library_id.to_string()])?;
-        transaction.execute("DELETE FROM library_registry WHERE library_id=?1", [library_id.to_string()])?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    pub fn pending_local_purges(&mut self) -> RegistryResult<Vec<LibraryId>> {
-        let connection = &mut self.connection;
-        let mut statement = connection.prepare("SELECT library_id FROM pending_local_purge ORDER BY library_id")?;
-        let ids = statement.query_map([], |row| row.get::<_, String>(0))?.map(|row| Ok(LibraryId::parse_str(&row?)?)).collect();
-        ids
-    }
-
-    /// Physical cleanup is idempotent. Keep the purge record if any step fails.
-    pub fn complete_local_purge(&mut self, library_id: &LibraryId) -> RegistryResult<()> {
-        let locator: Option<String> = self.connection.query_row("SELECT storage_path FROM pending_local_purge WHERE library_id=?1", [library_id.to_string()], |row| row.get(0)).optional()?;
-        let Some(locator) = locator else { return Ok(()) };
+    /// Delete local state directly. A failed cleanup leaves the entry registered
+    /// so the user can retry the same command.
+    pub fn remove(&mut self, library_id: &LibraryId) -> RegistryResult<()> {
+        let Some(entry) = self.entry(library_id)? else { return Ok(()) };
+        let locator = entry.storage_locator();
         #[cfg(target_arch = "wasm32")]
-        platform::remove_database(&locator)?;
+        platform::remove_database(locator)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            platform::remove_library_state(library_id, &locator)?;
-            let database = self.library_database_locator(library_id, &locator);
+            platform::remove_library_state(library_id, locator)?;
+            let assets = join_locator(&self.app_data_locator, &format!("assets/{library_id}"));
+            match fs::remove_dir_all(&assets) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let database = self.library_database_locator(library_id, locator);
             for suffix in ["", "-wal", "-shm"] {
                 match fs::remove_file(format!("{database}{suffix}")) {
                     Ok(()) => {}
@@ -259,7 +236,10 @@ impl LocalRegistry {
                 }
             }
         }
-        self.connection.execute("DELETE FROM pending_local_purge WHERE library_id=?1", [library_id.to_string()])?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute("INSERT OR IGNORE INTO detached_library(library_id) VALUES(?1)", [library_id.to_string()])?;
+        transaction.execute("DELETE FROM library_registry WHERE library_id=?1", [library_id.to_string()])?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -270,30 +250,15 @@ impl LocalRegistry {
         let discovered = platform::discover_libraries(parent)?;
         let tx = self.connection.transaction()?;
         for entry in discovered {
-            let inserted = tx.execute("INSERT INTO library_registry(library_id,library_name,storage_path) SELECT ?1,?2,?3 WHERE NOT EXISTS (SELECT 1 FROM detached_library WHERE library_id=?1) AND NOT EXISTS (SELECT 1 FROM pending_local_purge WHERE library_id=?1) ON CONFLICT(library_id) DO NOTHING", params![entry.library_id.to_string(), entry.library_name, entry.storage_locator])?;
+            let inserted = tx.execute(
+                "INSERT INTO library_registry(library_id,library_name,storage_path) SELECT ?1,?2,?3 WHERE NOT EXISTS (SELECT 1 FROM detached_library WHERE library_id=?1) ON CONFLICT(library_id) DO NOTHING",
+                params![entry.library_id.to_string(), entry.library_name, entry.storage_locator],
+            )?;
             if inserted != 0 {
                 configuration::create(&tx, entry.library_id(), &LibraryConfiguration::Unbound { storage: LibraryStorage::Bokheim })?;
             }
         }
         tx.commit()?;
-        Ok(())
-    }
-
-    pub fn remove(&mut self, library_id: &LibraryId) -> RegistryResult<()> {
-        self.begin_local_removal(library_id)?;
-        self.complete_local_purge(library_id)
-    }
-
-    pub fn read_value_members(&mut self, group: &str) -> RegistryResult<Vec<Vec<u8>>> {
-        Ok(self.connection.prepare_cached("SELECT value FROM app_value_member WHERE group_key=?1 ORDER BY member_key")?.query_map([group], |row| row.get(0))?.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub fn write_value_member(&mut self, group: &str, member: &str, value: &[u8]) -> RegistryResult<()> {
-        self.connection.execute(
-            "INSERT INTO app_value_member(group_key,member_key,value) VALUES(?1,?2,?3)
-            ON CONFLICT(group_key,member_key) DO UPDATE SET value=excluded.value",
-            params![group, member, value],
-        )?;
         Ok(())
     }
 
@@ -307,10 +272,7 @@ impl LocalRegistry {
     }
 
     pub fn remove_value(&mut self, key: &str) -> RegistryResult<()> {
-        let tx = self.connection.transaction()?;
-        tx.execute("DELETE FROM app_value_member WHERE group_key=?1", [key])?;
-        tx.execute("DELETE FROM app_value WHERE key=?1", [key])?;
-        tx.commit()?;
+        self.connection.execute("DELETE FROM app_value WHERE key=?1", [key])?;
         Ok(())
     }
 }
@@ -325,7 +287,11 @@ fn validate_name(value: &str) -> RegistryResult<String> {
 
 fn join_locator(root: &str, child: &str) -> String {
     let root = root.trim_end_matches('/');
-    if root.is_empty() { child.to_owned() } else { format!("{root}/{child}") }
+    if root.is_empty() {
+        child.to_owned()
+    } else {
+        format!("{root}/{child}")
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -511,7 +477,7 @@ mod platform {
         let metadata = root.join(METADATA_DIRECTORY);
         match fs::create_dir(&metadata) {
             Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists && metadata.is_dir() => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && fs::is_dir(&metadata) => {}
             Err(error) => return Err(error.into()),
         }
         write_manifest_file(entry, &root.join(METADATA_DIRECTORY).join("library.json"))?;
@@ -579,56 +545,17 @@ mod platform {
             let delete = (*vfs).xDelete.ok_or("SQLite VFS does not support database deletion")?;
             delete(vfs, filename.as_ptr(), 1)
         };
-        if result == rusqlite::ffi::SQLITE_OK || result == rusqlite::ffi::SQLITE_IOERR_DELETE_NOENT { Ok(()) } else { Err(format!("SQLite VFS could not delete {locator}: error {result}").into()) }
+        if result == rusqlite::ffi::SQLITE_OK || result == rusqlite::ffi::SQLITE_IOERR_DELETE_NOENT {
+            Ok(())
+        } else {
+            Err(format!("SQLite VFS could not delete {locator}: error {result}").into())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn local_removal_detaches_before_physical_cleanup_and_preserves_retry_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let registry = LibraryRegistry::open(temp.path().join("state").to_string_lossy()).unwrap();
-        let entry = registry.create("Books", None).unwrap();
-        let id = *entry.library_id();
-
-        registry.begin_local_removal(&id).unwrap();
-        assert!(registry.entry(&id).unwrap().is_none());
-        assert!(registry.is_detached(&id).unwrap());
-        assert_eq!(registry.pending_local_purges().unwrap(), [id]);
-
-        drop(registry);
-        let reopened = LibraryRegistry::open(temp.path().join("state").to_string_lossy()).unwrap();
-        assert_eq!(reopened.pending_local_purges().unwrap(), [id]);
-    }
-
-    #[test]
-    fn pending_native_purge_survives_cleanup_failure_and_discovery() {
-        let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().join("libraries");
-        let registry = LibraryRegistry::open(temp.path().join("state").to_string_lossy()).unwrap();
-        let entry = registry.create("Books", Some(parent.join("books").to_string_lossy().into_owned())).unwrap();
-        let id = *entry.library_id();
-        let blocked_file = std::path::Path::new(entry.storage_locator()).join(".bokheim/library.db");
-        std::fs::create_dir(&blocked_file).unwrap();
-
-        registry.begin_local_removal(&id).unwrap();
-        registry.complete_server_deletion(&id).unwrap();
-        assert!(registry.is_detached(&id).unwrap(), "pending local cleanup still blocks reattachment");
-        registry.discover(&parent).unwrap();
-        assert!(registry.entry(&id).unwrap().is_none());
-        assert!(registry.complete_local_purge(&id).is_err());
-        assert_eq!(registry.pending_local_purges().unwrap(), [id]);
-        assert_eq!(read_library_manifest(std::path::Path::new(entry.storage_locator())).unwrap().unwrap().0, id);
-        assert!(registry.create("Replacement", Some(entry.storage_locator().to_owned())).is_err());
-
-        std::fs::remove_dir(&blocked_file).unwrap();
-        registry.complete_local_purge(&id).unwrap();
-        assert!(registry.pending_local_purges().unwrap().is_empty());
-        assert!(registry.entry(&id).unwrap().is_none());
-    }
 
     #[test]
     #[cfg(unix)]

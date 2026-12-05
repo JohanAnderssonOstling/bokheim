@@ -4,27 +4,27 @@
 //! library lifecycle and per-library page state. Settings belongs to this shell.
 //! The sidebar draws whichever route it is handed.
 
+use operation_failure::Classified;
+use library_management::account::Client as AccountClient;
 use std::rc::Rc;
 use ui_text::text;
 
 use ui_components::user_facing_error;
 
-use crate::services::notify_error;
-use crate::{BrowsePageSession, NavigationSession, PaneRequest};
+use crate::ui::notify_error;
+use crate::{BrowsePageSession, NavigationSession, OpenBookRequested, PaneRequest};
 use gpui::prelude::*;
 use gpui::{App, AppContext, Context, Entity, EntityId, IntoElement, Render, Subscription, Window};
 use gpui_component::IconName;
-use library_model::BrowseLocation;
-use sync_common::{DirId, LibraryId, ROOT_DIR_ID};
+use library_model::{BrowseLocation, DirId, LibraryId, ROOT_DIR_ID};
 use ui_components as components;
 
 use super::sidebar::{Sidebar, SplitPane};
-use super::{GlobalRoute, Libraries, LibraryRoute, LibrarySession, Navigate, PageNavigation, Route};
-use crate::library::OpenBook;
+use super::{GlobalRoute, Libraries, LibraryRoute, Navigate, PageNavigation, Route};
+use crate::library::LibrarySession;
+use crate::preferences::Preferences;
 use crate::services::AppServices;
-use crate::stores::Preferences;
 use crate::universal::settings::SettingsPage;
-use crate::universal::sync::SyncPage;
 
 /// Only the latest destination waits for library discovery or selection.
 enum PendingNavigation {
@@ -43,15 +43,12 @@ impl PendingNavigation {
 
 pub struct BrowserShell {
     services: AppServices,
-    #[cfg(not(target_arch = "wasm32"))]
-    open_book: OpenBook,
     page_navigation: Rc<PageNavigation>,
     content_footer: Option<gpui::AnyView>,
     reader_surface: Option<gpui::AnyView>,
     split_close_enabled: bool,
     pending_navigation: Option<PendingNavigation>,
     libraries: Entity<Libraries>,
-    sync_page: Entity<SyncPage>,
     settings: Entity<SettingsPage>,
     navigation: Entity<Sidebar>,
     observed_session: Option<(EntityId, [Subscription; 3])>,
@@ -60,18 +57,20 @@ pub struct BrowserShell {
 }
 
 impl gpui::EventEmitter<PaneRequest> for BrowserShell {}
+impl gpui::EventEmitter<OpenBookRequested> for BrowserShell {}
 
 impl BrowserShell {
     fn route(&self) -> Route {
         self.page_navigation.route()
     }
 
-    pub(crate) fn set_now_playing(&self, book: Option<crate::NowPlayingBook>, cx: &mut App) {
-        self.libraries.update(cx, |libraries, cx| libraries.set_now_playing(book, cx));
-    }
-
     pub(crate) fn set_reader_surface(&mut self, surface: Option<gpui::AnyView>, cx: &mut Context<Self>) {
         if self.reader_surface.as_ref().map(|view| view.entity_id()) != surface.as_ref().map(|view| view.entity_id()) {
+            if surface.is_some()
+                && let Some(session) = self.libraries.read(cx).selected_session()
+            {
+                session.update(cx, |session, cx| session.dismiss_context_menu(cx));
+            }
             self.reader_surface = surface;
             cx.notify();
         }
@@ -91,10 +90,6 @@ impl BrowserShell {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn apply_sync_event(&mut self, event: crate::SyncEvent, cx: &mut Context<Self>) {
-        self.sync_page.update(cx, |page, cx| page.apply_event(event, cx));
-    }
     pub(crate) fn set_content_footer(&mut self, footer: Option<gpui::AnyView>, cx: &mut Context<Self>) {
         if self.content_footer.as_ref().map(|view| view.entity_id()) == footer.as_ref().map(|view| view.entity_id()) {
             return;
@@ -103,25 +98,8 @@ impl BrowserShell {
         cx.notify();
     }
 
-    pub(crate) fn shown_book_detail(&self, cx: &App) -> Option<library_model::BookLocator> {
-        if !matches!(self.route(), Route::Library(_)) {
-            return None;
-        }
-        self.libraries.read(cx).selected_session()?.read(cx).shown_book_detail(cx)
-    }
-
-    pub(crate) fn open_book_detail(&mut self, library_id: LibraryId, book_id: sync_common::BookId, window: &mut Window, cx: &mut Context<Self>) {
-        self.libraries.update(cx, |libraries, cx| libraries.select_library(library_id, cx));
-        if self.libraries.read(cx).selected_library_blocks_navigation(cx) {
-            return;
-        }
-        self.navigate(Route::Library(LibraryRoute::Folders), window, cx);
-        let Some(session) = self.libraries.read(cx).selected_session() else { return };
-        session.update(cx, |session, cx| session.open_book_detail(book_id, cx));
-    }
-
     /// Builds the browser around the restored session and starts background subscriptions.
-    pub fn new(services: AppServices, mut saved: NavigationSession, sync_state: Entity<crate::SyncState>, open_book: OpenBook, preferences: Entity<Preferences>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: AppServices, mut saved: NavigationSession, account_client: Entity<AccountClient>, preferences: Entity<Preferences>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let libraries = services.startup.libraries.clone();
         saved.reconcile(&libraries.iter().map(|entry| *entry.library_id()).collect::<Vec<_>>());
         let active_library_id = saved.library_id;
@@ -129,11 +107,12 @@ impl BrowserShell {
         let navigate_callback: Navigate = Rc::new(move |route, window, cx| {
             let _ = shell.update(cx, |shell, cx| shell.select_destination(route, window, cx));
         });
-        let libraries = cx.new(|cx| Libraries::new(services.backend.clone(), open_book.clone(), libraries, active_library_id, cx));
+        let libraries = cx.new(|cx| Libraries::new(services.backend.clone(), libraries, active_library_id, cx));
+        cx.subscribe(&libraries, |_, _, request: &OpenBookRequested, cx| cx.emit(request.clone())).detach();
         let page_navigation = libraries.read(cx).page_navigation.clone();
         let session = libraries.read(cx).selected_session();
         let observed_session = session.as_ref().map(|session| Self::observe_session(session, window, cx));
-        let navigation = cx.new(|cx| Sidebar::new(libraries.clone(), sync_state.clone(), navigate_callback, cx));
+        let navigation = cx.new(|cx| Sidebar::new(libraries.clone(), account_client.clone(), navigate_callback, cx));
         // Sidebar elements are rendered by this shell rather than as an entity
         // child. Forward its state changes so menus and dialogs are repainted.
         let navigation_subscription = cx.observe(&navigation, |_, _, cx| cx.notify());
@@ -141,15 +120,6 @@ impl BrowserShell {
         cx.subscribe(&navigation, |shell, _, _: &SplitPane, cx| {
             let session = shell.navigation_session(cx);
             cx.emit(PaneRequest::Open { session, side: components::SplitSide::Right });
-        })
-        .detach();
-        cx.subscribe_in(&libraries, window, |shell, libraries, event: &super::libraries::LibraryDialogOpened, window, cx| {
-            let libraries = libraries.read(cx);
-            if libraries.selected_id() != Some(event.library_id) || libraries.selection_epoch() != event.selection_epoch {
-                return;
-            }
-            shell.navigation.update(cx, |navigation, cx| navigation.finish_library_switcher(cx));
-            shell.return_to_library_page(window, cx);
         })
         .detach();
         let library_subscription = cx.observe_in(&libraries, window, |shell, libraries, window, cx| {
@@ -168,21 +138,15 @@ impl BrowserShell {
             }
             cx.notify();
         });
-        // Sync state belongs to the application shell, not to Settings. The
-        // page stays alive across navigation and Settings only renders it.
-        let sync_page = cx.new(|cx| SyncPage::new(services.clone(), sync_state, libraries.clone(), window, cx));
-        let settings = cx.new(|cx| SettingsPage::new(services.updates.clone(), sync_page.clone(), preferences, cx));
+        let settings = cx.new(|cx| SettingsPage::new(services.clone(), account_client, libraries.clone(), preferences, window, cx));
         let mut shell = Self {
             services,
-            #[cfg(not(target_arch = "wasm32"))]
-            open_book,
             page_navigation,
             content_footer: None,
             reader_surface: None,
             split_close_enabled: false,
             pending_navigation: None,
             libraries,
-            sync_page,
             settings,
             navigation,
             observed_session,
@@ -217,6 +181,9 @@ impl BrowserShell {
 
     fn empty_libraries(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = components::browser_theme(cx);
+        if self.libraries.read(cx).selected_is_opening() {
+            return components::library_section_content().child(components::browser_loading_message(text!(common::loading), theme)).into_any_element();
+        }
         if let Some(error) = &self.libraries.read(cx).selected_error {
             let message = user_facing_error(error, text!(browse::couldn_t_prepare_this_library_s_local_data_restart_the_app_if));
             return components::library_section_content().child(components::error_text(theme).child(message)).into_any_element();
@@ -224,21 +191,19 @@ impl BrowserShell {
         if self.libraries.read(cx).creating_libraries() {
             return components::library_section_content().child(components::browser_loading_message(text!(browse::adding_library), theme)).into_any_element();
         }
-        let create = self.navigation.clone();
-        let open = self.navigation.clone();
-        let actions = gpui::div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(components::uses_mobile_navigation(window), |actions| actions.flex_col())
-            .gap(gpui::px(components::SPACE_SM))
-            .child(components::primary_action_button("create-first-library", text!(browse::create_new_library), IconName::Plus, false).on_click(move |_, window, cx| {
-                create.update(cx, |navigation, cx| navigation.open_create_library_dialog(window, cx));
-            }))
+        let actions = components::browser_empty_actions(window)
+            .child(
+                components::primary_button("create-first-library")
+                    .label(text!(browse::create_new_library))
+                    .icon(IconName::Plus)
+                    .on_click(window.listener_for(&self.navigation, |navigation, _, window, cx| navigation.open_create_library_dialog(window, cx))),
+            )
             .when(cfg!(not(target_arch = "arm")), |actions| {
-                actions.child(components::secondary_action_button("open-first-library-folder", text!(browse::open_library_from_folder), IconName::FolderOpen, false).on_click(move |_, _, cx| {
-                    open.update(cx, |navigation, cx| navigation.choose_library_folders(cx));
-                }))
+                actions.child(
+                    components::action_button("open-first-library-folder", text!(browse::open_library_from_folder))
+                        .icon(IconName::FolderOpen)
+                        .on_click(window.listener_for(&self.navigation, |navigation, _, _, cx| navigation.choose_library_folders(cx))),
+                )
             });
         components::library_section_content().child(components::browser_actionable_empty(text!(browse::no_libraries_yet), actions, theme).size_full()).into_any_element()
     }
@@ -263,8 +228,10 @@ impl BrowserShell {
     fn open_pending_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let libraries = self.libraries.read(cx);
         let session = libraries.selected_session();
-        let Some(request) = self.pending_navigation.take_if(|request| request.library_id() == libraries.selected_id() && (session.is_some() || matches!(request, PendingNavigation::Restore(_)))) else { return };
-        if session.as_ref().is_some_and(|session| session.read(cx).blocks_navigation(cx)) {
+        let Some(request) = self.pending_navigation.take_if(|request| request.library_id() == libraries.selected_id() && (session.is_some() || matches!(request, PendingNavigation::Restore(_)) && !libraries.selected_is_opening())) else {
+            return;
+        };
+        if session.as_ref().is_some_and(|session| session.read(cx).blocks_navigation()) {
             return;
         }
         match request {
@@ -275,7 +242,7 @@ impl BrowserShell {
                     _ => LibraryRoute::Subjects,
                 };
                 let path = if location == BrowseLocation::Folder(ROOT_DIR_ID) { Vec::new() } else { vec![(location, label)] };
-                self.show_destination(route.into(), Some(BrowsePageSession { path, detail: None }), window, cx);
+                self.show_destination(route.into(), Some(BrowsePageSession { path }), window, cx);
             }
         }
     }
@@ -292,22 +259,15 @@ impl BrowserShell {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn import_and_open_path(&mut self, name: String, path: std::path::PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         let library_id = self.libraries.read(cx).selected_id();
-        let backend = self.services.backend.clone();
         let title = name.rsplit_once('.').map(|(title, _)| title).filter(|title| !title.is_empty()).unwrap_or(&name).to_owned();
-        let open_book = self.open_book.clone();
+        let import = self.services.backend.management.import_staged_book(library_id, name, path);
         cx.spawn(async move |root, cx| {
-            let result = async {
-                let library = backend.management.library_for_import(library_id).await?;
-                let hash = library.import_stored_book(ROOT_DIR_ID, name, path.clone()).await?;
-                Ok::<_, app::BackendError>(library_model::BookLocator::new(*library.id(), hash))
-            }
-            .await;
-            let _ = std::fs::remove_file(&path);
+            let result = import.await;
             let _ = root.update_in(cx, |_, window, cx| match result {
-                Ok(locator) => open_book(locator, title, None, window, cx),
+                Ok(locator) => cx.emit(OpenBookRequested { locator, title, destination: None }),
                 Err(error) => {
                     log::warn!("Could not import downloaded book: {error}");
-                    notify_error("incoming-book-import-error", crate::services::book_transfer_error_message(error.failure()), window, cx);
+                    notify_error("incoming-book-import-error", crate::ui::book_transfer_error_message(error.failure()), window, cx);
                 }
             });
         })
@@ -315,7 +275,7 @@ impl BrowserShell {
     }
 
     /// Reports a failure that occurred before an incoming file reached the library.
-    pub fn incoming_import_failed(&mut self, error: app::BackendError, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn incoming_import_failed(&mut self, error: std::io::Error, window: &mut Window, cx: &mut Context<Self>) {
         notify_error("incoming-book-stage-error", format!(text!(browse::could_not_prepare_this_book_for_import), user_facing_error(&error, "")), window, cx);
     }
 
@@ -340,15 +300,15 @@ impl BrowserShell {
     /// focusing the shell or the root leaves the grid unreachable from the
     /// keyboard even though the browser is visible.
     pub(crate) fn focus_active_page(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.route(), Route::Library(_))
-            && let Some(session) = self.libraries.read(cx).selected_session()
+        if let Some(session) = self.libraries.read(cx).selected_session()
+            && matches!(self.route(), Route::Library(_))
         {
             session.update(cx, |session, cx| session.focus_page(window, cx));
         }
     }
 
     fn navigation_blocked(&self, route: Route, cx: &App) -> bool {
-        matches!(route, Route::Library(_)) && self.libraries.read(cx).selected_library_blocks_navigation(cx)
+        matches!(route, Route::Library(_)) && self.libraries.read(cx).selected_session().is_some_and(|session| session.read(cx).blocks_navigation())
     }
 
     /// Selecting the active destination returns it to its root. Switching
@@ -369,7 +329,7 @@ impl BrowserShell {
                 }
             }
             Route::Global(GlobalRoute::Settings) => {
-                self.settings.update(cx, |page, cx| page.open_root(window, cx));
+                self.settings.update(cx, |page, cx| page.open_root(cx));
             }
         }
         cx.notify();
@@ -391,9 +351,13 @@ impl BrowserShell {
     }
 
     fn show_destination(&mut self, route: Route, page: Option<BrowsePageSession>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self.libraries.read(cx).selected_session() {
+            session.update(cx, |session, cx| session.dismiss_context_menu(cx));
+        }
         self.close_reader_surface(cx);
+        self.pending_navigation = None;
         self.page_navigation.navigate(route);
-        self.sync_page.update(cx, |page, cx| page.set_open(route == Route::Global(GlobalRoute::Settings), cx));
+        self.settings.update(cx, |page, cx| page.set_open(route == Route::Global(GlobalRoute::Settings), cx));
         if matches!(route, Route::Library(_))
             && let Some(session) = self.libraries.read(cx).selected_session()
         {
@@ -403,13 +367,10 @@ impl BrowserShell {
                 }
                 session.activate_page(window, cx);
             });
+        } else if matches!(route, Route::Library(_)) && self.libraries.read(cx).selected_is_opening() {
+            self.pending_navigation = Some(PendingNavigation::Restore(NavigationSession { library_id: self.libraries.read(cx).selected_id(), route, page, ..Default::default() }));
         }
         cx.notify();
-    }
-
-    /// Leaves a global page by revealing this pane's last library destination.
-    fn return_to_library_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_destination(self.page_navigation.library_route().into(), None, window, cx);
     }
 
     /// Reveals the library switcher, for the pages that can be navigated out of
@@ -422,20 +383,13 @@ impl BrowserShell {
         self.libraries.read(cx).contains(library_id)
     }
 
-    /// Closes shell overlays or returns a universal page to the library.
+    /// Closes shell overlays without changing the selected page.
     pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.navigation.read(cx).is_library_switcher_open(cx) {
             self.navigation.update(cx, |navigation, cx| navigation.close_library_switcher(window, cx));
             return true;
         }
         if self.navigation_blocked(self.route(), cx) {
-            if let Some(session) = self.libraries.read(cx).selected_session() {
-                session.update(cx, |session, cx| session.dismiss_operation_dialog(window, cx));
-            }
-            return true;
-        }
-        if matches!(self.route(), Route::Global(_)) {
-            self.return_to_library_page(window, cx);
             return true;
         }
         false
@@ -447,13 +401,14 @@ impl BrowserShell {
         if self.dismiss(window, cx) {
             return true;
         }
-        if let Some(session) = self.libraries.read(cx).selected_session()
-            && session.update(cx, |session, cx| session.dismiss_page(cx))
+        if matches!(self.route(), Route::Library(_))
+            && let Some(session) = self.libraries.read(cx).selected_session()
+            && session.update(cx, |session, cx| session.open_parent(cx))
         {
             return true;
         }
         if self.route() != Route::Library(LibraryRoute::Home) {
-            self.navigate(LibraryRoute::Home.into(), window, cx);
+            self.show_destination(LibraryRoute::Home.into(), None, window, cx);
             return true;
         }
         false
@@ -463,7 +418,7 @@ impl BrowserShell {
 impl Render for BrowserShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let route = self.route();
-        let blocked_session = self.libraries.read(cx).selected_session().filter(|session| matches!(route, Route::Library(_)) && session.read(cx).blocks_navigation(cx));
+        let blocked_session = self.libraries.read(cx).selected_session().filter(|_| matches!(route, Route::Library(_)) && self.navigation_blocked(route, cx));
         let content = if let Some(session) = blocked_session {
             session.into_any_element()
         } else if let Some(reader) = &self.reader_surface {
@@ -474,59 +429,30 @@ impl Render for BrowserShell {
                     Some(session) => session.into_any_element(),
                     None => self.empty_libraries(window, cx),
                 },
-                Route::Global(GlobalRoute::Settings) => components::library_section_content().child(self.settings.clone()).into_any_element(),
+                Route::Global(GlobalRoute::Settings) => {
+                    components::library_section_content().relative().child(self.settings.clone()).into_any_element()
+                }
             }
         };
         let compact_navigation = components::uses_mobile_navigation(window);
         let mobile_heading = components::uses_mobile_navigation(window).then(|| route).and_then(|route| match route {
             Route::Global(super::GlobalRoute::Settings) => {
                 let theme = components::browser_theme(cx);
-                Some(components::mobile_navigation_bar(text!(common::settings), super::mobile_back(true), theme))
+                Some(components::mobile_navigation_bar(text!(common::settings), (!components::has_native_back_button()).then(|| components::back_button("mobile-navigation-back").debug_selector(|| "mobile-navigation-back".into()).on_click(|_, window, cx| window.dispatch_action(Box::new(crate::DismissSettings), cx))), theme))
             }
             // Browse pages, Home among them, own their current title.
             _ => None,
         });
-        let content = gpui::div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .children(mobile_heading)
-            .child(gpui::div().relative().flex_1().min_h_0().w_full().flex().flex_col().child(content).when(!self.split_close_enabled, |content| content.children(gpui_component::Root::render_notification_layer(window, cx))));
-        let safe_area = window.insets().effective();
         let sidebar = self.navigation.clone();
-        let navigation = sidebar.read(cx).render_navigation(sidebar.clone(), route, self.page_navigation.library_view(), compact_navigation, self.split_close_enabled, safe_area, window, cx);
-        // A plain flex sibling rather than an absolute overlay, so the dock
-        // takes its own space instead of painting over other content. On
-        // compact windows `page` is a column, so the dock goes between
-        // `content` and `navigation` to sit above the bottom nav bar rather
-        // than below it; on wide windows `page` is sidebar-beside-content
-        // row, so the dock instead goes below the whole row, at the outer level.
-        let footer = || self.content_footer.clone().map(|footer| gpui::div().w_full().flex_none().child(footer));
-        let page = if compact_navigation {
-            gpui::div().flex_1().min_h_0().min_w_0().flex().flex_col().pt(safe_area.top).child(content).children(footer()).child(navigation).into_any_element()
-        } else {
-            // A wide window may still be a phone in landscape, where the OS
-            // button bar sits beside the page or along its bottom edge. The
-            // dock clears the bottom edge when there is one.
-            let bottom = if self.content_footer.is_some() { gpui::px(0.0) } else { safe_area.bottom };
-            components::browser_body().when(self.split_close_enabled, |body| body.gap(gpui::px(components::SPACE_SM))).pt(safe_area.top).pl(safe_area.left).pr(safe_area.right).pb(bottom).child(navigation).child(content).into_any_element()
-        };
-
-        // On compact windows the bottom nav bar already reserves `safe_area.bottom`
-        // beneath itself, and the dock sits above that bar; on wide windows there
-        // is no such bar, so the dock clears the OS gesture/button bar itself.
-        let outer_footer = (!compact_navigation).then(footer).flatten().map(|footer| footer.pb(safe_area.bottom).pl(safe_area.left).pr(safe_area.right));
-        gpui::div().size_full().relative().flex().flex_col().child(page).children(outer_footer).children(sidebar.read(cx).library_switcher_overlay(sidebar.clone(), window, cx)).into_any_element()
+        let navigation = sidebar.read(cx).render_navigation(sidebar.clone(), route, self.page_navigation.library_view(), compact_navigation, self.split_close_enabled, window, cx);
+        components::browser_shell(content, mobile_heading, navigation, self.content_footer.clone(), self.split_close_enabled, window, cx).into_any_element()
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "kobo")))]
 mod tests {
     use super::*;
-    use crate::{AppStartup, LibraryRoute, SyncState};
+    use crate::LibraryRoute;
     use gpui::TestAppContext;
     use std::{cell::Cell, rc::Rc};
 
@@ -539,21 +465,12 @@ mod tests {
         let (backend, startup) = app::AppClient::start_native(launch).unwrap();
         let first = *backend.management.create_library_with_asset_storage("First".into(), true).await.unwrap().library_id();
         let second = *backend.management.create_library_with_asset_storage("Second".into(), true).await.unwrap().library_id();
-        let startup = AppStartup {
-            libraries: backend.management.libraries().await.unwrap(),
-
-            default_library_root: startup.default_library_root,
-            dictionary_storage_root: startup.dictionary_storage_root,
-            preference_storage_root: startup.preference_storage_root,
-            browsing_preferences: startup.browsing_preferences,
-            account_status: startup.account_status,
-        };
+        let startup = app::AppStartupState { libraries: backend.management.libraries().await.unwrap(), ..startup };
         let services = AppServices::new(backend, startup);
         cx.update(|cx| {
             gpui_component::init(cx);
-            ui_components::init_page_scrolling(cx);
         });
-        let sync = cx.new(|cx| SyncState::new(&services, cx));
+        let sync = cx.new(|_| services.backend.account.clone());
         let window = cx.add_window(|window, cx| {
             let content = cx.new(|_| gpui::Empty);
             gpui_component::Root::new(content, window, cx)
@@ -562,7 +479,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 let preferences = Preferences::shared(&services, cx);
                 let saved = NavigationSession { library_id: Some(first), ..Default::default() };
-                cx.new(|cx| BrowserShell::new(services, saved, sync, Rc::new(|_, _, _, _, _| {}), preferences, window, cx))
+                cx.new(|cx| BrowserShell::new(services, saved, sync, preferences, window, cx))
             })
             .unwrap();
         let libraries = shell.read_with(cx, |shell, _| shell.libraries.clone());
@@ -596,8 +513,8 @@ mod tests {
 
         libraries.update(cx, |libraries, cx| libraries.select_library(first, cx));
         cx.run_until_parked();
-        window.update(cx, |_, window, cx| shell.update(cx, |shell, cx| shell.return_to_library_page(window, cx))).unwrap();
-        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), Route::Library(LibraryRoute::Authors));
+        window.update(cx, |_, window, cx| shell.update(cx, |shell, cx| shell.navigate_back(window, cx))).unwrap();
+        assert_eq!(shell.read_with(cx, |shell, _| shell.route()), Route::Library(LibraryRoute::Home));
         original.update(cx, |_, cx| cx.emit(PaneRequest::Close));
         selected.update(cx, |_, cx| cx.emit(PaneRequest::Close));
         assert_eq!(requests.get(), 3, "returning to a cached session reconnects it exactly once");

@@ -1,12 +1,11 @@
 //! Book eligibility and tree discovery shared by explicit imports and scans.
 
-use audiobook_archive::Track;
+use audiobook_archive::SourceFile;
+use audiobook_folder::FolderInventory;
 use book_model::BookFormat;
-#[cfg(not(target_arch = "wasm32"))]
-use client_platform_runtime::filesystem as fs;
 use library_files::filesystem::{DirectoryEntry, DirectoryWalk};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn supported(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()).is_some_and(|name| BookFormat::from_file_name(name).is_some())
@@ -32,6 +31,9 @@ pub fn next_book_entry(walk: &mut DirectoryWalk) -> Option<io::Result<DirectoryE
         if entry.file_name().to_string_lossy().starts_with('.') {
             if entry.is_dir() {
                 walk.skip_current_dir();
+                if let Err(error) = library_files::import_move::discard_abandoned_copy(entry.path()) {
+                    log::warn!("could not discard abandoned import copy {}: {error}", entry.path().display());
+                }
             }
         } else if entry.is_dir() || (entry.is_file() && supported(entry.path())) {
             return Some(Ok(entry));
@@ -40,10 +42,10 @@ pub fn next_book_entry(walk: &mut DirectoryWalk) -> Option<io::Result<DirectoryE
     None
 }
 
-fn other_book_in_audiobook_candidate(folder: &Path, root: &Path, excluded: impl Fn(&Path) -> bool) -> io::Result<bool> {
+fn other_book_in_audiobook_candidate(inventory: &mut FolderInventory, root: &Path, excluded: impl Fn(&Path) -> bool) -> io::Result<bool> {
+    let folder = inventory.folder().to_owned();
     let mut children = Vec::new();
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
+    for entry in inventory.entries(&folder)? {
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
@@ -59,8 +61,7 @@ fn other_book_in_audiobook_candidate(folder: &Path, root: &Path, excluded: impl 
         }
     }
     while let Some((directory, direct_disc)) = children.pop() {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
+        for entry in inventory.entries(&directory)? {
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
@@ -84,33 +85,23 @@ fn other_book_in_audiobook_candidate(folder: &Path, root: &Path, excluded: impl 
 
 /// Classify an audiobook once and retain its tracks for scan fingerprinting.
 /// A mixed folder stays traversable even if unrelated audio sidecars are bad.
-pub fn audiobook_tracks(folder: &Path, root: &Path, excluded: impl Fn(&Path) -> bool) -> io::Result<Option<Vec<Track>>> {
-    let tracks = audiobook_folder::discover(folder);
-    if tracks.as_ref().is_ok_and(|tracks| tracks.is_empty()) || other_book_in_audiobook_candidate(folder, root, excluded)? {
+pub fn audiobook_tracks(inventory: &mut FolderInventory, root: &Path, excluded: impl Fn(&Path) -> bool) -> io::Result<Option<Vec<SourceFile>>> {
+    let tracks = inventory.tracks();
+    if tracks.as_ref().is_ok_and(|tracks| tracks.is_empty()) || other_book_in_audiobook_candidate(inventory, root, excluded)? {
         return Ok(None);
     }
     tracks.map(Some)
 }
 
 pub fn is_audiobook_folder(folder: &Path) -> io::Result<bool> {
-    Ok(audiobook_tracks(folder, folder, |_| false)?.is_some())
+    Ok(audiobook_tracks(&mut FolderInventory::read(folder)?, folder, |_| false)?.is_some())
 }
 
-/// Eligible native book paths without importing or changing their contents.
-pub fn book_files_at(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut walk = library_files::filesystem::walk(root);
-    let mut paths = Vec::new();
-    while let Some(entry) = next_book_entry(&mut walk) {
-        let entry = entry?;
-        if entry.is_symlink() {
-            continue;
-        }
-        if entry.is_file() || (entry.is_dir() && is_audiobook_folder(entry.path())?) {
-            paths.push(entry.path().strip_prefix(root).map_err(io::Error::other)?.to_owned());
-            if entry.is_dir() {
-                walk.skip_current_dir();
-            }
-        }
-    }
-    Ok(paths)
+/// Classify using the walk's observations, then return them for normal descent.
+pub fn is_audiobook_folder_in_walk(walk: &mut DirectoryWalk, folder: &Path) -> io::Result<bool> {
+    let mut inventory = walk.directory_inventory(folder)?;
+    let result = audiobook_tracks(&mut inventory, folder, |_| false);
+    walk.reuse_inventory(inventory);
+    Ok(result?.is_some())
 }
+

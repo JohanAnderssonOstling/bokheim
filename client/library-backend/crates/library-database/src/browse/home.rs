@@ -2,10 +2,10 @@
 //! is finished, and what was added lately.
 
 use crate::browse::books::MatchingBooks;
-use crate::browse::{BrowseOptions, BrowseRow, HomeSql};
+use crate::browse::{BrowseOptions, HomeSql};
 use crate::{Database, DatabaseError};
-use library_model::{BrowseBookSort, BrowseLocation, HomeShelf};
-use std::collections::{HashMap, HashSet};
+use library_model::{BrowseBookSort, BrowseChipSort, HomeShelf};
+use std::{cmp::Reverse, collections::HashSet};
 
 /// How many books a shelf holds.
 const SHELF_BOOK_COUNT: i32 = 20;
@@ -21,59 +21,20 @@ pub(super) struct HomeShelves {
 }
 
 impl Database {
-    #[cfg(test)]
-    pub(super) fn browse_home(&self, shelf: Option<HomeShelf>, query: &library_model::LibraryBrowseQuery, downloaded_only: bool) -> Result<super::LibraryBrowseData, DatabaseError> {
-        let options = BrowseOptions::from_query(query, downloaded_only);
-        self.with_browse_snapshot(|| {
-            let HomeShelves { shelves, matching } = self.home_shelves(&options)?;
-            let contents = self.home_contents(shelf, &shelves, &matching, &options)?;
-            // Home shows each shelf as a card of its books. A search lists the
-            // matching books instead, as the other trees do.
-            let sections = if shelf.is_none() && options.search.is_empty() {
-                let ids = shelves.iter().flat_map(|shelf| shelf.books.iter().copied()).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>();
-                let cards = ids.iter().copied().zip(self.load_cards(&ids)?).collect::<HashMap<_, _>>();
-                contents
-                    .children
-                    .iter()
-                    .filter_map(|parent| {
-                        let BrowseLocation::Home(Some(shelf)) = parent.id else { return None };
-                        let books = shelves.iter().find(|found| found.shelf == shelf)?.books.iter().map(|book| cards[book].clone()).collect();
-                        Some(library_model::BrowseSection { parent: parent.clone(), children: Vec::new(), books, book_count: None })
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let (language_counts, format_counts) = self.library_facets(&options)?;
-            let path = shelf.map(|shelf| library_model::BrowsePathSegment { id: BrowseLocation::Home(Some(shelf)), name: shelf.label().to_owned() }).into_iter().collect();
-            Ok(super::LibraryBrowseData { contents, sections, path, ancestors: Vec::new(), language_counts, format_counts, page: None })
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn browse_home_contents(&self, shelf: Option<HomeShelf>, query: &library_model::LibraryBrowseQuery, downloaded_only: bool) -> Result<library_model::BrowseContents, DatabaseError> {
-        let options = BrowseOptions::from_query(query, downloaded_only);
-        self.with_browse_snapshot(|| {
-            let HomeShelves { shelves, matching } = self.home_shelves(&options)?;
-            self.home_contents(shelf, &shelves, &matching, &options)
-        })
-    }
-
     /// Every shelf with its books in shelf order, keeping only the books that
     /// pass the page's filters. A shelf with nothing left is still listed; it
     /// is the rows that leave it out.
     pub(super) fn home_shelves(&self, options: &BrowseOptions) -> Result<HomeShelves, DatabaseError> {
-        let downloaded_only = i32::from(options.downloaded_only);
         // The most recently read books: up to a shelf's worth still in
         // progress, then up to a shelf's worth finished, each with whether it
         // is finished.
         let mut read = Vec::new();
-        self.connection.recently_read_books(SHELF_BOOK_COUNT, downloaded_only, f64::from(library_model::FINISHED_PROGRESS_THRESHOLD), |row| {
+        self.connection.recently_read_books(SHELF_BOOK_COUNT, f64::from(library_model::FINISHED_PROGRESS_THRESHOLD), |row| {
             read.push((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?));
             Ok(())
         })?;
         let mut added = Vec::new();
-        self.connection.recently_added_books(SHELF_BOOK_COUNT, downloaded_only, |row| {
+        self.connection.recently_added_books(SHELF_BOOK_COUNT, |row| {
             added.push(row.get::<_, i64>(0)?);
             Ok(())
         })?;
@@ -97,45 +58,18 @@ impl Database {
                 shelf.books = self.ordered_books(&shelf.books.iter().copied().collect(), options)?;
             }
         }
-        let mut rows = shelves
-            .iter()
-            .map(|shelf| BrowseRow { id: BrowseLocation::Home(Some(shelf.shelf)), name: shelf.shelf.label().to_owned(), path: None, book_count: shelf.books.len(), downloaded_book_count: 0, size_bytes: None })
-            .collect::<Vec<_>>();
-        super::ordering::sort_rows(&mut rows, options.chip_sort);
-        let positions: HashMap<_, _> = rows.iter().enumerate().map(|(index, row)| (row.id, index)).collect();
-        shelves.sort_by_key(|shelf| positions[&BrowseLocation::Home(Some(shelf.shelf))]);
-        Ok(HomeShelves { shelves, matching })
-    }
-
-    /// Home holds its shelves, or under a search the books on them that match
-    /// it; a shelf holds its books and nothing below them.
-    #[cfg(test)]
-    fn home_contents(&self, shelf: Option<HomeShelf>, shelves: &[HomeShelfBooks], matching: &MatchingBooks, options: &BrowseOptions) -> Result<library_model::BrowseContents, DatabaseError> {
-        let (children, mut books) = match shelf {
-            Some(shelf) => (Vec::new(), shelves.iter().find(|found| found.shelf == shelf).map(|shelf| shelf.books.clone()).unwrap_or_default()),
-            None if options.search.is_empty() => {
-                let rows = shelves
-                    .iter()
-                    .filter(|shelf| !shelf.books.is_empty())
-                    .map(|shelf| BrowseRow {
-                        id: BrowseLocation::Home(Some(shelf.shelf)),
-                        name: shelf.shelf.label().to_owned(),
-                        path: None,
-                        book_count: shelf.books.len(),
-                        downloaded_book_count: shelf.books.iter().filter(|book| matching.downloaded.contains(book)).count(),
-                        size_bytes: None,
-                    })
-                    .collect();
-                (rows, Vec::new())
+        if options.chip_sort != BrowseChipSort::DefaultOrder {
+            shelves.sort_by_key(|shelf| match shelf.shelf {
+                HomeShelf::Finished => 0,
+                HomeShelf::RecentlyAdded => 1,
+                HomeShelf::RecentlyRead => 2,
+            });
+            match options.chip_sort {
+                BrowseChipSort::TitleDescending => shelves.reverse(),
+                BrowseChipSort::BookCount => shelves.sort_by_key(|shelf| Reverse(shelf.books.len())),
+                _ => {}
             }
-            None => {
-                let mut seen = HashSet::new();
-                (Vec::new(), shelves.iter().flat_map(|shelf| shelf.books.iter().copied()).filter(|book| seen.insert(*book)).collect())
-            }
-        };
-        if options.book_sort != BrowseBookSort::DefaultOrder {
-            books = self.ordered_books(&books.iter().copied().collect(), options)?;
         }
-        Ok(library_model::BrowseContents { children, books: self.load_cards(&books)? })
+        Ok(HomeShelves { shelves, matching })
     }
 }

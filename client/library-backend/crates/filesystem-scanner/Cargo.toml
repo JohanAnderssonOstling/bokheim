@@ -14,14 +14,13 @@ book-model = { path = "../../../../shared/book-model" }
 client-platform-runtime = { path = "../../../platforms/runtime" }
 cpu-contract = { path = "../../../cpu-contract" }
 futures-util = "0.3"
-library-database = { path = "../library-database" }
+library-database = { path = "../library-database", features = ["scanner"] }
 library-files = { path = "../library-files" }
+library-model = { path = "../../../library-model" }
 log = "0.4"
-sync-common = { path = "../../../../shared/sync-common" }
 tempfile = "3"
 
 [dev-dependencies]
-client-protocol = { path = "../../../client-protocol" }
 library-database = { path = "../library-database", features = ["scanner"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

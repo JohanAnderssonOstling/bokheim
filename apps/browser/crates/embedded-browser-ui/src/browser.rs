@@ -37,7 +37,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use ui_components::{BrowserDownloadPhase, BrowserDownloads, Failure};
-use ui_components::{SPACE_SM, SelectedPalette, TEXT_SM, apply_appearance, browser_address_control, browser_theme, error_text, outlined_icon_button, register_fonts, topbar_action_height_rem, user_facing_error};
+use ui_components::{SPACE_SM, SelectedPalette, TEXT_SM, apply_appearance, browser_address_control, browser_theme, error_text, icon_button, register_fonts, topbar_action_height_rem, user_facing_error};
 use url::Url;
 #[cfg(target_os = "linux")]
 use webkit2gtk::{BackForwardListExt, BackForwardListItemExt, ContextMenuAction, ContextMenuExt, ContextMenuItemExt, WebViewExt};
@@ -499,12 +499,15 @@ impl Browser {
                     request.url = url;
                     let opened = crate::profile::context(&request.data_directory).and_then(|context| open_browser_window(request, context, self.app_closed.clone(), cx));
                     if let Err(error) = opened {
-                        window.push_notification(Notification::error(user_facing_error(&operation_failure::OperationError::from_error(error.as_ref()), text!(browser::could_not_open_a_new_browser_window_please_try_again))).autohide(false), cx);
+                        window.push_notification(
+                            Notification::error(user_facing_error(&operation_failure::OperationError::from_error(error.as_ref()), text!(browser::could_not_open_a_new_browser_window_please_try_again))).autohide(false),
+                            cx,
+                        );
                     }
                 }
                 Action::Refused(path) => {
                     self.downloads.apply(
-                        BrowserFeedback { download: path.to_string_lossy().into_owned(), name: download_name(&path), phase: BrowserDownloadPhase::Failed(Some(Failure::DrmProtected)), percent: None, message: None },
+                        BrowserFeedback { download: path.to_string_lossy().into_owned(), name: download_name(&path), phase: BrowserDownloadPhase::Failed(Some(Failure::UnreadableBook)), percent: None, message: None },
                         window,
                         cx,
                     );
@@ -743,19 +746,19 @@ impl Render for Browser {
                     .px(px(SPACE_SM))
                     .h(px(controls_height(window)))
                     .child(
-                        outlined_icon_button("back", text!(common::back), IconName::ArrowLeft)
+                        icon_button("back", text!(common::back), IconName::ArrowLeft)
                             .disabled(!self.navigation.0)
                             .when(!self.navigation.0, |button| button.text_color(theme.text_muted.opacity(0.5)).cursor_default())
                             .on_click(cx.listener(|browser, _, _, _| browser.navigate_history(false))),
                     )
                     .child(
-                        outlined_icon_button("forward", text!(common::forward), IconName::ArrowRight)
+                        icon_button("forward", text!(common::forward), IconName::ArrowRight)
                             .disabled(!self.navigation.1)
                             .when(!self.navigation.1, |button| button.text_color(theme.text_muted.opacity(0.5)).cursor_default())
                             .on_click(cx.listener(|browser, _, _, _| browser.navigate_history(true))),
                     )
                     .child(
-                        outlined_icon_button("reload", text!(browser::reload), Icon::empty().path("icons/arrow-clockwise.svg"))
+                        icon_button("reload", text!(browser::reload), Icon::empty().path("icons/arrow-clockwise.svg"))
                             .disabled(self.webview.is_none() || self.current_url == "about:blank")
                             .when(self.webview.is_none() || self.current_url == "about:blank", |button| button.text_color(theme.text_muted.opacity(0.5)).cursor_default())
                             .on_click(cx.listener(|browser, _, _, _| browser.reload())),

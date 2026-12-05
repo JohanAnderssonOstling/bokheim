@@ -13,9 +13,9 @@ use crate::{
 use crate::{Icon, IndexPath, Selectable, Sizable, StyledExt};
 use crate::{VirtualListScrollHandle, list::ListDelegate, v_virtual_list};
 use gpui::{
-    AnyElement, App, AvailableSpace, ClickEvent, Context, DefiniteLength, EdgesRefinement, EventEmitter,
-    ListSizingBehavior, RenderOnce, Role, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Subscription, px, size,
+    AnyElement, App, AvailableSpace, ClickEvent, Context, DefiniteLength, EdgesRefinement,
+    EventEmitter, ListSizingBehavior, RenderOnce, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Subscription, px, size,
 };
 use gpui::{
     AppContext, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
@@ -49,6 +49,7 @@ struct ListOptions {
     scrollbar_visible: bool,
     search_placeholder: Option<SharedString>,
     search_prefix: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
+    search_suffix: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>,
     max_height: Option<Length>,
     paddings: EdgesRefinement<DefiniteLength>,
 }
@@ -61,6 +62,7 @@ impl Default for ListOptions {
             max_height: None,
             search_placeholder: None,
             search_prefix: None,
+            search_suffix: None,
             paddings: EdgesRefinement::default(),
         }
     }
@@ -82,6 +84,8 @@ pub struct ListState<D: ListDelegate> {
     deferred_scroll_to_index: Option<(IndexPath, ScrollStrategy)>,
     mouse_right_clicked_index: Option<IndexPath>,
     reset_on_cancel: bool,
+    loop_selection: bool,
+    keyboard_navigation: bool,
     searchable: bool,
     selectable: bool,
     _search_task: Task<()>,
@@ -115,6 +119,8 @@ where
             mouse_right_clicked_index: None,
             scroll_handle: VirtualListScrollHandle::new(),
             reset_on_cancel: true,
+            loop_selection: true,
+            keyboard_navigation: true,
             _search_task: Task::ready(()),
             _load_more_task: Task::ready(()),
             _query_input_subscription,
@@ -126,6 +132,18 @@ where
     /// When `true`, there will be a search input at the top of the list.
     pub fn searchable(mut self, searchable: bool) -> Self {
         self.searchable = searchable;
+        self
+    }
+
+    /// Whether arrow navigation wraps at the first and last row.
+    pub fn loop_selection(mut self, enabled: bool) -> Self {
+        self.loop_selection = enabled;
+        self
+    }
+
+    /// Enable arrow-key selection and Enter activation, leaving pointer interaction unchanged.
+    pub fn keyboard_navigation(mut self, enabled: bool) -> Self {
+        self.keyboard_navigation = enabled;
         self
     }
 
@@ -215,6 +233,11 @@ where
         self.query_input.update(cx, |input, cx| {
             input.set_value(query, window, cx);
         });
+    }
+
+    /// The search input can also be focused or cleared by the containing dialog.
+    pub fn query_input(&self) -> &Entity<InputState> {
+        &self.query_input
     }
 
     /// Set a specific list item for measurement.
@@ -392,7 +415,9 @@ where
             return;
         }
 
-        let prev_ix = self.rows_cache.prev(self.selected_index);
+        let prev_ix = self
+            .rows_cache
+            .adjacent(self.selected_index, false, self.loop_selection);
         self.select_item(prev_ix, window, cx);
     }
 
@@ -406,7 +431,9 @@ where
             return;
         }
 
-        let next_ix = self.rows_cache.next(self.selected_index);
+        let next_ix = self
+            .rows_cache
+            .adjacent(self.selected_index, true, self.loop_selection);
         self.select_item(next_ix, window, cx);
     }
 
@@ -634,7 +661,16 @@ where
         let entities_count = self.rows_cache.len();
         let mouse_right_clicked_index = self.mouse_right_clicked_index;
 
-        let search_prefix = self.options.search_prefix.as_ref().map(|build| build(window, cx));
+        let search_prefix = self
+            .options
+            .search_prefix
+            .as_ref()
+            .map(|build| build(window, cx));
+        let search_suffix = self
+            .options
+            .search_suffix
+            .as_ref()
+            .map(|build| build(window, cx));
         v_flex()
             .key_context("List")
             .id("list-state")
@@ -654,24 +690,25 @@ where
                         .flex()
                         .items_center()
                         .children(search_prefix)
-                        .child(div().flex_1().min_w_0().child(
-                            Input::new(&input)
-                                .with_size(self.options.size)
-                                .prefix(
-                                    Icon::new(IconName::Search)
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .cleanable(true)
-                                .p_0()
-                                .appearance(false),
-                        )),
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&input)
+                                    .with_size(self.options.size)
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .cleanable(true)
+                                    .p_0()
+                                    .appearance(false),
+                            ),
+                        )
+                        .children(search_suffix),
                 )
             })
             .when(!loading, |this| {
                 this.on_action(cx.listener(Self::on_action_cancel))
-                    .on_action(cx.listener(Self::on_action_confirm))
-                    .on_action(cx.listener(Self::on_action_select_next))
-                    .on_action(cx.listener(Self::on_action_select_prev))
+                    .when(self.keyboard_navigation, |this| this.on_action(cx.listener(Self::on_action_confirm)).on_action(cx.listener(Self::on_action_select_next)).on_action(cx.listener(Self::on_action_select_prev)))
                     .map(|this| {
                         if let Some(view) = initial_view {
                             this.child(view)
@@ -719,12 +756,24 @@ where
     }
 
     /// Adds navigation beside the filter while retaining the list's keyboard handling.
-    pub fn search_prefix(mut self, build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+    pub fn search_prefix(
+        mut self,
+        build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
         self.options.search_prefix = Some(Rc::new(build));
         self
     }
 
     /// Sets the placeholder text for the search input.
+    /// Add controls after the search input, such as a dialog close button.
+    pub fn search_suffix(
+        mut self,
+        build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.options.search_suffix = Some(Rc::new(build));
+        self
+    }
+
     pub fn search_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.options.search_placeholder = Some(placeholder.into());
         self

@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+async-channel = "2"
+reader-types = { path = "../../../../../client/reader-types" }
 ui-text = { path = "../../../../ui-text" }
 serde = { version = "1", features = ["derive"] }
 ui-components = { path = "../../../../components", default-features = false }
@@ -13,6 +15,7 @@ gpui-image-eviction = { path = "../../../../../../HtmlEngine/adapters/gpui-image
 gpui-component.workspace = true
 image = { workspace = true }
 log = "0.4"
+book-model = { path = "../../../../../shared/book-model", default-features = false }
 pdf-reader-core = { path = "../../../../../shared/pdf-reader-core" }
 pdf-view-common = { path = "../../../../../shared/pdf-view-common" }
 fixed-page = { path = "../../fixed-page", features = ["gpui"] }

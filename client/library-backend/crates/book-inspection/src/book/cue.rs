@@ -1,7 +1,8 @@
 //! Chapter points and credits from a CUE sheet. Audio remains in the discovered MP3 tracks.
 
-use super::{author_credit, AudiobookMetadata};
-use book_model::{AudiobookChapter, AudiobookTrack};
+use super::author_credit;
+use book_model::{AudiobookChapter, AudiobookTrack, BookRecord};
+use metadata_contract::audible::RecordingEvidence;
 
 struct Point {
     file: String,
@@ -18,7 +19,7 @@ fn argument(input: &str) -> Option<&str> {
     }
 }
 
-pub(super) fn apply_credits(input: &str, audio: &mut AudiobookMetadata) {
+pub(super) fn apply_credits(input: &str, metadata: &mut BookRecord, recording: &mut RecordingEvidence) {
     let mut authors = Vec::<String>::new();
     let mut narrators = Vec::<String>::new();
     let mut songwriters = Vec::<String>::new();
@@ -52,11 +53,11 @@ pub(super) fn apply_credits(input: &str, audio: &mut AudiobookMetadata) {
         }
     }
     // Explicit audiobook roles take precedence over the generic CUE credits.
-    if audio.authors.is_empty() {
-        audio.authors = if authors.is_empty() { songwriters } else { authors }.into_iter().filter_map(|name| author_credit(name).ok()).collect();
+    if metadata.contributors.is_empty() {
+        metadata.contributors = if authors.is_empty() { songwriters } else { authors }.into_iter().filter_map(|name| author_credit(name).ok()).collect();
     }
-    if audio.recording.narrators.is_empty() {
-        audio.recording.narrators = if narrators.is_empty() { performers } else { narrators };
+    if recording.narrators.is_empty() {
+        recording.narrators = if narrators.is_empty() { performers } else { narrators };
     }
 }
 

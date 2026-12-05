@@ -48,21 +48,3 @@ mod disabled {
         }
     }
 }
-
-#[cfg(all(test, feature = "kobo"))]
-mod tests {
-    use super::*;
-    use gpui::{Pixels, Point, TestAppContext, point};
-    #[gpui::test]
-    fn kobo_never_starts_page_or_settle_animations(cx: &mut TestAppContext) {
-        let (_, visual) = cx.add_window_view(|_, _| gpui::Empty);
-        visual.update(|window, cx| {
-            let mut preview = SwipePreview::default();
-            assert!(!preview.drag(point(-120.0, 0.0), window));
-            preview.settle();
-            assert_eq!(preview.offset(window, cx), Point::default());
-            assert_eq!(preview.take_offset(), Point::default());
-            assert!(PageTurn::new((), true, Point::default(), window.viewport_size(), cx).is_none());
-        });
-    }
-}

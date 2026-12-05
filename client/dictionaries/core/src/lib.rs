@@ -1,6 +1,8 @@
 //! Device-local lookup using the original StarDict indexes and definition files.
 //! Definitions are read directly from the original plain or dictzip body.
 #[cfg(feature = "client")]
+pub mod catalog;
+#[cfg(feature = "client")]
 mod client;
 mod operation_error;
 pub use operation_error::{OperationError, OperationResult};
@@ -47,9 +49,9 @@ impl<R: Read + Seek> ReadAt for R {
     }
 
     async fn read_at(&mut self, offset: u64, length: usize) -> Result<Vec<u8>> {
-        self.seek(SeekFrom::Start(offset)).map_err(OperationError::from)?;
+        self.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; length];
-        self.read_exact(&mut bytes).map_err(OperationError::from)?;
+        self.read_exact(&mut bytes)?;
         Ok(bytes)
     }
 }
@@ -84,7 +86,7 @@ pub struct Definition {
 
 fn bounded_read(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut bytes).map_err(OperationError::from)?;
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err("Dictionary file exceeds the size limit".into());
     }

@@ -1,6 +1,5 @@
 //! Register keys retain book digests as bytes while other identifiers stay text.
 use crate::BookId;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,7 +27,11 @@ impl StateKey {
         }
     }
     pub fn from_storage(kind: &str, bytes: &[u8]) -> Result<Self, String> {
-        if book_kind(kind) { BookId::try_from(bytes).map(Self::Book).map_err(|error| error.to_string()) } else { String::from_utf8(bytes.to_vec()).map(Self::Text).map_err(|error| error.to_string()) }
+        if book_kind(kind) {
+            BookId::try_from(bytes).map(Self::Book).map_err(|error| error.to_string())
+        } else {
+            String::from_utf8(bytes.to_vec()).map(Self::Text).map_err(|error| error.to_string())
+        }
     }
 }
 pub(crate) fn book_kind(kind: &str) -> bool {
@@ -55,63 +58,6 @@ impl fmt::Display for StateKey {
             Self::Book(hash) => hash.fmt(formatter),
             Self::Text(text) => text.fmt(formatter),
         }
-    }
-}
-#[derive(Serialize)]
-enum BinaryKeyRef<'a> {
-    Book(&'a BookId),
-    Text(&'a str),
-}
-#[derive(Deserialize)]
-enum BinaryKey {
-    Book(BookId),
-    Text(String),
-}
-impl Serialize for StateKey {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            match self {
-                Self::Book(hash) => hash.serialize(serializer),
-                Self::Text(text) => text.serialize(serializer),
-            }
-        } else {
-            match self {
-                Self::Book(hash) => BinaryKeyRef::Book(hash).serialize(serializer),
-                Self::Text(text) => BinaryKeyRef::Text(text).serialize(serializer),
-            }
-        }
-    }
-}
-impl<'de> Deserialize<'de> for StateKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if !deserializer.is_human_readable() {
-            return BinaryKey::deserialize(deserializer).map(|key| match key {
-                BinaryKey::Book(hash) => Self::Book(hash),
-                BinaryKey::Text(text) => Self::Text(text),
-            });
-        }
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = StateKey;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a text identifier or raw book hash")
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(StateKey::Text(value.into()))
-            }
-            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-                BookId::try_from(value).map(StateKey::Book).map_err(E::custom)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
-                let mut bytes = Vec::with_capacity(33);
-                while let Some(byte) = sequence.next_element::<u8>()? {
-                    if bytes.len() == 33 { return Err(serde::de::Error::custom("book key exceeds 33 bytes")); }
-                    bytes.push(byte);
-                }
-                BookId::try_from(bytes.as_slice()).map(StateKey::Book).map_err(serde::de::Error::custom)
-            }
-        }
-        deserializer.deserialize_any(Visitor)
     }
 }
 #[cfg(feature = "sqlite")]
@@ -144,14 +90,9 @@ mod tests {
     use crate::StateAddress;
 
     #[test]
-    fn book_addresses_keep_json_text_but_use_binary_digest_keys() {
+    fn book_addresses_use_binary_digest_keys() {
         let hash = BookId::from_bytes([0x42; 32]);
         let address = StateAddress { kind: "book_lifecycle".into(), entity_key: hash.into(), entity_subkey: String::new() };
-        let json = serde_json::to_string(&address).unwrap();
-        assert_eq!(serde_json::from_str::<StateAddress>(&json).unwrap(), address);
-        assert!(json.contains(&format!("\"entity_key\":\"{hash}\"")));
-        let wire = crate::wire::encode(&address).unwrap();
-        assert_eq!(crate::wire::decode::<StateAddress>(&wire, 1024).unwrap(), address);
         let transport = crate::transport::encode(&address).unwrap();
         assert_eq!(crate::transport::decode::<StateAddress>(&transport, 1024).unwrap(), address);
         assert!(transport.windows(32).any(|window| window == hash.as_bytes()));
@@ -164,8 +105,6 @@ mod tests {
         for kind in ["book_add", "book_content", "book_lifecycle", "placement", "reading_position", "chapter_read_status"] {
             let address = StateAddress { kind: kind.into(), entity_key: hash.into(), entity_subkey: String::new() };
             assert_eq!(StateKey::from_storage(kind, hash.as_bytes()).unwrap(), StateKey::Book(hash));
-            let json = serde_json::to_string(&address).unwrap();
-            assert_eq!(serde_json::from_str::<StateAddress>(&json).unwrap(), address);
             let transport = crate::transport::encode(&address).unwrap();
             assert_eq!(crate::transport::decode::<StateAddress>(&transport, 1024).unwrap(), address);
         }
@@ -174,8 +113,6 @@ mod tests {
     #[test]
     fn annotation_ids_that_look_like_hashes_stay_text() {
         let address = StateAddress { kind: "annotation".into(), entity_key: "a".repeat(64).into(), entity_subkey: String::new() };
-        let json = serde_json::to_string(&address).unwrap();
-        assert_eq!(serde_json::from_str::<StateAddress>(&json).unwrap(), address);
         let transport = crate::transport::encode(&address).unwrap();
         assert_eq!(crate::transport::decode::<StateAddress>(&transport, 1024).unwrap(), address);
         assert_eq!(StateKey::from_storage("annotation", address.entity_key.as_bytes()).unwrap(), address.entity_key);

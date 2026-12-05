@@ -1,337 +1,303 @@
-//! Event delivery owned by one open library.
+//! Notifications, download requests, and closure owned by one open library.
 
 use async_channel::{Receiver, Sender};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
-
-use crate::reading_positions::ReadingPositionPolicy;
-use crate::scheduler::SyncScheduler;
-use crate::update_publisher::LibraryUpdatePublisher;
-use library_model::{BookDownloadStatus, DownloadState, LibraryUpdate};
-use sync_common::BookId;
+use content_address::BookId;
+use library_model::{BookDownloadStatus, BookFileActivity, CardKey, DownloadProgress, DownloadState, LibraryBusyReason, LibraryUpdate};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-#[derive(Clone, Debug)]
-pub enum LibraryEvent {
-    /// Selection is reported with the policy revision observed by the scan.
-    ReadingPositionsSelected(Vec<(BookId, u64)>),
-    /// Independent work has written its files, or failed before doing so.
-    /// The live library consumes this notification; retired libraries ignore it.
-    ThumbnailFinished { book_id: BookId, result: Result<Option<bool>, Option<client_protocol::Failure>> },
-    /// Committed content changes wake dependent workers and refresh views.
-    ContentsChanged,
-    /// Reconcile search removals before publishing a contents refresh.
-    RefreshContents,
-    /// Recalculate activity from durable download requests after a state transition.
-    RefreshFileActivity,
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum DownloadWaitError {
+    #[error("library is no longer running")]
+    Closed,
+    #[error("the existing download did not complete")]
+    Interrupted,
 }
 
-/// Workers publish presentation updates and wake schedulers directly. Only
-/// events requiring owner state or storage access enter the event queue.
 #[derive(Clone)]
-pub struct LibraryEventRouter {
-    pub updates: LibraryUpdatePublisher,
-    pub text_search: watch::Sender<()>,
-    pub thumbnails: watch::Sender<()>,
-    sender: Sender<LibraryEvent>,
-    notifications: watch::Sender<()>,
-    pub reading_positions: watch::Receiver<ReadingPositionPolicy>,
-    pub sync: SyncScheduler,
-    pub uploads: SyncScheduler,
-    pub downloads: SyncScheduler,
-    pub files: SyncScheduler,
-    pub enrichment: SyncScheduler,
-    pub scan: SyncScheduler,
-    scan_waiting: Arc<AtomicBool>,
-    file_progress: Arc<AtomicU64>,
+pub struct LibraryEvents(Arc<Mutex<UpdateState>>);
+
+struct UpdateState {
+    closed: watch::Sender<bool>,
+    subscribers: Vec<Sender<LibraryUpdate>>,
+    // Only queued/running requests live here. Completed availability belongs to storage.
+    downloads: HashMap<BookId, (u64, watch::Sender<DownloadState>)>,
+    held_catalog_books: HashSet<CardKey>,
+    next_attempt: u64,
+    active: Vec<LibraryBusyReason>,
 }
 
-impl LibraryEventRouter {
-    pub fn new() -> (Self, LibraryEventState) {
-        let (sender, receiver) = async_channel::unbounded();
-        let (position_updates, reading_positions) = watch::channel(ReadingPositionPolicy::default());
-        let updates = LibraryUpdatePublisher::default();
-        (
-            Self {
-                updates: updates.clone(),
-                text_search: watch::channel(()).0,
-                thumbnails: watch::channel(()).0,
-                notifications: watch::channel(()).0,
-                sender,
-                reading_positions,
-                sync: SyncScheduler::default(),
-                uploads: SyncScheduler::default(),
-                downloads: SyncScheduler::default(),
-                files: SyncScheduler::default(),
-                enrichment: SyncScheduler::default(),
-                scan: SyncScheduler::default(),
-                scan_waiting: Arc::new(AtomicBool::new(false)),
-                file_progress: Arc::new(AtomicU64::new(0)),
-            },
-            LibraryEventState { receiver, position_updates, updates, closed: false },
-        )
+impl LibraryEvents {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(UpdateState { closed: watch::channel(false).0, subscribers: Vec::new(), downloads: HashMap::new(), held_catalog_books: HashSet::new(), next_attempt: 0, active: Vec::new() })))
     }
 
-    pub fn wake_assets(&self) {
-        self.uploads.wake();
-        self.downloads.wake();
+    pub fn catalog_book_held(&self, book: CardKey) -> bool {
+        self.0.lock().expect("library update state").held_catalog_books.contains(&book)
     }
 
-    pub fn refresh_assets(&self) {
-        self.uploads.request_remote_refresh();
-        self.downloads.request_remote_refresh();
-    }
-
-    pub fn set_scan_waiting(&self, waiting: bool) {
-        self.scan_waiting.store(waiting, Ordering::Release);
-    }
-
-    pub fn file_progress_revision(&self) -> u64 {
-        self.file_progress.load(Ordering::Acquire)
-    }
-
-    /// A blocked replay attempt must not keep the scanner awake.
-    pub fn file_work_progressed(&self) {
-        self.file_progress.fetch_add(1, Ordering::AcqRel);
-        if self.scan_waiting.load(Ordering::Acquire) {
-            self.scan.wake();
+    pub fn finish_catalog_import(&self, book: CardKey, imported: bool) {
+        let mut state = self.0.lock().expect("library update state");
+        if imported {
+            state.held_catalog_books.insert(book);
         }
+        state.send(LibraryUpdate::CatalogImportsChanged);
     }
 
-    /// Wake synchronization after a commit. The owner coalesces content updates
-    /// while it holds the library state lock.
-    pub fn notify_contents_changed(&self) {
-        self.sync.wake();
-        self.emit(LibraryEvent::ContentsChanged);
+    pub fn is_closed(&self) -> bool {
+        *self.0.lock().expect("library update state").closed.borrow()
     }
 
-    pub fn emit(&self, event: LibraryEvent) {
-        if self.sender.try_send(event).is_ok() {
-            self.notifications.send_replace(());
-        }
+    pub async fn closed(&self) {
+        let mut closed = self.0.lock().expect("library update state").closed.subscribe();
+        let _ = closed.wait_for(|closed| *closed).await;
     }
 
-    /// Wakes the owner without removing events before it has the library gate.
-    pub fn subscribe(&self) -> watch::Receiver<()> {
-        self.notifications.subscribe()
-    }
-
-    /// Contents refreshes need storage access to reconcile search removals.
-    pub fn refresh_contents(&self) {
-        self.emit(LibraryEvent::RefreshContents);
+    pub fn contents_changed(&self) {
+        self.publish(LibraryUpdate::Contents);
     }
 
     pub fn cover_changed(&self, book_id: BookId) {
-        if self.sender.is_closed() {
-            return;
-        }
-        self.uploads.wake();
-        self.updates.publish(LibraryUpdate::Covers(vec![book_id]));
+        self.publish(LibraryUpdate::Covers(vec![book_id]));
     }
 
-    pub fn download_status_changed(&self, book_id: BookId, state: DownloadState) {
-        if self.sender.is_closed() {
-            return;
-        }
-        if state == DownloadState::Downloaded {
-            self.thumbnails.send_replace(());
-            self.uploads.wake();
-            self.files.wake();
-        }
-        self.text_search.send_replace(());
-        let refresh_activity = !matches!(state, DownloadState::Downloading(_));
-        self.updates.publish(LibraryUpdate::Download(BookDownloadStatus::new(book_id, state)));
-        // Progress is presentation-only. Queue activity reconciliation only
-        // when the set of durable download requests may have changed.
-        if refresh_activity {
-            self.emit(LibraryEvent::RefreshFileActivity);
-        }
-    }
-
-    fn contents_changed(&self) {
-        self.enrichment.wake();
-        self.thumbnails.send_replace(());
-        self.text_search.send_replace(());
-        self.wake_assets();
-        self.files.wake();
-    }
-}
-
-/// Reading-position policy and queued completion events belong to the library owner.
-/// Presentation state and subscriptions live in the separate update publisher.
-pub struct LibraryEventState {
-    position_updates: watch::Sender<ReadingPositionPolicy>,
-    receiver: Receiver<LibraryEvent>,
-    closed: bool,
-    pub updates: LibraryUpdatePublisher,
-}
-
-impl LibraryEventState {
-    pub fn reading_position_changed(&mut self, hash: BookId, router: &LibraryEventRouter) {
-        self.position_updates.send_modify(|policy| policy.changed(hash, web_time::Instant::now()));
-        // Every edit schedules its quiet deadline. An earlier maximum-wait
-        // wake is retained by the scheduler; unrelated passes re-arm it.
-        router.sync.wake_after(std::time::Duration::from_secs(5));
-    }
-
-    pub fn receiver(&self) -> Receiver<LibraryEvent> {
-        self.receiver.clone()
-    }
-
-    /// Apply queued coordination events without retaining a borrow across an await.
-    pub fn drain(&mut self, router: &LibraryEventRouter) {
-        while let Ok(event) = self.receiver.try_recv() {
-            self.apply(event, router);
-        }
-    }
-
-    pub fn close(&mut self) {
-        self.closed = true;
-        self.receiver.close();
-        while self.receiver.try_recv().is_ok() {}
-        self.updates.close();
-    }
-
-    pub fn apply(&mut self, event: LibraryEvent, router: &LibraryEventRouter) {
-        if self.closed {
-            return;
-        }
-        if let LibraryEvent::ReadingPositionsSelected(positions) = event {
-            self.position_updates.send_modify(|policy| policy.selected(&positions));
-            return;
-        }
-        let update = match event {
-            LibraryEvent::ContentsChanged => {
-                router.contents_changed();
-                LibraryUpdate::Contents
+    /// Initial activity, download replay, and registration share the publication lock.
+    pub fn subscribe(&self) -> Receiver<LibraryUpdate> {
+        let (sender, receiver) = async_channel::unbounded();
+        let mut state = self.0.lock().expect("library update state");
+        if !*state.closed.borrow() {
+            let _ = sender.try_send(LibraryUpdate::BookFileActivity(state.activity()));
+            for (&book_id, (_, download)) in &state.downloads {
+                let _ = sender.try_send(LibraryUpdate::Download(BookDownloadStatus::new(book_id, download.borrow().clone())));
             }
-            LibraryEvent::RefreshContents => LibraryUpdate::Contents,
-            LibraryEvent::ReadingPositionsSelected(_) | LibraryEvent::ThumbnailFinished { .. } | LibraryEvent::RefreshFileActivity => return,
+            state.subscribers.push(sender);
+        }
+        receiver
+    }
+
+    pub fn publish(&self, update: LibraryUpdate) {
+        self.0.lock().expect("library update state").send(update);
+    }
+
+    pub fn activity(&self) -> BookFileActivity {
+        self.0.lock().expect("library update state").activity()
+    }
+
+    /// Starts before awaiting storage access, so queued work is visible too.
+    pub fn start_activity(&self, reason: Option<LibraryBusyReason>) -> Option<ForegroundActivity> {
+        let reason = reason?;
+        let mut state = self.0.lock().expect("library update state");
+        if *state.closed.borrow() {
+            return None;
+        }
+        let previous = state.activity();
+        state.active.push(reason);
+        state.publish_activity(previous);
+        Some(ForegroundActivity { events: self.clone(), reason })
+    }
+
+    pub fn download_state(&self, book_id: &BookId) -> Option<DownloadState> {
+        self.0.lock().expect("library update state").downloads.get(book_id).map(|(_, state)| state.borrow().clone())
+    }
+
+    fn is_current_download(&self, book: BookId, id: u64) -> bool {
+        self.0.lock().expect("library update state").downloads.get(&book).is_some_and(|(current, _)| *current == id)
+    }
+
+    pub fn local_book_removed(&self, book: BookId) {
+        let mut state = self.0.lock().expect("library update state");
+        state.downloads.remove(&book);
+        state.download(book, DownloadState::NotDownloaded);
+    }
+
+    pub fn queued_downloads(&self) -> Vec<(BookId, u64)> {
+        let state = self.0.lock().expect("library update state");
+        let mut queued: Vec<_> = state.downloads.iter().filter_map(|(&book, (id, download))| (*download.borrow() == DownloadState::Queued).then_some((book, *id))).collect();
+        queued.sort_unstable_by_key(|(_, id)| *id);
+        queued
+    }
+
+    pub fn request_downloads(&self, books: &[BookId]) {
+        let mut state = self.0.lock().expect("library update state");
+        for &book in books {
+            state.request_download(book);
+        }
+    }
+
+    /// Claim a queued request or join its running attempt. None means it completed.
+    pub async fn foreground_download(&self, book: BookId) -> Result<Option<DownloadAttempt>, DownloadWaitError> {
+        let (id, mut completion) = self.0.lock().expect("library update state").request_download(book).ok_or(DownloadWaitError::Closed)?;
+        if let Some(attempt) = self.start_download(book, id) {
+            return Ok(Some(attempt));
+        }
+        match completion.wait_for(|state| matches!(state, DownloadState::Downloaded | DownloadState::NotDownloaded)).await {
+            Ok(state) if *state == DownloadState::Downloaded => Ok(None),
+            _ => Err(DownloadWaitError::Interrupted),
+        }
+    }
+
+    pub fn start_download(&self, book: BookId, id: u64) -> Option<DownloadAttempt> {
+        let mut state = self.0.lock().expect("library update state");
+        let Some((current, download)) = state.downloads.get_mut(&book) else {
+            return None;
         };
-        self.updates.publish(update);
+        if *current != id || *download.borrow() != DownloadState::Queued {
+            return None;
+        }
+        download.send_replace(DownloadState::Downloading(DownloadProgress::ZERO));
+        state.download(book, DownloadState::Downloading(DownloadProgress::ZERO));
+        Some(DownloadAttempt { events: self.clone(), book, id })
+    }
+
+    fn update_download(&self, book: BookId, id: u64, download: DownloadState) -> bool {
+        let mut state = self.0.lock().expect("library update state");
+        let Some((current, previous)) = state.downloads.get_mut(&book) else {
+            return false;
+        };
+        if *current != id {
+            return false;
+        }
+        if *previous.borrow() == download {
+            return false;
+        }
+        previous.send_replace(download.clone());
+        if !matches!(download, DownloadState::Downloading(_)) {
+            state.downloads.remove(&book);
+        }
+        state.download(book, download);
+        true
+    }
+
+    pub fn close(&self) {
+        let mut state = self.0.lock().expect("library update state");
+        state.closed.send_replace(true);
+        state.downloads.clear();
+        for sender in state.subscribers.drain(..) {
+            sender.close();
+        }
     }
 }
 
-impl Drop for LibraryEventState {
+/// Dropping an operation removes its busy reason, including on cancellation.
+pub struct ForegroundActivity {
+    events: LibraryEvents,
+    reason: LibraryBusyReason,
+}
+
+impl Drop for ForegroundActivity {
     fn drop(&mut self) {
-        self.close();
+        let mut state = self.events.0.lock().expect("library update state");
+        let previous = state.activity();
+        if let Some(index) = state.active.iter().position(|reason| *reason == self.reason) {
+            state.active.remove(index);
+        }
+        state.publish_activity(previous);
+    }
+}
+
+impl UpdateState {
+    fn activity(&self) -> BookFileActivity {
+        BookFileActivity::from_reasons(&self.active)
+    }
+
+    fn publish_activity(&mut self, previous: BookFileActivity) {
+        let activity = self.activity();
+        if activity != previous {
+            self.send(LibraryUpdate::BookFileActivity(activity));
+        }
+    }
+
+    fn request_download(&mut self, book: BookId) -> Option<(u64, watch::Receiver<DownloadState>)> {
+        if *self.closed.borrow() {
+            return None;
+        }
+        if !self.downloads.contains_key(&book) {
+            self.next_attempt += 1;
+            let (state, _) = watch::channel(DownloadState::Queued);
+            self.downloads.insert(book, (self.next_attempt, state));
+            self.download(book, DownloadState::Queued);
+        }
+        let (id, state) = self.downloads.get(&book).unwrap();
+        Some((*id, state.subscribe()))
+    }
+
+    fn download(&mut self, book: BookId, state: DownloadState) {
+        self.send(LibraryUpdate::Download(BookDownloadStatus::new(book, state)));
+    }
+
+    fn send(&mut self, update: LibraryUpdate) {
+        if !*self.closed.borrow() {
+            self.subscribers.retain(|sender| sender.try_send(update.clone()).is_ok());
+        }
+    }
+}
+
+/// Owns one running request. Dropping a cancelled future clears its progress.
+/// The request ID prevents an obsolete attempt from changing a newer request.
+pub struct DownloadAttempt {
+    events: LibraryEvents,
+    book: BookId,
+    id: u64,
+}
+
+impl DownloadAttempt {
+    pub fn is_current(&self) -> bool {
+        self.events.is_current_download(self.book, self.id)
+    }
+
+    pub fn progress(&self, progress: DownloadProgress) {
+        self.events.update_download(self.book, self.id, DownloadState::Downloading(progress));
+    }
+
+    pub fn finish(self, state: DownloadState) {
+        if self.events.update_download(self.book, self.id, state) {
+            self.events.contents_changed();
+        }
+    }
+}
+
+impl Drop for DownloadAttempt {
+    fn drop(&mut self) {
+        if self.events.update_download(self.book, self.id, DownloadState::NotDownloaded) {
+            self.events.contents_changed();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::Schedule;
-    use library_model::DownloadProgress;
-
-    fn fixture() -> (LibraryEventRouter, LibraryEventState, watch::Receiver<Schedule>) {
-        let (router, state) = LibraryEventRouter::new();
-        let requests = router.sync.subscribe();
-        (router, state, requests)
-    }
-
-    #[test]
-    fn sync_status_reaches_all_subscribers_without_scheduling_another_pass() {
-        let (router, mut state) = LibraryEventRouter::new();
-        let sync_requests = router.sync.subscribe();
-        let asset_requests = router.uploads.subscribe();
-        let file_requests = router.files.subscribe();
-        let enrichment_requests = router.enrichment.subscribe();
-        let first = state.updates.subscribe();
-        let second = state.updates.subscribe();
-
-        router.updates.publish(LibraryUpdate::SyncStatusChanged);
-        state.drain(&router);
-
-        assert_eq!(first.try_recv().unwrap(), LibraryUpdate::SyncStatusChanged);
-        assert_eq!(second.try_recv().unwrap(), LibraryUpdate::SyncStatusChanged);
-        assert!(first.try_recv().is_err());
-        assert!(second.try_recv().is_err());
-        for requests in [sync_requests, asset_requests, file_requests, enrichment_requests] {
-            assert!(!requests.has_changed().unwrap());
-        }
-    }
-
-    #[test]
-    fn download_completion_wakes_durable_workers_and_keeps_the_presentation_identity() {
-        let (router, mut state) = LibraryEventRouter::new();
-        let sync_requests = router.sync.subscribe();
-        let asset_requests = router.uploads.subscribe();
-        let file_requests = router.files.subscribe();
-        let enrichment_requests = router.enrichment.subscribe();
-        let updates = state.updates.subscribe();
-        let hash = BookId::from_bytes([7; 32]);
-        for _ in 0..2 {
-            router.download_status_changed(hash, DownloadState::Downloaded);
-        }
-        state.drain(&router);
-        for mut requests in [asset_requests, file_requests] {
-            assert!(requests.has_changed().unwrap());
-            requests.borrow_and_update();
-            assert!(!requests.has_changed().unwrap());
-        }
-        assert!(!sync_requests.has_changed().unwrap());
-        assert!(!enrichment_requests.has_changed().unwrap());
-        assert_eq!(updates.try_recv().unwrap(), LibraryUpdate::Download(BookDownloadStatus::new(hash, DownloadState::Downloaded)));
-        assert!(updates.try_recv().is_err(), "duplicate completion only wakes workers");
-    }
-
+    use library_model::BookFileActivity;
     #[test]
     fn queued_progress_is_owned_without_subscribers_and_cannot_regress_completion() {
-        let (router, mut state, _) = fixture();
+        let router = LibraryEvents::new();
         let hash = BookId::from_bytes([7; 32]);
+        router.request_downloads(&[hash]);
+        let id = router.queued_downloads()[0].1;
+        let attempt = router.start_download(hash, id).unwrap();
         let downloading = DownloadState::Downloading(DownloadProgress::ZERO);
-        router.download_status_changed(hash, downloading.clone());
-        state.drain(&router);
-        assert_eq!(state.updates.download_state(&hash), Some(downloading.clone()));
-
-        let updates = state.updates.subscribe();
-        assert_eq!(updates.try_recv().unwrap(), LibraryUpdate::Download(BookDownloadStatus::new(hash, downloading.clone())));
-        router.download_status_changed(hash, DownloadState::Downloaded);
-        router.download_status_changed(hash, downloading);
-        state.drain(&router);
-        assert_eq!(state.updates.download_state(&hash), Some(DownloadState::Downloaded));
+        assert_eq!(router.download_state(&hash), Some(downloading.clone()));
+        let updates = router.subscribe();
+        assert_eq!(updates.try_recv().unwrap(), LibraryUpdate::BookFileActivity(BookFileActivity::Idle));
+        assert_eq!(updates.try_recv().unwrap(), LibraryUpdate::Download(BookDownloadStatus::new(hash, downloading)));
+        attempt.finish(DownloadState::Downloaded);
+        assert_eq!(router.download_state(&hash), None);
         assert_eq!(updates.try_recv().unwrap(), LibraryUpdate::Download(BookDownloadStatus::new(hash, DownloadState::Downloaded)));
-        assert!(updates.try_recv().is_err());
-
-        state.updates.reset_download(&hash);
-        router.download_status_changed(hash, DownloadState::Queued);
-        state.drain(&router);
-        assert_eq!(state.updates.download_state(&hash), Some(DownloadState::Queued));
-    }
-
-    #[test]
-    fn sync_selection_uses_its_snapshot_revision_and_preserves_a_newer_edit() {
-        let (router, mut state, _) = fixture();
-        let hash = BookId::from_bytes([7; 32]);
-        state.reading_position_changed(hash, &router);
-        let scan_policy = router.reading_positions.borrow().clone();
-        let selected = scan_policy.revisions([hash]);
-        state.reading_position_changed(hash, &router);
-        router.emit(LibraryEvent::ReadingPositionsSelected(selected));
-        state.drain(&router);
-        let current = router.reading_positions.borrow().clone();
-        assert_ne!(scan_policy.revisions([hash]), current.revisions([hash]));
-        assert!(current.waiting(web_time::Instant::now()).contains(&hash));
-        router.emit(LibraryEvent::ReadingPositionsSelected(current.revisions([hash])));
-        state.drain(&router);
-        assert!(router.reading_positions.borrow().revisions([hash]).is_empty());
+        router.request_downloads(&[hash]);
+        assert!(!router.update_download(hash, id, DownloadState::Downloading(DownloadProgress::ZERO)));
+        assert_eq!(router.download_state(&hash), Some(DownloadState::Queued));
     }
 
     #[test]
     fn close_discards_pending_events_and_rejects_stale_emitters() {
-        let (router, mut state, mut sync) = fixture();
-        let updates = state.updates.subscribe();
-        router.refresh_contents();
-        state.close();
-        state.drain(&router);
-        router.refresh_contents();
-        state.drain(&router);
+        let router = LibraryEvents::new();
+        let updates = router.subscribe();
+        router.contents_changed();
+        router.close();
+        router.contents_changed();
         assert!(updates.is_closed());
-        assert!(state.updates.subscribe().is_closed());
-        assert!(router.sender.is_closed());
-        assert!(!sync.has_changed().unwrap());
+        assert!(router.subscribe().is_closed());
+        assert!(router.is_closed());
     }
 }

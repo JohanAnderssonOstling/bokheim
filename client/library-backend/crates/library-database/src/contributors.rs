@@ -1,11 +1,11 @@
 //! Contributor identity lookups and writes, shared by import and projection.
 use crate::query_methods::query_last;
 pub(crate) use crate::shared_sql::SharedSql;
+use crate::transactions::WriteTransaction;
 pub(crate) use crate::{DatabaseError, import::ImportCommitSql, sync::SyncApplySql};
 use book_model::{AgentId, Contributor};
 use metadata_contract::matching::author_match_keys;
-use rusqlite::Transaction;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub(crate) type Identity = (i64, AgentId);
 pub(crate) type StoredCredit = (i64, Contributor);
@@ -18,14 +18,14 @@ pub enum ContributorNameMatcher {
     Custom(fn(&str, &str) -> bool),
 }
 
-fn write_name_keys(tx: &Transaction<'_>, local: i64, keys: &BTreeSet<String>) -> rusqlite::Result<()> {
+fn write_name_keys(tx: &WriteTransaction<'_>, local: i64, keys: &BTreeSet<String>) -> rusqlite::Result<()> {
     for key in keys {
         tx.contributors_insert_name_key(key, local)?;
     }
     Ok(())
 }
 
-pub(crate) fn resolve_identity(tx: &Transaction<'_>, id: AgentId, name: &str, matcher: Option<ContributorNameMatcher>) -> Result<Identity, DatabaseError> {
+pub(crate) fn resolve_identity(tx: &WriteTransaction<'_>, id: AgentId, name: &str, matcher: Option<ContributorNameMatcher>) -> Result<Identity, DatabaseError> {
     let mut existing: Option<(i64, String)> = query_last(|read| tx.author_identity_by_stable_id(&id.to_string(), read), |row| Ok((row.get(0)?, row.get(1)?)))?;
     // Stable IDs take precedence even when another identity has the same name.
     let keys = if existing.is_none() { author_match_keys(name) } else { BTreeSet::new() };
@@ -56,7 +56,7 @@ pub(crate) fn resolve_identity(tx: &Transaction<'_>, id: AgentId, name: &str, ma
         }
     }
     match existing {
-        Some((local, stable)) => Ok((local, AgentId::parse_str(&stable).map_err(|e| DatabaseError::message(format!("stored author identity is not readable: {e}")))?)),
+        Some((local, stable)) => Ok((local, AgentId::parse_str(&stable).map_err(|e| DatabaseError::from(format!("stored author identity is not readable: {e}")))?)),
         None => {
             tx.shared_authors_insert_author_identity(&id.to_string(), name)?;
             let local = tx.last_insert_rowid();
@@ -69,7 +69,7 @@ pub(crate) fn resolve_identity(tx: &Transaction<'_>, id: AgentId, name: &str, ma
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Database, transactions::WriteOutcome};
+    use crate::Database;
     use book_model::AUTHOR_MARC_RELATOR_CODE;
 
     #[test]
@@ -118,12 +118,10 @@ mod tests {
     fn name_keys_rollback_with_identity_creation() {
         let db = Database::open(":memory:").unwrap();
         db.initialize_library().unwrap();
-        db.with_write_transaction(|tx| {
-            let credit = Contributor::new("Rollback Author", AUTHOR_MARC_RELATOR_CODE).unwrap();
-            resolve_credits(tx, &[credit], Some(ContributorNameMatcher::Normalized))?;
-            Ok(WriteOutcome::Rollback(()))
-        })
-        .unwrap();
+        let tx = WriteTransaction::new(&db.connection).unwrap();
+        let credit = Contributor::new("Rollback Author", AUTHOR_MARC_RELATOR_CODE).unwrap();
+        resolve_credits(&tx, &[credit], Some(ContributorNameMatcher::Normalized)).unwrap();
+        drop(tx);
         let count: i64 = db.connection.query_row("SELECT count(*) FROM author_name_key", [], |row| row.get(0)).unwrap();
         assert_eq!(count, 0);
     }
@@ -172,14 +170,32 @@ mod tests {
     }
 }
 
-pub(crate) fn resolve_credits(tx: &Transaction<'_>, credits: &[Contributor], matcher: Option<ContributorNameMatcher>) -> Result<Vec<StoredCredit>, DatabaseError> {
-    let mut stored = Vec::new();
-    for credit in credits {
-        let identity = resolve_identity(tx, credit.agent_id(), credit.name(), matcher)?;
-        let credit = Contributor::with_id(identity.1, credit.name(), credit.role_code()).map_err(|e| DatabaseError::message(format!("contributor credit is not writable: {e}")))?;
-        stored.push((identity.0, credit));
+/// Reuse exact identities while admitting and projecting one transaction.
+/// Cache only the resolved stable ID: a name match must not turn the supplied
+/// provisional ID into an exact match on a later lookup with another rule.
+#[derive(Default)]
+pub(crate) struct ContributorResolver {
+    identities: HashMap<AgentId, Identity>,
+}
+
+impl ContributorResolver {
+    pub(crate) fn resolve_credits(&mut self, tx: &WriteTransaction<'_>, credits: &[Contributor], matcher: Option<ContributorNameMatcher>) -> Result<Vec<StoredCredit>, DatabaseError> {
+        let mut stored = Vec::with_capacity(credits.len());
+        for credit in credits {
+            let identity = match self.identities.get(&credit.agent_id()) {
+                Some(identity) => *identity,
+                None => resolve_identity(tx, credit.agent_id(), credit.name(), matcher)?,
+            };
+            self.identities.insert(identity.1, identity);
+            let credit = Contributor::with_id(identity.1, credit.name(), credit.role_code()).map_err(|e| DatabaseError::from(format!("contributor credit is not writable: {e}")))?;
+            stored.push((identity.0, credit));
+        }
+        Ok(stored)
     }
-    Ok(stored)
+}
+
+pub(crate) fn resolve_credits(tx: &WriteTransaction<'_>, credits: &[Contributor], matcher: Option<ContributorNameMatcher>) -> Result<Vec<StoredCredit>, DatabaseError> {
+    ContributorResolver::default().resolve_credits(tx, credits, matcher)
 }
 
 include_sqlite_sql::include_sql!("src/sql/contributors.sql");

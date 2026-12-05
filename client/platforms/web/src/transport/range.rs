@@ -5,7 +5,6 @@ use operation_failure::OperationError;
 use js_sys::{Function, Uint8Array};
 use std::cell::Cell;
 use wasm_bindgen::prelude::*;
-use wasm_callback::future_to_promise_aborting;
 
 #[wasm_bindgen(inline_js = r#"
 export function serveBook(read, length) {
@@ -31,7 +30,7 @@ export function serveBook(read, length) {
             Atomics.store(state, 0, 1);
         } catch (error) {
             if (Atomics.load(state, 0) === -2) return;
-            const failures = ['StorageFull', 'PermissionDenied', 'StorageBusy', 'Offline', 'TimedOut', 'SignInRequired', 'NotFound', 'ReadOnlyStorage'];
+            const failures = ['StorageFull', 'PermissionDenied', 'Offline', 'TimedOut', 'SignInRequired', 'NotFound', 'ReadOnlyStorage'];
             Atomics.store(state, 1, failures.indexOf(error.failure) + 1);
             Atomics.store(state, 0, -1);
         }
@@ -77,7 +76,7 @@ function readBookRange(source, offset, length) {
     }
     if (Atomics.load(state, 0) !== 1) {
         const error = new Error('book range read failed');
-        error.failure = ['StorageFull', 'PermissionDenied', 'StorageBusy', 'Offline', 'TimedOut', 'SignInRequired', 'NotFound', 'ReadOnlyStorage'][Atomics.load(state, 1) - 1];
+        error.failure = ['StorageFull', 'PermissionDenied', 'Offline', 'TimedOut', 'SignInRequired', 'NotFound', 'ReadOnlyStorage'][Atomics.load(state, 1) - 1];
         throw error;
     }
     return new Uint8Array(source.buffer, 8, Atomics.load(state, 1));
@@ -108,32 +107,20 @@ pub async fn connect(source: &JsValue) -> Result<(), JsValue> {
     wasm_bindgen_futures::JsFuture::from(connect_source(source)).await.map(|_| ())
 }
 
+type ReadCallback = Closure<dyn FnMut(f64, u32) -> Result<Uint8Array, JsValue>>;
+
 pub struct Server {
     server: JsValue,
-    _read: Box<dyn std::any::Any>,
+    _read: ReadCallback,
 }
 impl Server {
-    pub fn sync(length: u64, mut fetch: impl FnMut(u64, usize) -> Result<Vec<u8>, OperationError> + 'static) -> Result<Self, OperationError> {
-        let read = Closure::<dyn FnMut(f64, u32) -> Result<Uint8Array, JsValue>>::own_aborting(move |offset, length| fetch(offset as u64, length as usize).map(|bytes| Uint8Array::from(bytes.as_slice())).map_err(OperationError::into_js));
-        Self::attach(length, read)
-    }
-    pub fn asynchronous<F, Fut>(length: u64, mut fetch: F) -> Result<Self, OperationError>
-    where
-        F: FnMut(u64, usize) -> Fut + 'static,
-        Fut: std::future::Future<Output = Result<Vec<u8>, OperationError>> + 'static,
-    {
-        let read = Closure::<dyn FnMut(f64, u32) -> js_sys::Promise>::own_aborting(move |offset, length| {
-            let future = fetch(offset as u64, length as usize);
-            future_to_promise_aborting(async move { future.await.map(|bytes| Uint8Array::from(bytes.as_slice()).into()).map_err(OperationError::into_js) })
-        });
-        Self::attach(length, read)
-    }
-    fn attach<T: ?Sized + wasm_bindgen::closure::WasmClosure + 'static>(length: u64, read: Closure<T>) -> Result<Self, OperationError> {
+    pub fn new(length: u64, mut fetch: impl FnMut(u64, usize) -> Result<Vec<u8>, OperationError> + 'static) -> Result<Self, OperationError> {
         if length > 9_007_199_254_740_991 {
             return Err("book exceeds browser offset precision".into());
         }
-        let server = serve(read.as_ref().unchecked_ref(), length as f64).map_err(OperationError::from)?;
-        Ok(Self { server, _read: Box::new(read) })
+        let read = ReadCallback::own_aborting(move |offset, length| fetch(offset as u64, length as usize).map(|bytes| Uint8Array::from(bytes.as_slice())).map_err(OperationError::into_js));
+        let server = serve(read.as_ref().unchecked_ref(), length as f64)?;
+        Ok(Self { server, _read: read })
     }
     pub fn source(&self) -> JsValue {
         field(&self.server, "source")

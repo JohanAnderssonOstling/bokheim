@@ -1,16 +1,16 @@
+use book_model::EpubCfi;
+use book_model::BookLocation;
 use super::*;
-use crate::app::data::{AppDataLocation, BackendContext};
-use crate::{BackendError, Failure};
+use crate::app::data::AppDataLocation;
+use crate::host::BackendLaunch;
+use account_contract::{AccountIdentity, AuthResponse, LibraryStorage, PasswordCredentials};
 use library_backend::LibraryClient;
-use library_management::account::account_error;
-use library_management::management::StorageCopyJournal;
-use library_registry::LibraryEntry;
+use library_model::ROOT_DIR_ID;
+use std::fs;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use sync_common::ROOT_DIR_ID;
-use sync_common::{LibraryId, storage::LibraryStorage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LOCAL_EPUB: &[u8] = include_bytes!("../../../../library-backend/tests/fixtures/cloud-cover.epub");
@@ -51,21 +51,26 @@ async fn cloud_storage_changes_preserve_identity_and_retry_failed_downloads() {
             let (status, extra_headers, body) = if method == "DELETE" {
                 server_deletions.fetch_add(1, Ordering::SeqCst);
                 let id = path.rsplit('/').next().unwrap().parse().unwrap();
-                ("200 OK", format!("Content-Type: {}\r\n", sync_common::http::MEDIA_TYPE), sync_common::http::encode(&sync_common::api::libraries::DeleteLibraryResponse { library_id: id }).unwrap())
+                ("200 OK", format!("Content-Type: {}\r\n", sync_common::http::MEDIA_TYPE), sync_common::http::encode(&account_contract::DeleteLibraryResponse { library_id: id }).unwrap())
             } else if method == "GET" && path == "/api/account/snapshot" {
                 let response = account_contract::AccountSnapshotResponse {
                     libraries: Vec::new(),
                     deleted_library_ids: Vec::new(),
-                    storage: account_contract::StorageUsageResponse { used_bytes: 0, reserved_bytes: 0, quota_bytes: u64::MAX },
+                    storage: account_contract::StorageUsage { used_bytes: 0, reserved_bytes: 0, quota_bytes: u64::MAX },
                     library_storage: Vec::new(),
                 };
                 ("200 OK", format!("Content-Type: {}\r\n", sync_common::http::MEDIA_TYPE), sync_common::http::encode(&response).unwrap())
+            } else if method == "POST" && path == "/api/auth/login" {
+                let login: PasswordCredentials = sync_common::http::decode(&request_body, 8 * 1024 * 1024).unwrap();
+                let user = login.email.split('@').next().unwrap().to_owned();
+                let response = AuthResponse { token: login.password, expires_at: i64::MAX - 1, refresh_token: "r".repeat(43), refresh_expires_at: i64::MAX, user: AccountIdentity { user_id: user, email: login.email } };
+                ("200 OK", format!("Content-Type: {}\r\n", sync_common::http::MEDIA_TYPE), sync_common::http::encode(&response).unwrap())
             } else if method == "POST" && path == "/api/libraries" {
-                let request: sync_common::api::libraries::LibraryNameRequest = sync_common::http::decode(&request_body, 8 * 1024 * 1024).unwrap();
+                let request: account_contract::LibraryDefinition = sync_common::http::decode(&request_body, 8 * 1024 * 1024).unwrap();
                 (
                     "200 OK",
                     format!("Content-Type: {}\r\n", sync_common::http::MEDIA_TYPE),
-                    sync_common::http::encode(&sync_common::api::libraries::LibrarySummary { library_id: request.library_id, library_name: request.library_name, storage: request.storage }).unwrap(),
+                    sync_common::http::encode(&account_contract::LibraryDefinition { library_id: request.library_id, library_name: request.library_name, storage: request.storage }).unwrap(),
                 )
             } else if method == "POST" && path == "/api/sync/exchange" {
                 let request: sync_common::SyncExchangeRequest = sync_common::http::decode(&request_body, 8 * 1024 * 1024).unwrap();
@@ -97,16 +102,19 @@ async fn cloud_storage_changes_preserve_identity_and_retry_failed_downloads() {
             let _ = stream.write_all(&body).await;
         }
     });
-    let context = BackendContext::initialize(AppDataLocation::native_path(root.path())).unwrap();
+    let context = BackendLaunch::initialize(AppDataLocation::native_path(root.path())).unwrap().into_context().unwrap();
     let backend = AppBackend::account_test_backend(context, server_url.clone()).await;
-    let session = |user: &str| account_client::Session::try_new(server_url.clone(), user.into(), format!("{user}@example.com"), "a".repeat(43), i64::MAX - 1, "r".repeat(43), i64::MAX).unwrap();
-    backend.account_service.adopt_session(session("owner")).await.unwrap();
+    backend.account_service.login("owner@example.com", &"a".repeat(43)).await.unwrap();
     let source = backend.library_service.create_with_asset_storage("Source".into(), true).await.unwrap();
     let id = *source.library_id();
     let library = LibraryClient::new(backend.library_service.handle(&id).unwrap(), Arc::new(()));
-    let downloaded = library.import_downloaded_book(ROOT_DIR_ID, "Book.epub".into(), LOCAL_EPUB.to_vec()).await.unwrap();
-    let remote = library.import_downloaded_book(ROOT_DIR_ID, "Remote.epub".into(), REMOTE_EPUB.to_vec()).await.unwrap();
-    library.update_reading_position(downloaded, "epubcfi(/6/2)".into(), Some(42.0), None).await.unwrap();
+    let import_source = tempfile::NamedTempFile::new().unwrap();
+    fs::write(import_source.path(), LOCAL_EPUB).unwrap();
+    let downloaded = library.import_stored_book(ROOT_DIR_ID, "Book.epub".into(), import_source.path().to_owned()).await.unwrap();
+    let import_source = tempfile::NamedTempFile::new().unwrap();
+    fs::write(import_source.path(), REMOTE_EPUB).unwrap();
+    let remote = library.import_stored_book(ROOT_DIR_ID, "Remote.epub".into(), import_source.path().to_owned()).await.unwrap();
+    library.update_reading_position(downloaded, library_backend::client::persistence::ReadingPositionUpdate { position: BookLocation::Epub(EpubCfi::parse("epubcfi(/6/2)").unwrap()), percent: 42.0, entry: None }).await.unwrap();
     backend.library_service.retire(&id);
     {
         let db = library_database::Database::open(&backend.registry.library_database_locator(&id, source.storage_locator())).unwrap();
@@ -134,55 +142,21 @@ async fn cloud_storage_changes_preserve_identity_and_retry_failed_downloads() {
     assert!(backend.registry.has_account(&id).unwrap());
     let account = backend.library_service.open_options(id).await.unwrap().0.account;
     assert!(account.current().unwrap().is_some(), "metadata synchronization must keep its account");
-    assert!(backend.registry.read_value(&format!("storage-copy:v1:{id}:0")).unwrap().is_none());
     let pending = backend.registry.read_value(&format!("pending-cloud-storage:{id}")).unwrap().unwrap();
     assert!(std::str::from_utf8(&pending).unwrap().ends_with(":0"));
     let local = LibraryClient::new(backend.library_service.handle(&id).unwrap(), Arc::new(()));
     assert_eq!(local.book_count().await.unwrap(), 2);
     assert!(local.resolve_book(downloaded).await.is_ok());
     assert!(local.resolve_book(remote).await.is_ok());
-    assert_eq!(local.reading_position(downloaded).await.unwrap().as_deref(), Some("epubcfi(/6/2)"));
+    assert_eq!(local.reading_position(downloaded).await.unwrap(), Some(BookLocation::Epub(EpubCfi::parse("epubcfi(/6/2)").unwrap())));
     assert_eq!(std::fs::read(std::path::Path::new(source.storage_locator()).join("Remote.epub")).unwrap(), REMOTE_EPUB);
     backend.library_service.set_library_asset_storage(id, true).await.unwrap();
     assert!(backend.library_service.library_asset_storage_enabled(&id).await.unwrap());
     assert_eq!(*backend.library_service.list().await.unwrap()[0].library_id(), id);
-    backend.account_service.logout_with_notification(|_| async {}).await.unwrap();
+    backend.account_service.logout().await.unwrap();
     assert_eq!(backend.library_service.list().await.unwrap().len(), 1);
-    backend.account_service.adopt_session(session("other")).await.unwrap();
+    backend.account_service.login("other@example.com", &"a".repeat(43)).await.unwrap();
     assert!(backend.library_service.list().await.unwrap().is_empty(), "changing book storage must preserve the original account owner");
     assert!(account.current().unwrap().is_none());
     server.abort();
-}
-
-#[tokio::test]
-async fn bokheim_copy_requires_sign_in_before_creating_a_destination() {
-    let root = tempfile::tempdir().unwrap();
-    let backend = AppBackend::new(BackendContext::initialize(AppDataLocation::native_path(root.path())).unwrap()).await.unwrap();
-    let source = backend.library_service.create_with_asset_storage("Source".into(), false).await.unwrap();
-    let error = backend.library_service.copy_library_storage(*source.library_id(), true).await.unwrap_err();
-    assert_eq!(error.failure(), Some(Failure::SignInRequired));
-    assert_eq!(backend.library_service.list().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn local_copy_resumes_a_durable_destination_without_retiring_the_source() {
-    let root = tempfile::tempdir().unwrap();
-    let context = BackendContext::initialize(AppDataLocation::native_path(root.path())).unwrap();
-    let backend = AppBackend::new(context).await.unwrap();
-    let source = backend.library_service.create_with_asset_storage("Source".into(), false).await.unwrap();
-    let source_id = *source.library_id();
-    let handle = backend.library_service.handle(&source_id).unwrap();
-    let bytes = include_bytes!("../../../../library-backend/tests/fixtures/cloud-cover.epub");
-    handle.import_downloaded_book(ROOT_DIR_ID, "Book.epub".into(), bytes.to_vec().into()).await.unwrap();
-    let destination = backend.library_service.create_with_asset_storage("Pending copy".into(), false).await.unwrap();
-    let key = format!("storage-copy:v1:{source_id}:0");
-    backend.registry.write_value(&key, &serde_json::to_vec(&StorageCopyJournal { destination: *destination.library_id(), progress: Default::default() }).unwrap()).unwrap();
-    let copied = backend.library_service.copy_library_storage(source_id, false).await.unwrap();
-    assert_eq!(copied.library_id(), destination.library_id());
-    assert_eq!(backend.library_service.list().await.unwrap().len(), 2);
-    assert!(backend.registry.read_value(&key).unwrap().is_none());
-    assert!(backend.library_service.handle(&source_id).is_ok());
-    let copied_bytes = std::fs::read(std::path::Path::new(copied.storage_locator()).join("Book.epub")).unwrap();
-    assert_eq!(copied_bytes, bytes);
-    assert!(std::path::Path::new(source.storage_locator()).join("Book.epub").exists());
 }

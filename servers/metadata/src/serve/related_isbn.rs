@@ -1,7 +1,7 @@
 //! Pure verification policy; callers perform ISBN requests without uploading book bytes.
 use metadata_contract::{
-    Classification, ClassificationEvidence, ClassificationMethod, ClassificationScheme, ClassificationSource, EditionIdentityQuery, EditionIdentityResult, EditionIdentityStatus, RichWorkMetadataMatch,
-    matching::{NormalizedTitle, author_match_keys, matching_author_count},
+    matching::{author_match_keys, matching_author_count, NormalizedTitle},
+    Classification, ClassificationEvidence, ClassificationMethod, ClassificationScheme, EditionIdentityQuery, EditionIdentityResult, EvidenceScope, IdentityStatus, RichWorkMetadataMatch,
 };
 
 /// All checksum-valid ISBN references identified as a candidate edition of this
@@ -14,7 +14,7 @@ pub fn lookup_candidates(identifiers: &[book_model::Identifier]) -> Vec<String> 
 /// A printed ISBN disambiguates returned editions only when their full title and
 /// at least one author agrees. A truncated search cannot establish that agreement.
 pub fn verified_isbns(query: &EditionIdentityQuery, printed: &[String], result: &EditionIdentityResult) -> Vec<String> {
-    if result.query_id != query.query_id || result.candidates_truncated || !matches!(result.status, EditionIdentityStatus::Matched | EditionIdentityStatus::Ambiguous) {
+    if result.query_id != query.query_id || result.candidates_truncated || !matches!(result.status, IdentityStatus::Matched | IdentityStatus::Ambiguous) {
         return Vec::new();
     }
     let title = NormalizedTitle::new(&query.title);
@@ -44,7 +44,7 @@ pub fn classifications(verified: &[String], records: impl Fn(&str) -> Vec<RichWo
         for record in records(isbn) {
             let mut codes: Vec<_> = record.classifications.into_iter().filter(|c| c.scheme == ClassificationScheme::LibraryOfCongress && metadata_contract::classification_consensus_notation(c.scheme, &c.notation).is_some()).collect();
             for code in &mut codes {
-                code.source = ClassificationSource::Work;
+                code.source = EvidenceScope::Work;
                 code.evidence.push(ClassificationEvidence {
                     method: ClassificationMethod::LocalPrintIsbnVerifiedTitleAuthor,
                     isbn13: isbn.clone(),

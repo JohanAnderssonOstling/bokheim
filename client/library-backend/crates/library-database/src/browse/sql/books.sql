@@ -1,10 +1,3 @@
--- name: all_book_ids?
--- Every visible book once, regardless of how many placements it has.
-SELECT book.row_id FROM book
-WHERE book.deleted_at IS NULL
-  AND EXISTS(SELECT 1 FROM library_book_presence presence
-             WHERE presence.book_row_id=book.row_id);
-
 -- name: library_book_hashes?
 -- Every visible book's hash, to mark catalog books already in the library.
 SELECT book.content_hash FROM book
@@ -14,7 +7,6 @@ WHERE book.deleted_at IS NULL
 
 -- name: matching_books?
 -- param: book_ids: &str
--- param: downloaded_only: i32
 -- param: file_types: i32
 -- param: languages: &str
 -- param: normalized_query: &str
@@ -26,7 +18,7 @@ FROM json_each(:book_ids) selected
 JOIN book ON book.row_id=selected.value
 WHERE book.deleted_at IS NULL
   AND EXISTS(SELECT 1 FROM library_book_presence presence
-             WHERE presence.book_row_id=book.row_id AND (:downloaded_only=0 OR presence.downloaded=1))
+             WHERE presence.book_row_id=book.row_id)
   AND (:file_types=0 OR (:file_types & book.format)!=0)
   AND (:languages='' OR EXISTS(SELECT 1 FROM book_language language
        WHERE language.book_row_id=book.row_id AND instr(:languages,',' || language.language || ',')>0));

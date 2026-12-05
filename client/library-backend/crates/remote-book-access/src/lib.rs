@@ -1,19 +1,20 @@
 //! Account-backed book reads and playback authorization shared by native and web.
 //! Callers retain ownership of library admission and resource lifetimes.
-use account_client::{AuthenticatedRequestError, RefreshPolicy, authenticated_request};
-use book_access::{AsyncBookSource, FetchFuture, RemoteFile, RemoteFileError};
+use account_client::{authenticated_request, AuthenticatedRequestError, RefreshPolicy};
+use book_access::{FetchFuture, RemoteFile, RemoteFileError};
+use content_address::BookId;
+use library_model::LibraryId;
 use library_services::account::LibraryAccount;
 use operation_failure::OperationError;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
-use sync_common::{BookId, LibraryId};
+use sync_transport::AssetResponseError;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DirectPlayback {
     pub url: String,
     pub expires_in_seconds: u32,
-    #[serde(rename = "content_hash")]
     pub book_id: BookId,
     pub length: u64,
 }
@@ -52,18 +53,6 @@ impl RemoteBookAccess {
         }
     }
 
-    pub fn async_source(self, length: u64, prefix: Vec<u8>) -> std::io::Result<AsyncBookSource> {
-        let fetch = self.fetch();
-        #[cfg(not(target_arch = "wasm32"))]
-        let source = AsyncBookSource::remote(length, prefix, fetch);
-        #[cfg(target_arch = "wasm32")]
-        let source = AsyncBookSource::browser(length, prefix, move |offset, length| {
-            let response = fetch(offset, length);
-            Box::pin(async move { response.await.map_err(OperationError::operation) })
-        });
-        source
-    }
-
     /// Read a logical range batch using the source's supported transport.
     pub async fn read_ranges(&self, ranges: Vec<(u64, usize)>) -> Result<Vec<u8>, RemoteFileError> {
         let Self { client, account, library, source } = self;
@@ -90,14 +79,13 @@ pub async fn direct_audio_source(client: &Client, account: &LibraryAccount, libr
     client_platform_runtime::executor::timeout(
         std::time::Duration::from_secs(30),
         authenticated_file_request(account, |session| async move {
-            let mut endpoint = sync_transport::blob_endpoint(session.server_url(), &library, &hash).map_err(|error| RemoteFileError::Failed(OperationError::operation(error)))?;
-            endpoint.set_path(&format!("{}/playback", endpoint.path()));
-            let response = client.post(endpoint).bearer_auth(session.token()).header(reqwest::header::ACCEPT, sync_common::http::MEDIA_TYPE).send().await.map_err(RemoteFileError::transport)?;
-            if !response.status().is_success() {
-                return Err(RemoteFileError::status(response.status()));
-            }
-            let bytes = response.bytes().await.map_err(RemoteFileError::transport)?;
-            let grant: sync_common::api::assets::PlaybackGrant = sync_common::http::decode(&bytes, 16 * 1024).map_err(|_| RemoteFileError::Failed("Invalid playback grant".into()))?;
+            let grant = sync_transport::request_playback_grant(client, session.server_url(), session.token(), &library, &hash).await.map_err(|error| match error {
+                AssetResponseError::AuthenticationRequired => RemoteFileError::Unauthorized,
+                AssetResponseError::StorageQuotaExceeded => RemoteFileError::status(reqwest::StatusCode::INSUFFICIENT_STORAGE),
+                AssetResponseError::Retryable(error) | AssetResponseError::Rejected(error) => file_http_error(error),
+                AssetResponseError::Wire(_) => RemoteFileError::Failed("Invalid playback grant".into()),
+                AssetResponseError::Url(error) => RemoteFileError::Failed(OperationError::operation(error)),
+            })?;
             let ticket = grant.path.strip_prefix("/api/playback/").ok_or("Invalid playback grant path")?;
             if ticket.len() != 64 || !ticket.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')) || grant.length == 0 || grant.expires_in_seconds == 0 {
                 return Err("Invalid playback grant".into());
@@ -110,14 +98,18 @@ pub async fn direct_audio_source(client: &Client, account: &LibraryAccount, libr
     .map_err(|_| RemoteFileError::Retryable(OperationError::classified(operation_failure::Failure::TimedOut, "Playback authorization timed out")))?
 }
 
+fn file_http_error(error: reqwest::Error) -> RemoteFileError {
+    match error.status() {
+        Some(status) => RemoteFileError::status(status),
+        None => RemoteFileError::transport(error),
+    }
+}
+
 fn file_auth_error(error: library_services::account::AccountSessionError) -> RemoteFileError {
     use library_services::account::AccountSessionError;
     match error {
         AccountSessionError::Changed | AccountSessionError::Authentication(account_client::AuthError::SignInRequired(_)) => RemoteFileError::Unauthorized,
-        AccountSessionError::Authentication(account_client::AuthError::Http(error)) => match error.status() {
-            Some(status) => RemoteFileError::status(status),
-            None => RemoteFileError::transport(error),
-        },
+        AccountSessionError::Authentication(account_client::AuthError::Http(error)) => file_http_error(error),
         error => RemoteFileError::Failed(OperationError::operation(error)),
     }
 }

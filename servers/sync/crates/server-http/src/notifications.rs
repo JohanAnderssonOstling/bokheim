@@ -1,6 +1,7 @@
 use crate::extract::AuthUser;
 use crate::state::AppState;
 use ::wire::typed as wire;
+use account_contract::NotificationMessage;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::StatusCode;
@@ -9,7 +10,6 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sync_common::api::notifications::NotificationMessage;
 use tokio::sync::broadcast;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 

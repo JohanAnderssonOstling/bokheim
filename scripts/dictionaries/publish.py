@@ -15,7 +15,7 @@ import urllib.request
 import zipfile
 
 
-CATALOG = Path(__file__).resolve().parents[2] / "shared/dictionary-catalog/data/curated.json"
+CATALOG = Path(__file__).resolve().parents[2] / "client/dictionaries/core/data/curated.json"
 MAX_BYTES = 256 * 1024 * 1024
 CHUNK_BYTES = 64 * 1024
 

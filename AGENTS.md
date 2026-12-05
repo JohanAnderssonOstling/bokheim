@@ -3,15 +3,18 @@
 - In Rust, prefer `use` imports for repeated types, traits, and functions rather than repeatedly writing fully qualified `::` paths inline. Keep qualified paths where they clarify ambiguous names or platform-specific code, and follow the surrounding code style.
 - Do not add code used only for tests.
 - Do not run tests unless the user explicitly asks for them. Requests to implement, fix, optimize, or validate a change do not authorize tests; use non-test checks when appropriate.
+- Always report the net change in production line count, excluding tests and generated code.
 
 # Build storage
 
+- Keep Rust build artifacts in the source checkout's `target/` directory. Do not create external build caches under `~/.cache` or other locations.
 - Never fall back to SSHFS network mounts for source checkouts, build caches, compiler targets, temporary build files, or build outputs.
 - If local storage is insufficient, report the constraint instead of relocating builds to SSHFS.
 
 # Rust compilation
 
 - Build and launch desktop applications in release mode; do not launch debug builds.
+- For local development builds, use `--profile release-dev` (release optimization, no LTO). Reserve the full-LTO `release` profile for published releases.
 - Run only one Rust compilation at a time. Before starting a Rust build, check, or test compilation, check for an existing Rust compilation and wait for it to finish. Do not start another compilation while one is running, even with a different target directory.
 - Within that compilation, use all available CPU cores by default. Do not impose a smaller Cargo job limit unless the user explicitly requests one.
 

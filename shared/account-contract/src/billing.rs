@@ -14,21 +14,21 @@ pub enum SubscriptionStatus {
     Expired,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoragePlan {
     /// Stable Bokheim identifier, independent of a provider's product or price.
     pub id: String,
     pub storage_quota_bytes: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledStoragePlanChange {
     pub plan: StoragePlan,
     /// Unix-second boundary at which this plan replaces the current plan.
     pub effective_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountSubscription {
     pub plan: StoragePlan,
     /// Present only until the scheduled boundary; `plan` is then the new plan.
@@ -46,7 +46,7 @@ pub struct AccountSubscription {
 }
 
 /// Separate from the deployed account snapshot to preserve its binary encoding.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountEntitlementsResponse {
     /// Existing free, grandfathered, or operator-configured allowance.
     pub base_storage_quota_bytes: u64,

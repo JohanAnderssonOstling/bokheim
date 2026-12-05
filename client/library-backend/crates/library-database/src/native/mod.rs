@@ -1,19 +1,15 @@
 //! Native (on-device) filesystem state: work, directories, staged books.
 
-use crate::placements::{FolderPaths, directory_relative_path, stored_book_path, stored_book_path_column, stored_placement_path};
-use crate::query_methods::{optional_text_column, parse_uuid_column, query_last, query_rows, text_column};
-use crate::transactions::WriteOutcome::{Commit, Rollback};
+use crate::placements::DirectoryOperationsSql;
+use crate::placements::{directory_relative_path, live_book_placements_in, stored_book_path_column, stored_placement_path};
+use crate::query_methods::{parse_uuid_column, query_last, query_rows, text_column};
+use NativeFileChange::{Materialize, Remove};
 use content_address::ContentHash;
-use library_model::RelativeBookPath;
-use rusqlite::{Error as SqlError, Row, types::Type};
-mod migration;
+use library_model::portable_name_key;
+use library_model::{PublishedStagedBook, RelativeBookPath};
+use rusqlite::{Connection, Row};
 pub(crate) mod observations;
-pub(crate) use migration::{migrate_cleanup_owners, migrate_file_work};
-#[cfg(not(target_arch = "wasm32"))]
-mod placement_edit;
 mod relocation;
-#[cfg(not(target_arch = "wasm32"))]
-pub use placement_edit::{NativeMoveSource, NativePlacementEdit, NativePlacementPlan, NativePlacementResult};
 
 pub(crate) use crate::shared_sql::SharedSql;
 pub(crate) use rusqlite::OptionalExtension;
@@ -21,8 +17,9 @@ pub(crate) use rusqlite::OptionalExtension;
 // Native staged-book snapshots and conditional projection commits.
 
 pub(crate) use crate::{Database, DatabaseError};
+pub(crate) use content_address::BookId;
 pub(crate) use include_sqlite_sql::include_sql;
-pub(crate) use sync_common::{BookId, DirId, LibraryId};
+pub(crate) use library_model::DirId;
 
 #[derive(Clone, Debug)]
 pub struct NativeBookSnapshot {
@@ -35,30 +32,17 @@ pub struct NativeBookSnapshot {
     pub audiobook_track_titles: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug)]
-pub struct NativeBookCompletion {
-    pub snapshot: NativeBookSnapshot,
-    pub publication: library_model::PublishedStagedBook,
-    pub size_bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NativeBookAcknowledgement {
-    Applied,
-    Obsolete,
-}
-
 impl Database {
     /// A replacement content folder has no verified local bytes. Keep canonical
-    /// membership, reading state, and remote presence; discard old file work so
-    /// recovery itself never materializes missing books.
+    /// membership, reading state, and remote presence; clear physical observations
+    /// so repair never materializes missing books.
     pub fn reset_local_storage(&self) -> Result<Vec<BookId>, DatabaseError> {
         self.write(|tx| {
             let affected = tx
                 .prepare(
                     "SELECT content_hash FROM book WHERE row_id IN (
                     SELECT book_row_id FROM library_book_presence WHERE downloaded
-                 ) OR content_hash IN (SELECT content_hash FROM book_transfer WHERE book_download IS NOT NULL)",
+                 )",
                 )?
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<Vec<BookId>, _>>()?;
@@ -66,68 +50,41 @@ impl Database {
                 "UPDATE book_dir SET is_downloaded=0,local_hash=NULL,size_bytes=NULL;
                  DELETE FROM local_file_projection;
                  DELETE FROM local_directory_projection;
-                 DELETE FROM local_file_work;
-                 DELETE FROM local_directory_work;
-                 DELETE FROM local_book_work;
-                 UPDATE book_transfer SET book_download=NULL,book_download_at=NULL,
-                     upload_id=NULL,upload_size=NULL,upload_prepared=NULL,
+                 UPDATE book_transfer SET upload_id=NULL,upload_size=NULL,
                      cover_state=NULL,cover_checked=0;",
             )?;
             Ok(affected)
         })
     }
 
-    pub fn complete_downloaded_book_with_content(&self, completion: NativeBookCompletion, checksum: content_address::ContentHash, thumbnail_set_exists: bool) -> Result<NativeBookAcknowledgement, DatabaseError> {
-        self.write(|tx| {
-            let result = Self::complete_downloaded_book_in_transaction(tx, &completion, thumbnail_set_exists)?;
-            if result == NativeBookAcknowledgement::Applied {
-                crate::content_identity::freeze_content(tx, completion.snapshot.book_id, checksum, Some(completion.size_bytes))?;
-                crate::content_identity::observe_content(tx, completion.snapshot.book_id, completion.snapshot.directory, checksum)?;
+    pub fn complete_downloaded_book_with_content(&self, snapshot: NativeBookSnapshot, publication: PublishedStagedBook, size_bytes: u64, checksum: ContentHash, thumbnail_set_exists: bool) -> Result<(), DatabaseError> {
+        self.write(|connection| {
+            let current = crate::placements::book_at_path(connection, snapshot.relative_path.as_str())?;
+            let directory = snapshot.directory;
+            let placement_current = current.is_some_and(|(hash, dir, name)| hash == snapshot.book_id && dir == directory && name == snapshot.name);
+            let conflict = placement_current && connection.shared_book_name_conflict(&directory.to_string(), &portable_name_key(&publication.name), &snapshot.book_id, |row| row.get::<_, bool>(0))?;
+            if !placement_current || conflict {
+                if publication.published {
+                    // These verified bytes still exist even if their logical placement disappeared.
+                    connection.shared_scanner_publish_projection(&snapshot.book_id, &directory.to_string(), &publication.relative_path, publication.physical_size_bytes.map(i64::try_from).transpose()?)?;
+                }
+                return Ok(());
             }
-            Ok(result)
+            connection.native_rename_book(&directory.to_string(), &snapshot.book_id, &publication.name)?;
+            if publication.published && publication.fingerprint.is_none() {
+                return Err(DatabaseError::from("published native file has no fingerprint"));
+            }
+            observations::record_file(connection, &directory.to_string(), &snapshot.book_id, &publication, observations::Revision::Remote { size: i64::try_from(size_bytes)? })?;
+
+            connection.native_record_remote_book(&snapshot.book_id)?;
+
+            if !thumbnail_set_exists {
+                connection.native_request_thumbnail(&snapshot.book_id)?;
+            }
+            crate::content_identity::freeze_content(connection, snapshot.book_id, checksum, Some(size_bytes))?;
+            crate::content_identity::observe_content(connection, snapshot.book_id, snapshot.directory, checksum)?;
+            Ok(())
         })
-    }
-
-    pub(crate) fn complete_downloaded_book_in_transaction(connection: &rusqlite::Connection, completion: &NativeBookCompletion, thumbnail_set_exists: bool) -> Result<NativeBookAcknowledgement, DatabaseError> {
-        let current = crate::placements::book_at_path(connection, completion.snapshot.relative_path.as_str())?;
-        let directory = completion.snapshot.directory;
-        let placement_current = current.is_some_and(|(hash, dir, name)| hash == completion.snapshot.book_id && dir == directory && name == completion.snapshot.name);
-        let mut conflict = false;
-        if placement_current {
-            connection.shared_book_name_conflict(&directory.to_string(), &library_replica::portable_name_key(&completion.publication.name), &completion.snapshot.book_id, |row| {
-                conflict = row.get(0)?;
-                Ok(())
-            })?;
-        }
-        if !placement_current || conflict {
-            if completion.publication.published {
-                // Purge may have removed its original job before this download published.
-                // Retry deletion of the actual published path through durable file work.
-                connection.shared_placements_queue_file_work(&completion.snapshot.book_id, &completion.publication.relative_path)?;
-            }
-            return Ok(NativeBookAcknowledgement::Obsolete);
-        }
-        connection.native_rename_book(&directory.to_string(), &completion.snapshot.book_id, &completion.publication.name)?;
-        if completion.publication.published && completion.publication.fingerprint.is_none() {
-            return Err(DatabaseError::message("published native file has no fingerprint"));
-        }
-        observations::record_file(
-            connection,
-            &directory.to_string(),
-            &completion.snapshot.book_id,
-            &completion.publication.relative_path,
-            completion.publication.fingerprint,
-            observations::Revision::Remote { size: i64::try_from(completion.size_bytes).map_err(DatabaseError::operation)? },
-        )?;
-
-        connection.native_record_remote_book(&completion.snapshot.book_id)?;
-
-        connection.shared_transfer_complete_download(&completion.snapshot.book_id)?;
-        connection.native_queue_book_work(&completion.snapshot.book_id)?;
-        if !thumbnail_set_exists {
-            connection.native_request_thumbnail(&completion.snapshot.book_id)?;
-        }
-        Ok(NativeBookAcknowledgement::Applied)
     }
 }
 
@@ -136,233 +93,132 @@ include_sql!("src/native/sql/schema/index.sql");
 include_sql!("src/native/sql/native_file_work.sql");
 
 // ---- work ----
-// Native file-work queue: listing, snapshots, acknowledgements, purge.
+// Operation-local plans and conditional commits of physical facts.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeFileWork {
-    pub id: i64,
-    pub operation: String,
     pub book_id: BookId,
-    pub directory: Option<DirId>,
-    pub cleanup_path: Option<RelativeBookPath>,
-    /// None means the current root; root changes bind existing cleanup to its source.
-    pub source_root: Option<String>,
-    pub source_identity: Option<String>,
-    pub source_library: Option<LibraryId>,
+    pub change: NativeFileChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeFileChange {
+    Materialize(DirId),
+    Remove(RelativeBookPath),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeFileWorkSnapshot {
     pub work: NativeFileWork,
     pub resolved_path: RelativeBookPath,
-    pub placement: Option<(String, String)>,
+    pub previous_path: Option<RelativeBookPath>,
     pub book_paths: Vec<RelativeBookPath>,
     pub live_book_paths: Vec<RelativeBookPath>,
+    pub movable_book_paths: Vec<RelativeBookPath>,
     pub staged_source: bool,
     pub canonical_hash: Option<ContentHash>,
 }
 
-#[derive(Clone, Debug)]
-pub struct NativeFileWorkCompletion {
-    pub snapshot: NativeFileWorkSnapshot,
-    pub final_path: String,
-    pub renamed: Option<(String, String)>,
-    pub published: bool,
-    pub thumbnail_set_exists: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct PurgeBookSnapshot {
-    pub(crate) work_id: i64,
-    pub book_id: BookId,
-    pub remove_bytes: bool,
-}
-
 impl Database {
-    /// Completed file work, including purged directory projections.
-    pub fn file_work_revision(&self) -> Result<i64, DatabaseError> {
-        Ok(self.connection.query_row("SELECT replay_revision FROM local_scan_clock WHERE singleton=1", [], |row| row.get(0))?)
+    /// Plans contain only current facts and live for the owning operation.
+    pub fn native_file_work(&self, books: Option<&[BookId]>) -> Result<Vec<NativeFileWork>, DatabaseError> {
+        match books {
+            None => file_work(&self.connection),
+            Some(books) => books.iter().map(|book| book_file_work(&self.connection, book)).collect::<Result<Vec<_>, _>>().map(|plans| plans.into_iter().flatten().collect()),
+        }
     }
 
-    /// Native placement work waiting for physical replay.
-    pub fn has_pending_file_work(&self) -> Result<bool, DatabaseError> {
-        #[cfg(target_arch = "wasm32")]
-        return Ok(false);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.connection.native_has_pending_file_work(|row| row.get(0)).map_err(Into::into)
+    /// Capture descendants and retained Trash sources before a local tree edit.
+    pub fn file_change_scope(&self, mut books: Vec<BookId>, directories: Vec<DirId>) -> Result<(Vec<BookId>, Vec<DirId>), DatabaseError> {
+        if directories.is_empty() {
+            books.sort_unstable();
+            books.dedup();
+            return Ok((books, directories));
+        }
+        let roots = serde_json::to_string(&directories)?;
+        let directories = self
+            .connection
+            .prepare_cached(
+                "WITH RECURSIVE scope(id) AS (
+                SELECT value FROM json_each(?1)
+                UNION SELECT d.id FROM dir d JOIN scope s ON d.parent_id=s.id OR d.canonical_parent_id=s.id WHERE d.id!=s.id
+            ) SELECT id FROM scope ORDER BY id",
+            )?
+            .query_map([roots], |row| directory_id_column(row, 0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let requested = serde_json::to_string(&directories)?;
+        books.extend(
+            self.connection
+                .prepare_cached(
+                    "SELECT b.content_hash FROM book_dir bd JOIN book b ON b.row_id=bd.book_row_id
+                WHERE bd.dir_id IN (SELECT value FROM json_each(?1)) OR bd.trash_origin_dir_id IN (SELECT value FROM json_each(?1))
+             UNION SELECT content_hash FROM book WHERE trash_origin_dir_id IN (SELECT value FROM json_each(?1))
+             UNION SELECT content_hash FROM local_file_projection WHERE dir_id IN (SELECT value FROM json_each(?1))",
+                )?
+                .query_map([requested], |row| row.get::<_, BookId>(0))?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        books.sort_unstable();
+        books.dedup();
+        Ok((books, directories))
     }
 
-    pub fn native_file_work(&self) -> Result<Vec<NativeFileWork>, DatabaseError> {
-        Ok(query_rows(
-            |read| self.connection.native_file_work_rows(read),
-            |row| {
-                let directory = optional_text_column(row, 3)?.map(|id| parse_uuid_column(id, 3)).transpose()?;
-                let cleanup_path = row.get::<_, Option<String>>(4)?.map(|path| stored_book_path(&path).map_err(|error| SqlError::FromSqlConversionFailure(4, Type::Text, Box::new(error)))).transpose()?;
-                Ok(NativeFileWork {
-                    id: row.get(0)?,
-                    operation: row.get(1)?,
-                    book_id: row.get(2)?,
-                    directory,
-                    cleanup_path,
-                    source_root: row.get(5)?,
-                    source_identity: row.get(6)?,
-                    source_library: optional_text_column(row, 7)?.map(|id| parse_uuid_column(id, 7)).transpose()?,
-                })
-            },
-        )?)
-    }
-
-    /// Queue generations change when work is replaced or acknowledged.
-    pub fn native_file_work_is_current(&self, work: &NativeFileWork) -> Result<bool, DatabaseError> {
-        let directory = work.directory.map(|id| id.to_string());
-        let source_library = work.source_library.map(|id| id.to_string());
-        Ok(self.connection.native_file_is_current(
-            work.id,
-            work.operation.as_str(),
-            &work.book_id,
-            directory.as_deref(),
-            work.cleanup_path.as_ref().map(|path| path.as_str()),
-            work.source_root.as_deref(),
-            work.source_identity.as_deref(),
-            source_library.as_deref(),
-            |row| row.get(0),
-        )?)
+    pub fn retired_books(&self, books: &[BookId]) -> Result<Vec<BookId>, DatabaseError> {
+        let books = serde_json::to_string(books)?;
+        Ok(query_rows(|read| self.connection.native_retired_books(&books, read), |row| row.get(0))?)
     }
 
     pub fn native_file_work_snapshot(&self, work: NativeFileWork) -> Result<Option<NativeFileWorkSnapshot>, DatabaseError> {
-        if !self.native_file_work_is_current(&work)? {
-            return Ok(None);
-        }
-        let directory = work.directory.map(|id| id.to_string());
-        let placements = query_rows(|read| self.connection.native_live_placement_paths(&work.book_id, read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        let mut folders = FolderPaths::for_directories(&self.connection, placements.iter().map(|(id, _)| id.as_str()))?;
-        let mut live_places = Vec::new();
-        for (dir_id, file_name) in placements {
-            if let Some(path) = folders.placement(&dir_id, &file_name)? {
-                live_places.push((dir_id, file_name, path));
-            }
-        }
-        live_places.sort_by(|left, right| left.2.cmp(&right.2));
-        let projections = query_rows(|read| self.connection.native_file_projection_paths(&work.book_id, read), |row| Ok((row.get::<_, String>(0)?, stored_book_path_column(row, 1)?)))?;
-        let target = if let Some(directory) = directory.as_deref() {
-            live_places.iter().find(|(dir, _, _)| dir == directory)
-        } else if work.source_root.is_none() {
-            // Physical cleanup can protect a live placement or a staged source,
-            // but its deletion target always remains the captured physical path.
-            let remembered = projections.iter().find(|(_, path)| Some(path) == work.cleanup_path.as_ref());
-            live_places.iter().find(|(_, _, path)| Some(path) == work.cleanup_path.as_ref()).or_else(|| remembered.and_then(|(id, _)| live_places.iter().find(|(dir, _, _)| dir == id)))
-        } else {
-            None
-        };
-        let resolved_path = if work.operation == "materialize" {
-            let Some((_, _, path)) = target else {
-                // The requested placement was removed. Retire its identity job;
-                // it must never follow another copy of this book.
-                self.connection.native_delete_file_work(work.id)?;
-                return Ok(None);
-            };
-            path.clone()
-        } else {
-            work.cleanup_path.clone().ok_or_else(|| DatabaseError::message("cleanup work has no physical path"))?
-        };
-        let staged_source = work.operation == "remove" && target.is_some_and(|(_, _, path)| Some(path) != work.cleanup_path.as_ref());
-        let placement = target.map(|(dir, name, _)| (dir.clone(), name.clone()));
-        let live_book_paths = live_places.into_iter().map(|(_, _, path)| path).collect();
-        let canonical_hash = self.canonical_content_hash(work.book_id)?;
-        Ok(Some(NativeFileWorkSnapshot { work, resolved_path, placement, book_paths: projections.into_iter().map(|(_, relative)| relative).collect(), live_book_paths, staged_source, canonical_hash }))
+        file_work_snapshot(&self.connection, work)
     }
 
-    pub fn acknowledge_native_file_work(&self, completion: NativeFileWorkCompletion) -> Result<(), DatabaseError> {
-        self.with_write_transaction(|transaction| {
-            let snapshot = completion.snapshot;
-            let Some(current) = self.native_file_work_snapshot(snapshot.work)? else { return Ok(Commit(())) };
+    pub fn complete_native_file_change(&self, snapshot: NativeFileWorkSnapshot, publication: PublishedStagedBook, thumbnail_set_exists: bool, publish: impl FnOnce() -> Result<(), DatabaseError>) -> Result<(), DatabaseError> {
+        self.write(|transaction| {
+            let Some(current) = self.native_file_work_snapshot(snapshot.work.clone())? else { return Ok(()) };
             let work = &current.work;
             let hash = &work.book_id;
-            if current.resolved_path != snapshot.resolved_path || current.placement != snapshot.placement {
-                return Err(DatabaseError::message("file placement changed during reconciliation; retry"));
+            if current != snapshot {
+                return Err(DatabaseError::from("file placement changed during reconciliation; retry"));
             }
-            if completion.published {
-                if work.operation == "remove" {
-                    if current.placement.is_some() {
-                        return Err(DatabaseError::message("placement became live before removal; retry"));
-                    }
-                    // Do not forget a replacement file now recorded for the same membership.
-                    if let Some(dir) = transaction.observations_file_directory(&hash, &completion.final_path, |row| row.get::<_, String>(0)).optional()?.filter(|_| work.source_root.is_none()) {
-                        observations::forget_file(transaction, &dir, &work.book_id)?;
-                    }
-                } else if work.operation == "materialize" {
-                    let (dir_id, _) = snapshot.placement.as_ref().ok_or_else(|| DatabaseError::message("materialization placement no longer exists"))?;
-                    if let Some((renamed_dir, name)) = completion.renamed.as_ref() {
-                        if renamed_dir != dir_id {
-                            return Err(DatabaseError::message("materialization changed its destination directory"));
+            if publication.published {
+                match &work.change {
+                    Remove(_) => {
+                        if current.staged_source || current.live_book_paths.contains(&current.resolved_path) {
+                            return Err(DatabaseError::from("placement became live before removal; retry"));
                         }
-                        let mut conflict = false;
-                        transaction.shared_book_name_conflict(dir_id, &library_replica::portable_name_key(name), hash, |row| {
-                            conflict = row.get(0)?;
-                            Ok(())
-                        })?;
-                        if conflict {
-                            return Err(DatabaseError::message("destination filename is occupied; retry"));
+                        publish()?;
+                        // Do not forget a replacement file now recorded for the same membership.
+                        if let Some(dir) = transaction.observations_file_directory(hash, &publication.relative_path, |row| row.get::<_, String>(0)).optional()? {
+                            observations::forget_file(transaction, &dir, hash)?;
                         }
-                        transaction.native_rename_book(dir_id, hash, name)?;
                     }
-                    observations::record_file(transaction, dir_id, &work.book_id, &completion.final_path, None, observations::Revision::Retained)?;
-                    transaction.shared_transfer_complete_download(hash)?;
-                    if !completion.thumbnail_set_exists {
-                        transaction.native_request_thumbnail(hash)?;
+                    Materialize(directory) => {
+                        let dir_id = directory.to_string();
+                        let name = &publication.name;
+                        if transaction.shared_book_name_conflict(&dir_id, &portable_name_key(name), hash, |row| row.get(0))? {
+                            return Err(DatabaseError::from("destination filename is occupied; retry"));
+                        }
+                        if name != snapshot.resolved_path.file_name() {
+                            transaction.native_rename_book(&dir_id, hash, name)?;
+                        }
+                        publish()?;
+                        observations::record_file(transaction, &dir_id, hash, &publication, observations::Revision::Retained)?;
+                        if !thumbnail_set_exists {
+                            transaction.native_request_thumbnail(hash)?;
+                        }
                     }
                 }
             }
-            transaction.native_delete_file_work(work.id)?;
-            Ok(Commit(()))
+            Ok(())
         })
     }
 
-    pub fn requested_purge_books(&self, after: Option<&BookId>) -> Result<Vec<BookId>, DatabaseError> {
-        Ok(query_rows(|read| self.connection.requested_purge_books(after, read), |row| row.get::<_, BookId>(0))?)
+    pub fn native_directory_changes(&self) -> Result<Vec<DirId>, DatabaseError> {
+        query_rows(|read| self.connection.directory_work_roots(read), |row| directory_id_column(row, 0)).map_err(Into::into)
     }
 
-    pub fn purge_book_snapshot(&self, hash: &BookId) -> Result<Option<PurgeBookSnapshot>, DatabaseError> {
-        let work_id: Option<i64> = self.connection.observations_purge_work(&(&hash), |r| r.get(0)).optional()?;
-        let Some(work_id) = work_id else { return Ok(None) };
-        let retired = self.connection.purge_book_is_retired(hash, |row| row.get::<_, bool>(0)).map_err(DatabaseError::operation)?;
-        // Finish placement removal before acknowledging the permanent purge.
-        if retired && self.connection.observations_has_file_work(&(&hash), |r| r.get::<_, bool>(0))? {
-            return Ok(None);
-        }
-        Ok(Some(PurgeBookSnapshot { work_id, book_id: *hash, remove_bytes: retired }))
-    }
-
-    pub fn acknowledge_purge_book(&self, snapshot: PurgeBookSnapshot) -> Result<(), DatabaseError> {
-        self.connection.acknowledge_purge_book(&snapshot.book_id, snapshot.work_id)?;
-        Ok(())
-    }
-
-    /// Physical replay or purge work remaining after a file-worker pass.
-    pub fn has_pending_storage_work(&self) -> Result<bool, DatabaseError> {
-        self.with_browse_snapshot(|| Ok(self.has_pending_file_work()? || self.connection.native_has_pending_purge_work(|row| row.get(0))?))
-    }
-
-    /// Queue IDs are generations: requeuing the same resource replaces its ID.
-    pub fn native_directory_replay_work(&self) -> Result<Vec<(i64, DirId)>, DatabaseError> {
-        Ok(query_rows(
-            |read| self.connection.native_directory_replay_work(read),
-            |row| {
-                let dir = directory_id_column(row, 1)?;
-                Ok((row.get(0)?, dir))
-            },
-        )?)
-    }
-
-    /// Monotonic across requeues and completions, including an emptied queue.
-    pub fn native_directory_work_revision(&self) -> Result<i64, DatabaseError> {
-        Ok(self.connection.native_directory_work_revision(|row| row.get(0))?)
-    }
-
-    /// Removes replayed folders from the directory replay list.
-    pub fn complete_directory_replay(&self, ids: &[i64]) -> Result<(), DatabaseError> {
-        self.connection.native_complete_directory_replay(&serde_json::to_string(ids).map_err(DatabaseError::operation)?)?;
-        Ok(())
+    pub fn native_directory_revision(&self) -> Result<i64, DatabaseError> {
+        Ok(self.connection.query_row("SELECT tree_revision FROM local_scan_clock WHERE singleton=1", [], |row| row.get(0))?)
     }
 
     pub fn pending_directory_purges(&self) -> Result<Vec<(DirId, String)>, DatabaseError> {
@@ -371,7 +227,7 @@ impl Database {
 
     /// File cleanup and descendant moves must finish before removing the tree.
     pub fn directory_purge_ready(&self, directory: &DirId, relative: &str) -> Result<bool, DatabaseError> {
-        if *directory == sync_common::ROOT_DIR_ID || relative.is_empty() {
+        if *directory == library_model::ROOT_DIR_ID || relative.is_empty() {
             return Ok(false);
         }
         Ok(self.connection.native_directory_purge_ready(&directory.to_string(), relative, &format!("{relative}/"), |row| row.get(0))?)
@@ -382,24 +238,9 @@ impl Database {
         Ok(())
     }
 
-    /// Removes replayed books from the book replay list, keeping any that
-    /// still have file work.
-    pub fn complete_book_replay(&self, ids: &[i64]) -> Result<(), DatabaseError> {
-        self.connection.native_complete_book_replay(&serde_json::to_string(ids).map_err(DatabaseError::operation)?)?;
-        Ok(())
-    }
-
-    pub fn native_book_replay_work_ids(&self) -> Result<Vec<i64>, DatabaseError> {
-        Ok(query_rows(|read| self.connection.native_book_replay_work_ids(read), |row| row.get(0))?)
-    }
-
-    /// Content hashes with queued follow-up file reconciliation.
-    pub fn local_book_work_hashes(&self) -> Result<Vec<BookId>, DatabaseError> {
-        Ok(query_rows(|read| self.connection.local_book_work_hashes(read), |row| row.get::<_, BookId>(0))?)
-    }
-
-    pub fn native_book_work_directory_ids(&self) -> Result<Vec<DirId>, DatabaseError> {
-        Ok(query_rows(|read| self.connection.native_book_work_directory_ids(read), |row| directory_id_column(row, 0))?)
+    /// The library-relative path of a live directory, empty at the root.
+    pub fn native_directory_path(&self, directory: DirId) -> Result<Option<String>, DatabaseError> {
+        directory_relative_path(&self.connection, &directory)
     }
 
     /// The library-relative path a book named `name` would occupy in `parent`,
@@ -407,8 +248,85 @@ impl Database {
     /// with their own library root to reach a filesystem path; this crate
     /// never resolves or touches the filesystem itself.
     pub fn native_book_path(&self, parent: DirId, name: &str) -> Result<Option<RelativeBookPath>, DatabaseError> {
-        directory_relative_path(&self.connection, &parent)?.map(|folder| stored_placement_path(&folder, name)).transpose()
+        self.native_directory_path(parent)?.map(|folder| stored_placement_path(&folder, name)).transpose()
     }
+}
+
+pub(crate) fn file_work_snapshot(connection: &Connection, work: NativeFileWork) -> Result<Option<NativeFileWorkSnapshot>, DatabaseError> {
+    let pending = book_file_work(connection, &work.book_id)?;
+    if !pending.contains(&work) {
+        return Ok(None);
+    }
+    let mut live_places = live_book_placements_in(connection, &work.book_id)?;
+    live_places.sort_by(|left, right| left.2.cmp(&right.2));
+    let projections = query_rows(|read| connection.native_file_projection_paths(&work.book_id, read), |row| Ok((row.get::<_, String>(0)?, stored_book_path_column(row, 1)?)))?;
+    let (resolved_path, previous_path, staged_source) = match &work.change {
+        Materialize(directory) => {
+            let directory = directory.to_string();
+            let Some((_, _, path, _)) = live_places.iter().find(|(dir, _, _, _)| dir == &directory) else { return Ok(None) };
+            let previous = projections.iter().find(|(dir, _)| dir == &directory).map(|(_, path)| path.clone());
+            (path.clone(), previous, false)
+        }
+        Remove(path) => {
+            // A live membership may still need this source at its old physical path.
+            let remembered = projections.iter().find(|(_, source)| source == path);
+            let target = live_places.iter().find(|(_, _, live, _)| live == path).or_else(|| remembered.and_then(|(id, _)| live_places.iter().find(|(dir, _, _, _)| dir == id)));
+            (path.clone(), None, target.is_some_and(|(_, _, live, _)| live != path))
+        }
+    };
+    let live_book_paths: Vec<_> = live_places.into_iter().map(|(_, _, path, _)| path).collect();
+    // Only obsolete physical sources can be moved; trashed placements retain their bytes.
+    let movable_book_paths = pending.into_iter().filter_map(|work| if let Remove(path) = work.change { Some(path) } else { None }).filter(|path| !live_book_paths.contains(path)).collect();
+    let canonical_hash = crate::content_identity::canonical_hash(connection, work.book_id)?;
+    Ok(Some(NativeFileWorkSnapshot { work, resolved_path, previous_path, book_paths: projections.into_iter().map(|(_, relative)| relative).collect(), live_book_paths, movable_book_paths, staged_source, canonical_hash }))
+}
+
+/// Build an in-memory plan from logical placements and recorded physical files.
+pub(crate) fn file_work(connection: &Connection) -> Result<Vec<NativeFileWork>, DatabaseError> {
+    let books = query_rows(|read| connection.native_projected_books(read), |row| row.get::<_, BookId>(0))?;
+    let mut files = Vec::new();
+    for book in books {
+        files.extend(book_file_work(connection, &book)?);
+    }
+    Ok(files)
+}
+
+pub(crate) fn book_file_work(connection: &Connection, hash: &BookId) -> Result<Vec<NativeFileWork>, DatabaseError> {
+    let sources = query_rows(|read| connection.native_file_projection_paths(hash, read), |row| Ok((row.get::<_, String>(0)?, stored_book_path_column(row, 1)?)))?;
+    let placements = live_book_placements_in(connection, hash)?;
+    let mut destinations = Vec::new();
+    let mut live_directories = Vec::new();
+    let mut work = Vec::new();
+    for (directory, _, path, downloaded) in placements {
+        if !sources.is_empty() && (!downloaded || !sources.iter().any(|(dir, source)| dir == &directory && source == &path)) {
+            work.push(NativeFileWork { book_id: *hash, change: Materialize(DirId::parse_str(&directory)?) });
+        }
+        live_directories.push(DirId::parse_str(&directory)?);
+        destinations.push(path);
+    }
+    for (directory, path) in sources {
+        let (retired, retained): (bool, bool) = connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM book WHERE content_hash=?1) OR NOT EXISTS(SELECT 1 FROM dir WHERE id=?2),
+                EXISTS(SELECT 1 FROM book_dir bd JOIN book b ON b.row_id=bd.book_row_id JOIN dir d ON d.id=bd.dir_id
+                WHERE b.content_hash=?1 AND bd.dir_id=?2 AND (b.deleted_at IS NOT NULL OR bd.trash_origin_dir_id IS NOT NULL OR d.deleted_at IS NOT NULL))",
+            (hash, &directory),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if retired || (!retained && !destinations.is_empty() && !destinations.contains(&path)) {
+            work.push(NativeFileWork { book_id: *hash, change: Remove(path) });
+        }
+    }
+    if work.iter().any(|work| matches!(work.change, Remove(_))) {
+        // A remembered destination may have disappeared since its observation.
+        // Verify or rebuild live copies before retiring any remaining source.
+        for directory in live_directories {
+            let materialize = NativeFileWork { book_id: *hash, change: Materialize(directory) };
+            if !work.contains(&materialize) {
+                work.insert(0, materialize);
+            }
+        }
+    }
+    Ok(work)
 }
 
 // ---- directory ----
@@ -423,29 +341,21 @@ pub struct NativeDirectorySnapshot {
     pub sibling_names: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct NativeDirectoryCompletion {
-    pub snapshot: NativeDirectorySnapshot,
-    pub renamed_to: Option<String>,
-    pub materialized: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeDirectoryAcknowledgement {
-    Applied,
-    Obsolete,
-    Retry,
-}
-
 impl Database {
     pub fn native_directory_snapshot(&self, id: &DirId) -> Result<Option<NativeDirectorySnapshot>, DatabaseError> {
         let snapshot = self.connection.is_autocommit().then(|| self.connection.unchecked_transaction()).transpose()?;
-        let Some(record) = native_directory_record(&self.connection, id)? else { return Ok(None) };
-        let sibling_names = query_rows(|read| self.connection.native_directory_sibling_names(record.parent_id.as_str(), read), |row| row.get::<_, String>(0))?;
+        let Some(relative_path) = directory_relative_path(&self.connection, id)? else { return Ok(None) };
+        let directory = query_last(
+            |read| self.connection.native_directory_snapshot(id.to_string().as_str(), read),
+            |row| {
+                let sibling_names = query_rows(|read| self.connection.native_directory_sibling_names(text_column(row, 1)?, read), |row| row.get(0))?;
+                Ok(NativeDirectorySnapshot { id: *id, relative_path: format!("/{relative_path}"), projected_path: row.get(0)?, name: row.get(2)?, sibling_names })
+            },
+        )?;
         if let Some(snapshot) = snapshot {
             snapshot.commit()?;
         }
-        Ok(Some(NativeDirectorySnapshot { id: *id, relative_path: record.relative_path, projected_path: record.projected_path, name: record.name, sibling_names }))
+        Ok(directory)
     }
 
     /// Physical locations remain recoverable after a directory is hidden or trashed.
@@ -455,198 +365,65 @@ impl Database {
     }
 
     /// Remember an intermediate physical location independently of logical lifecycle.
-    pub fn acknowledge_native_directory_staging(&self, id: &DirId, previous: &str, staged_path: &str) -> Result<(), DatabaseError> {
-        self.with_write_transaction(|transaction| {
+    pub fn record_native_directory_staging(&self, id: &DirId, previous: &str, staged_path: &str) -> Result<(), DatabaseError> {
+        self.write(|transaction| {
             if self.native_directory_projected_path(id)?.as_deref() != Some(previous) {
-                return Err(DatabaseError::message("directory physical location changed during staging"));
+                return Err(DatabaseError::from("directory physical location changed during staging"));
             }
-            let prefix = format!("{}/", previous.trim_end_matches('/'));
-            let replacement = format!("{staged_path}/");
-            let upper = format!("{prefix}\u{10FFFF}");
-            transaction.native_move_projection_paths(&prefix, &replacement, &upper)?;
-            transaction.native_move_directory_projection_paths(&prefix, &replacement, &upper)?;
-            transaction.native_move_file_work_paths(&prefix, &replacement, &upper)?;
-            transaction.native_set_directory_projection(&id.to_string(), staged_path)?;
-            Ok(Commit(()))
+            relocate_directory_projection(transaction, id, previous, staged_path)
         })
     }
 
-    pub fn acknowledge_native_directory(&self, completion: NativeDirectoryCompletion) -> Result<NativeDirectoryAcknowledgement, DatabaseError> {
-        self.with_write_transaction(|transaction| {
-            let snapshot = &completion.snapshot;
-            let Some(record) = native_directory_record(transaction, &snapshot.id)? else {
-                return Ok(Rollback(NativeDirectoryAcknowledgement::Obsolete));
+    /// Validate the logical destination before publishing, then record physical facts.
+    /// The callback reports whether the folder is physically materialized.
+    pub fn complete_native_directory_change(&self, snapshot: NativeDirectorySnapshot, renamed_to: Option<&str>, publish: impl FnOnce() -> Result<bool, DatabaseError>) -> Result<(), DatabaseError> {
+        self.write(|transaction| {
+            let Some(record) = self.native_directory_snapshot(&snapshot.id)? else {
+                return Ok(());
             };
             if record.relative_path != snapshot.relative_path || record.projected_path != snapshot.projected_path || record.name != snapshot.name {
-                return Ok(Rollback(NativeDirectoryAcknowledgement::Retry));
+                return Err(DatabaseError::from("directory placement changed during reconciliation; resume next batch"));
             }
-            let final_name = completion.renamed_to.as_deref().unwrap_or(snapshot.name.as_str());
-            if let Some(renamed_to) = completion.renamed_to.as_deref() {
-                if snapshot.id == sync_common::ROOT_DIR_ID {
-                    return Err(DatabaseError::message("the root directory is reserved"));
+            let final_name = renamed_to.unwrap_or(&snapshot.name);
+            if let Some(renamed_to) = renamed_to {
+                if snapshot.id == library_model::ROOT_DIR_ID {
+                    return Err(DatabaseError::from("the root directory is reserved"));
                 }
                 if transaction.native_directory_rename_conflict(snapshot.id.to_string().as_str(), renamed_to, |row| row.get(0))? {
-                    return Ok(Rollback(NativeDirectoryAcknowledgement::Retry));
+                    return Err(DatabaseError::from("destination folder name is occupied; resume next batch"));
                 }
                 crate::sync::apply::registers::record_local(transaction, library_replica::LibraryStateEntry::DirectoryName { dir_id: snapshot.id, name: renamed_to.to_owned() })?;
-                crate::projection::project_dirty(transaction)?;
-                transaction.native_directory_queue_work(snapshot.id.to_string().as_str())?;
+                transaction.project()?;
             }
-            let final_path = {
-                let relative_path: &str = snapshot.relative_path.as_str();
-                let name: &str = final_name;
-
-                match relative_path.rsplit_once('/') {
-                    Some((parent, _)) if !parent.is_empty() => format!("{parent}/{name}"),
-                    _ => format!("/{name}"),
-                }
-            };
-            if completion.materialized {
+            if publish()? {
+                let final_path = match snapshot.relative_path.rsplit_once('/') {
+                    Some((parent, _)) if !parent.is_empty() => format!("{parent}/{final_name}"),
+                    _ => format!("/{final_name}"),
+                };
                 let previous = snapshot.projected_path.as_deref().unwrap_or(&snapshot.relative_path);
-                if previous != final_path {
-                    // Include the separator so /Shelf cannot match /Shelfish.
-                    let prefix = format!("{}/", previous.trim_end_matches('/'));
-                    let replacement = format!("{final_path}/");
-                    let upper = format!("{prefix}\u{10FFFF}");
-                    transaction.native_move_projection_paths(&prefix, &replacement, &upper)?;
-                    transaction.native_move_directory_projection_paths(&prefix, &replacement, &upper)?;
-                    transaction.native_move_file_work_paths(&prefix, &replacement, &upper)?;
-                }
-                transaction.native_set_directory_projection(snapshot.id.to_string().as_str(), final_path.as_str())?;
+                relocate_directory_projection(transaction, &snapshot.id, previous, &final_path)?;
             }
-            Ok(Commit(NativeDirectoryAcknowledgement::Applied))
+            Ok(())
         })
     }
-}
-
-struct NativeDirectoryRecord {
-    relative_path: String,
-    projected_path: Option<String>,
-    parent_id: String,
-    name: String,
 }
 
 fn directory_id_column(row: &Row<'_>, index: usize) -> rusqlite::Result<DirId> {
     parse_uuid_column(text_column(row, index)?, index)
 }
 
-fn native_directory_record(connection: &rusqlite::Connection, id: &DirId) -> Result<Option<NativeDirectoryRecord>, DatabaseError> {
-    let Some(relative_path) = directory_relative_path(connection, id)? else { return Ok(None) };
-    Ok(query_last(
-        |read| connection.native_directory_snapshot(id.to_string().as_str(), read),
-        |row| Ok(NativeDirectoryRecord { relative_path: format!("/{relative_path}"), projected_path: row.get(0)?, parent_id: row.get(1)?, name: row.get(2)? }),
-    )?)
+/// Move remembered descendants and the folder itself together. Include the
+/// separator so a move of /Shelf cannot change paths below /Shelfish.
+fn relocate_directory_projection(connection: &Connection, id: &DirId, previous: &str, destination: &str) -> Result<(), DatabaseError> {
+    if previous != destination {
+        let prefix = format!("{}/", previous.trim_end_matches('/'));
+        let replacement = format!("{destination}/");
+        let upper = format!("{prefix}\u{10FFFF}");
+        connection.native_move_projection_paths(&prefix, &replacement, &upper)?;
+        connection.native_move_directory_projection_paths(&prefix, &replacement, &upper)?;
+    }
+    connection.native_set_directory_projection(&id.to_string(), destination)?;
+    Ok(())
 }
 
 use crate::native::observations::ObservationsSql;
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn reset_local_storage() -> Vec<BookId>;
-    arguments () = ();
-    execute database, arguments => database.reset_local_storage();
-
-    fn complete_downloaded_book_with_content(completion: NativeBookCompletion, checksum: content_address::ContentHash, thumbnail_set_exists: bool) -> NativeBookAcknowledgement;
-    arguments (NativeBookCompletion, content_address::ContentHash, bool,) = (completion, checksum, thumbnail_set_exists,);
-    execute database, arguments => database.complete_downloaded_book_with_content(arguments.0, arguments.1, arguments.2);
-
-    fn file_work_revision() -> i64;
-    arguments () = ();
-    execute database, arguments => database.file_work_revision();
-
-    fn has_pending_file_work() -> bool;
-    arguments () = ();
-    execute database, arguments => database.has_pending_file_work();
-
-    fn native_file_work() -> Vec<NativeFileWork>;
-    arguments () = ();
-    execute database, arguments => database.native_file_work();
-
-    fn native_file_work_is_current(work: &NativeFileWork) -> bool;
-    arguments (NativeFileWork,) = (work.clone(),);
-    execute database, arguments => database.native_file_work_is_current(&arguments.0);
-
-    fn native_file_work_snapshot(work: NativeFileWork) -> Option<NativeFileWorkSnapshot>;
-    arguments (NativeFileWork,) = (work,);
-    execute database, arguments => database.native_file_work_snapshot(arguments.0);
-
-    fn acknowledge_native_file_work(completion: NativeFileWorkCompletion) -> ();
-    arguments (NativeFileWorkCompletion,) = (completion,);
-    execute database, arguments => database.acknowledge_native_file_work(arguments.0);
-
-    fn requested_purge_books(after: Option<&BookId>) -> Vec<BookId>;
-    arguments (Option<BookId>,) = (after.cloned(),);
-    execute database, arguments => database.requested_purge_books(arguments.0.as_ref());
-
-    fn purge_book_snapshot(hash: &BookId) -> Option<PurgeBookSnapshot>;
-    arguments (BookId,) = (hash.clone(),);
-    execute database, arguments => database.purge_book_snapshot(&arguments.0);
-
-    fn acknowledge_purge_book(snapshot: PurgeBookSnapshot) -> ();
-    arguments (PurgeBookSnapshot,) = (snapshot,);
-    execute database, arguments => database.acknowledge_purge_book(arguments.0);
-
-    fn has_pending_storage_work() -> bool;
-    arguments () = ();
-    execute database, arguments => database.has_pending_storage_work();
-
-    fn native_directory_replay_work() -> Vec<(i64, DirId)>;
-    arguments () = ();
-    execute database, arguments => database.native_directory_replay_work();
-
-    fn native_directory_work_revision() -> i64;
-    arguments () = ();
-    execute database, arguments => database.native_directory_work_revision();
-
-    fn complete_directory_replay(ids: &[i64]) -> ();
-    arguments (Vec<i64>,) = (ids.to_vec(),);
-    execute database, arguments => database.complete_directory_replay(&arguments.0);
-
-    fn pending_directory_purges() -> Vec<(DirId, String)>;
-    arguments () = ();
-    execute database, arguments => database.pending_directory_purges();
-
-    fn directory_purge_ready(directory: &DirId, relative: &str) -> bool;
-    arguments (DirId, String,) = (*directory, relative.to_owned(),);
-    execute database, arguments => database.directory_purge_ready(&arguments.0, &arguments.1);
-
-    fn forget_purged_directory(directory: &DirId, relative: &str) -> ();
-    arguments (DirId, String,) = (*directory, relative.to_owned(),);
-    execute database, arguments => database.forget_purged_directory(&arguments.0, &arguments.1);
-
-    fn complete_book_replay(ids: &[i64]) -> ();
-    arguments (Vec<i64>,) = (ids.to_vec(),);
-    execute database, arguments => database.complete_book_replay(&arguments.0);
-
-    fn native_book_replay_work_ids() -> Vec<i64>;
-    arguments () = ();
-    execute database, arguments => database.native_book_replay_work_ids();
-
-    fn local_book_work_hashes() -> Vec<BookId>;
-    arguments () = ();
-    execute database, arguments => database.local_book_work_hashes();
-
-    fn native_book_work_directory_ids() -> Vec<DirId>;
-    arguments () = ();
-    execute database, arguments => database.native_book_work_directory_ids();
-
-    fn native_book_path(parent: DirId, name: &str) -> Option<RelativeBookPath>;
-    arguments (DirId, String,) = (parent, name.to_owned(),);
-    execute database, arguments => database.native_book_path(arguments.0, &arguments.1);
-
-    fn native_directory_snapshot(id: &DirId) -> Option<NativeDirectorySnapshot>;
-    arguments (DirId,) = (id.clone(),);
-    execute database, arguments => database.native_directory_snapshot(&arguments.0);
-
-    fn native_directory_projected_path(id: &DirId) -> Option<String>;
-    arguments (DirId,) = (id.clone(),);
-    execute database, arguments => database.native_directory_projected_path(&arguments.0);
-
-    fn acknowledge_native_directory_staging(id: &DirId, previous: &str, staged_path: &str) -> ();
-    arguments (DirId, String, String,) = (id.clone(), previous.to_owned(), staged_path.to_owned(),);
-    execute database, arguments => database.acknowledge_native_directory_staging(&arguments.0, &arguments.1, &arguments.2);
-
-    fn acknowledge_native_directory(completion: NativeDirectoryCompletion) -> NativeDirectoryAcknowledgement;
-    arguments (NativeDirectoryCompletion,) = (completion,);
-    execute database, arguments => database.acknowledge_native_directory(arguments.0);
-}

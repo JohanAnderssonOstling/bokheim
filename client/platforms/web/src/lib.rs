@@ -1,4 +1,8 @@
 //! Browser OPFS storage and durable asset indexing.
+#[cfg(all(feature = "host", target_arch = "wasm32"))]
+mod host;
+#[cfg(all(feature = "host", target_arch = "wasm32"))]
+pub use host::start_storage;
 // Run the local VFS handle-count regression tests without browser dependencies.
 #[cfg(any(target_arch = "wasm32", test))]
 mod asset_index;
@@ -15,8 +19,6 @@ pub mod range_reader;
 mod reader;
 #[cfg(target_arch = "wasm32")]
 mod reference_storage;
-#[cfg(any(target_arch = "wasm32", test))]
-pub mod reply;
 #[cfg(target_arch = "wasm32")]
 pub mod sqlite;
 #[cfg(target_arch = "wasm32")]

@@ -83,8 +83,6 @@ ON CONFLICT(content_hash) DO UPDATE SET enrichment_retry_at=999999;
 INSERT INTO book_transfer(content_hash,cover_checked) VALUES(:arg_1,1)
 ON CONFLICT(content_hash) DO UPDATE SET cover_checked=1;
 
--- name: fixtures_update_library_local_state_enrichment_policy !
-UPDATE library_local_state SET enrichment_policy=NULL WHERE singleton=1;
 
 -- name: fixtures_read_book_title_read_pos ->
 -- param: arg_1: &SqlParam<'_>
@@ -131,10 +129,6 @@ UPDATE curated.concept SET preferred_label='1 / science' WHERE concept_id=1;
 -- name: fixtures_insert_book_7 !
 -- param: arg_1: &SqlParam<'_>
 INSERT INTO book(content_hash) VALUES(:arg_1);
-
--- name: fixtures_insert_book_transfer !
--- param: arg_1: &SqlParam<'_>
-INSERT INTO book_transfer(content_hash,book_download,book_download_at) VALUES(:arg_1,'background',10);
 
 -- name: fixtures_detach_curated_taxonomy_meta &
 DETACH curated; ATTACH ':' || 'memory' || ':' AS curated;
@@ -267,9 +261,6 @@ SELECT duration_ms, tracks_json FROM book WHERE content_hash=:arg_1;
 -- name: fixtures_read_local_file_projection_count ->
 -- param: arg_1: &SqlParam<'_>
 SELECT count(*) FROM local_file_projection WHERE dir_id=:arg_1;
-
--- name: fixtures_delete_local_file_work &
-DELETE FROM local_file_work; DELETE FROM local_book_work; DELETE FROM local_directory_work;
 
 -- name: fixtures_read_local_file_projection_bd_deleted_at_bd ->
 -- param: arg_1: &SqlParam<'_>
@@ -510,7 +501,7 @@ BEGIN INSERT INTO transaction_probe(value) VALUES(1); END;
 
 -- name: fixtures_ready_book_upload !
 -- param: content_hash: &SqlParam<'_>
-INSERT INTO book_transfer(content_hash,upload_id,upload_size,upload_prepared) VALUES(:content_hash,1,10,1);
+INSERT INTO book_transfer(content_hash,upload_id,upload_size) VALUES(:content_hash,1,10);
 
 -- A reading update must not rewrite metadata, annotations or placements.
 -- name: fixtures_guard_non_reading_projection_writes &

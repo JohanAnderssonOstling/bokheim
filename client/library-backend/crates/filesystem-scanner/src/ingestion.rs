@@ -7,17 +7,11 @@ use book_inspection::{CachedPdfReader, InspectedBook};
 use book_model::BookFormat;
 use client_platform_runtime::executor;
 use client_platform_runtime::profiling::{ProfileIo, ProfileSpan};
-use content_address::{hash_reader_with_size, ContentHash};
-use cpu_contract::{as_cpu_reader, submit_book, CpuHost, Inspect, InspectEpubMetadata};
-use library_files::asset_store::CopiedBook;
-use sync_common::BookId;
-
-/// Verified PDFs admitted with metadata from another reader. This is not a
-/// completed PDF parser inspection; reader data is loaded when the book opens.
-/// Keep it distinct from every positive parser version.
-pub const READER_PDF_METADATA_VERSION: i64 = -1;
-/// EPUB package/navigation admission, without copyright-page evidence scanning.
-pub const READER_EPUB_METADATA_VERSION: i64 = -2;
+use content_address::{BookId, ContentHash, hash_reader_with_size};
+use cpu_contract::{CpuHost, Inspect, as_cpu_reader, submit_book};
+use library_database::ImportCommit;
+use library_model::DirId;
+use library_model::PublishedStagedBook;
 
 pub struct IngestedFile {
     pub source_identity: Option<book_inspection::PdfSourceIdentity>,
@@ -32,77 +26,55 @@ pub struct IngestedFile {
     pub inspection: book_inspection::InspectedBook,
 }
 
-/// Hash and inspect the same file bytes, rejecting concurrent changes.
-pub async fn ingest_file(path: PathBuf, name: String, host: &dyn CpuHost) -> io::Result<IngestedFile> {
-    ingest_file_with_cached_inspection(path, name, host, async |_| Ok(None)).await
+impl IngestedFile {
+    /// Attach the physical placement to an inspection without reading bytes again.
+    pub fn at_placement(self, directory: DirId, name: String, path: String, physical_size_bytes: Option<u64>) -> ImportCommit {
+        ImportCommit {
+            source_identity: self.source_identity,
+            audiobook_content_hash: self.audiobook_content_hash,
+            byte_checksum: self.byte_checksum,
+            parent_id: directory,
+            format: self.format,
+            book_id: self.book_id,
+            size_bytes: self.size_bytes,
+            inspection: Some(self.inspection),
+            inspection_version: book_inspection::inspection_version(self.format),
+            published: PublishedStagedBook { physical_size_bytes, name, relative_path: path, published: true, fingerprint: Some(self.fingerprint) },
+            request_thumbnail: true,
+            restore_paths: Vec::new(),
+        }
+    }
 }
 
-/// Reinspect bibliographic evidence while reusing byte-matched reader facts.
-pub async fn ingest_file_with_pdf_reader(path: PathBuf, name: String, host: &dyn CpuHost, cached_pdf: Option<CachedPdfReader>) -> io::Result<IngestedFile> {
-    ingest_file_inner(path, name, host, None, false, async move |_| Ok(cached_pdf), async |_| Ok(None)).await
+/// Hash and inspect the same file bytes, optionally reusing byte-matched PDF facts.
+pub async fn ingest_file(path: PathBuf, name: String, host: &dyn CpuHost, cached_pdf: Option<CachedPdfReader>) -> io::Result<IngestedFile> {
+    ingest_file_with_inspection_caches(path, name, host, None, async move |_| Ok(cached_pdf), async |_| Ok(None)).await
 }
 
-pub async fn ingest_copied_file_with_pdf_reader(copied: &CopiedBook, name: String, host: &dyn CpuHost, cached_pdf: Option<CachedPdfReader>) -> io::Result<IngestedFile> {
-    ingest_file_inner(copied.path().to_owned(), name, host, copied.copied_digest(), false, async move |_| Ok(cached_pdf), async |_| Ok(None)).await
-}
-
-/// Inspect unchanged staged bytes using the checksum computed during copying.
-pub async fn ingest_copied_file(copied: &CopiedBook, name: String, host: &dyn CpuHost) -> io::Result<IngestedFile> {
-    ingest_file_inner(copied.path().to_owned(), name, host, copied.copied_digest(), false, async |_| Ok(None), async |_| Ok(None)).await
-}
-
-/// A copied checksum or a previously committed file revision can reuse the
-/// same ingestion checks and inspection cache without re-reading all bytes.
-pub async fn ingest_verified_file(path: PathBuf, name: String, host: &dyn CpuHost, digest: (ContentHash, u64, u64), cached: impl AsyncFnOnce(BookId) -> io::Result<Option<InspectedBook>>) -> io::Result<IngestedFile> {
-    ingest_file_inner(path, name, host, Some(digest), false, async |_| Ok(None), cached).await
-}
-
-/// Reuse a current inspection only after hashing the actual source bytes.
-pub async fn ingest_file_with_cached_inspection(path: PathBuf, name: String, host: &dyn CpuHost, cached: impl AsyncFnOnce(BookId) -> io::Result<Option<InspectedBook>>) -> io::Result<IngestedFile> {
-    ingest_file_inner(path, name, host, None, false, async |_| Ok(None), cached).await
-}
-
-/// Reuse independently versioned reader facts after hashing the source bytes.
+/// Share byte/revision verification and cached inspection across imports.
 pub async fn ingest_file_with_inspection_caches(
-    path: PathBuf, name: String, host: &dyn CpuHost, cached_pdf: impl AsyncFnOnce(BookId) -> io::Result<Option<CachedPdfReader>>, cached: impl AsyncFnOnce(BookId) -> io::Result<Option<InspectedBook>>,
-) -> io::Result<IngestedFile> {
-    ingest_file_inner(path, name, host, None, false, cached_pdf, cached).await
-}
-
-/// Reader imports retain external bibliographic facts and only require EPUB
-/// package/navigation parsing. All byte and file-revision checks are shared.
-pub async fn ingest_reader_file_with_cached_inspection(
-    path: PathBuf, name: String, host: &dyn CpuHost, verified: Option<(ContentHash, u64, u64)>, cached: impl AsyncFnOnce(BookId) -> io::Result<Option<InspectedBook>>,
-) -> io::Result<IngestedFile> {
-    ingest_file_inner(path, name, host, verified, true, async |_| Ok(None), cached).await
-}
-
-async fn ingest_file_inner(
-    path: PathBuf, name: String, host: &dyn CpuHost, copied: Option<(ContentHash, u64, u64)>, reader_metadata: bool, cached_pdf: impl AsyncFnOnce(BookId) -> io::Result<Option<CachedPdfReader>>,
-    cached: impl AsyncFnOnce(BookId) -> io::Result<Option<InspectedBook>>,
+    path: PathBuf, name: String, host: &dyn CpuHost, copied: Option<(ContentHash, u64, u64)>, cached_pdf: impl AsyncFnOnce(ContentHash) -> io::Result<Option<CachedPdfReader>>,
+    cached: impl AsyncFnOnce(ContentHash) -> io::Result<Option<InspectedBook>>,
 ) -> io::Result<IngestedFile> {
     let format = BookFormat::from_file_name(&name).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unsupported book format"))?;
-    let waiting = ProfileSpan::new("inspection_permit_wait", &name);
-    let permit = executor::inspection_permit().await;
-    drop(waiting);
     let queued = ProfileSpan::new("file_worker_queue", &name);
     let profile_name = name.clone();
-    let (book_id, size_bytes, fingerprint, reader) = executor::run_blocking({
+    let (checksum, size_bytes, fingerprint, reader) = executor::run_blocking({
         let path = path.clone();
         move || -> io::Result<_> {
             drop(queued);
-            let _permit = permit;
-            let fingerprint = {
-                let _profile = ProfileSpan::new("file_fingerprint", &profile_name);
-                fingerprint(&path)?
-            };
             let mut reader = {
                 let _profile = ProfileSpan::new("file_open", &profile_name);
                 library_files::filesystem::open(&path)?
             };
+            let audio_fingerprint = library_files::filesystem::open_file_fingerprint(&reader)?;
+            let fingerprint = {
+                let _profile = ProfileSpan::new("file_fingerprint", &profile_name);
+                fingerprint_with_audio(&path, audio_fingerprint)?
+            };
             let (checksum, size_bytes) = match copied {
                 Some((checksum, size, revision)) => {
-                    if revision != fingerprint {
+                    if revision != audio_fingerprint {
                         return Err(io::Error::new(io::ErrorKind::Interrupted, "copied book changed before inspection"));
                     }
                     (checksum, size)
@@ -117,18 +89,20 @@ async fn ingest_file_inner(
             }
             {
                 let _profile = ProfileSpan::new("file_revision_validation", &profile_name);
-                require_unchanged(&path, fingerprint)?;
+                if fingerprint_with_audio(&path, library_files::filesystem::open_file_fingerprint(&reader)?)? != fingerprint {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "book changed during ingestion"));
+                }
             }
-            let book_id = BookId::from(checksum);
             reader.rewind()?;
-            Ok((book_id, size_bytes, fingerprint, reader))
+            Ok((checksum, size_bytes, fingerprint, reader))
         }
     })
     .await
     .map_err(|error| io::Error::other(error.to_string()))??;
+    let book_id = BookId::from_initial_content(checksum);
     let cached_inspection = {
         let _profile = ProfileSpan::new("inspection_cache_lookup", &name);
-        cached(book_id).await?
+        cached(checksum).await?
     };
     let (source_identity, declared_pdf, reader) = if format == BookFormat::Pdf {
         let profile_name = name.clone();
@@ -166,39 +140,36 @@ async fn ingest_file_inner(
     let validation_name = name.clone();
     let inspection = match cached_inspection {
         Some(inspection) => inspection,
-        None if reader_metadata && format == BookFormat::Epub => submit_book(host, InspectEpubMetadata { source_name: name }, as_cpu_reader(reader)).await.map_err(io::Error::other)?,
-        None => submit_book(host, Inspect { source_name: name, format, book_id: Some(book_id), cached_pdf: cached_pdf(book_id).await?, declared_pdf }, as_cpu_reader(reader)).await.map_err(io::Error::other)?,
+        None => submit_book(host, Inspect { source_name: name, format, book_id: Some(book_id), cached_pdf: cached_pdf(checksum).await?, declared_pdf }, as_cpu_reader(reader)).await.map_err(io::Error::other)?,
     };
     // A file edited during inspection must be retried rather than committed
     // with a content_hash and metadata from different revisions.
     let _profile = ProfileSpan::new("file_revision_validation", &validation_name);
-    require_unchanged(&path, fingerprint)?;
-    Ok(IngestedFile { source_identity, audiobook_content_hash, byte_checksum: book_id.content_hash(), book_id, size_bytes, fingerprint, format, inspection })
+    executor::run_blocking(move || require_unchanged(&path, fingerprint)).await.map_err(|error| io::Error::other(error.to_string()))??;
+    Ok(IngestedFile { source_identity, audiobook_content_hash, byte_checksum: Some(checksum), book_id, size_bytes, fingerprint, format, inspection })
 }
 
 /// Hash original members once, then inspect MP3s directly. ZIP CRCs and byte
 /// checksums are deferred until a transfer actually needs an archive.
 pub async fn ingest_audiobook_folder(path: PathBuf, name: String) -> io::Result<IngestedFile> {
-    let waiting = ProfileSpan::new("inspection_permit_wait", &name);
-    let permit = executor::inspection_permit().await;
-    drop(waiting);
     let queued = ProfileSpan::new("file_worker_queue", &name);
     let profile_name = name.clone();
-    let (book_id, size_bytes, fingerprint, inspection) = executor::run_blocking({
+    let (book_id, checksum, size_bytes, fingerprint, inspection) = executor::run_blocking({
         let path = path.clone();
         move || -> io::Result<_> {
             drop(queued);
-            let _permit = permit;
-            let tracks = {
+            let (mut inventory, tracks) = {
                 let _profile = ProfileSpan::new("audio_track_discovery", &profile_name);
-                audiobook_folder::discover(&path)?
+                let mut inventory = audiobook_folder::FolderInventory::read(&path)?;
+                let tracks = inventory.tracks()?;
+                (inventory, tracks)
             };
             if tracks.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "audiobook folder has no MP3 tracks"));
             }
             let fingerprint = {
                 let _profile = ProfileSpan::new("audio_fingerprint", &profile_name);
-                library_files::filesystem::audiobook_fingerprint(&path, &tracks)?
+                library_files::filesystem::audiobook_inventory_fingerprint(&mut inventory, &tracks)?
             };
             {
                 let _profile = ProfileSpan::new("audio_revision_validation", &profile_name);
@@ -207,7 +178,7 @@ pub async fn ingest_audiobook_folder(path: PathBuf, name: String) -> io::Result<
             let content = {
                 let profile = ProfileSpan::new("audio_content_hash", &profile_name);
                 let timings = profile.io();
-                audiobook_folder::folder_content_with_reader(&path, &tracks, |path| Ok(ProfileIo::new(library_files::filesystem::open(path)?, timings.clone())))?
+                inventory.content_with_reader(&tracks, |path| Ok(ProfileIo::new(library_files::filesystem::open(path)?, timings.clone())))?
             };
             {
                 let _profile = ProfileSpan::new("audio_revision_validation", &profile_name);
@@ -215,27 +186,25 @@ pub async fn ingest_audiobook_folder(path: PathBuf, name: String) -> io::Result<
             }
             let checksum = ContentHash::from(content.checksum);
             let size_bytes = content.archive_size;
-            let book_id = BookId::from(checksum);
+            let book_id = BookId::from_initial_content(checksum);
             let inspection = {
                 let profile = ProfileSpan::new("metadata_parse", &profile_name);
                 let timings = profile.io();
-                book_inspection::inspect_audiobook_folder_content(Path::new(&profile_name), &path, book_id, &content.tracks, &tracks, |path| Ok(ProfileIo::new(library_files::filesystem::open(path)?, timings.clone())))
-                    .map_err(io::Error::other)?
+                book_inspection::inspect_audiobook_folder_content(Path::new(&profile_name), &path, &content.tracks, &tracks, |path| Ok(ProfileIo::new(library_files::filesystem::open(path)?, timings.clone()))).map_err(io::Error::other)?
             };
-            Ok((book_id, size_bytes, fingerprint, inspection))
+            Ok((book_id, checksum, size_bytes, fingerprint, inspection))
         }
     })
     .await
     .map_err(|error| io::Error::other(error.to_string()))??;
     let format = BookFormat::Mp3Folder;
     let _profile = ProfileSpan::new("audio_revision_validation", &name);
-    require_folder_unchanged(&path, fingerprint)?;
-    Ok(IngestedFile { source_identity: None, audiobook_content_hash: book_id.content_hash(), byte_checksum: None, book_id, size_bytes, fingerprint, format, inspection })
+    executor::run_blocking(move || require_folder_unchanged(&path, fingerprint)).await.map_err(|error| io::Error::other(error.to_string()))??;
+    Ok(IngestedFile { source_identity: None, audiobook_content_hash: Some(checksum), byte_checksum: None, book_id, size_bytes, fingerprint, format, inspection })
 }
 
 fn require_folder_unchanged(path: &Path, fingerprint: u64) -> io::Result<()> {
-    let tracks = audiobook_folder::discover(path)?;
-    if library_files::filesystem::audiobook_fingerprint(path, &tracks)? != fingerprint {
+    if library_files::filesystem::audiobook_fingerprint(path)? != fingerprint {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "audiobook folder changed during inspection"));
     }
     Ok(())
@@ -248,8 +217,12 @@ fn require_unchanged(path: &Path, fingerprint: u64) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn fingerprint(path: &Path) -> std::io::Result<u64> {
-    let audio = library_files::filesystem::fingerprint(path)?;
+/// Revision used by ingestion and scanning, including M4B sibling artwork.
+pub fn fingerprint(path: &Path) -> std::io::Result<u64> {
+    fingerprint_with_audio(path, library_files::filesystem::fingerprint(path)?)
+}
+
+fn fingerprint_with_audio(path: &Path, audio: u64) -> io::Result<u64> {
     if !path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| extension.eq_ignore_ascii_case("m4b")) {
         return Ok(audio);
     }

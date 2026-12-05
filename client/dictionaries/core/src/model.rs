@@ -1,6 +1,6 @@
 //! Values shared by dictionary clients and storage.
+use crate::catalog::CuratedDictionary;
 use crate::{Definition, Metadata, OperationError};
-use dictionary_catalog::CuratedDictionary;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

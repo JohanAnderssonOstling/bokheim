@@ -41,15 +41,15 @@ fn fb2_metadata_navigation_images_and_cross_document_notes() {
     let prepared = block_on(book.prepare_reading()).unwrap();
     assert_eq!(prepared.languages(), ["en"]);
     assert_eq!(prepared.document_uris().len(), 3);
-    assert_eq!(prepared.resources.media_type(&cover).unwrap().as_deref(), Some("image/png"));
-    let html = String::from_utf8(prepared.resources.read_bytes(&prepared.document_uris()[0]).unwrap()).unwrap();
+    assert_eq!(prepared.text.resources.media_type(&cover).unwrap().as_deref(), Some("image/png"));
+    let html = String::from_utf8(prepared.text.resources.read_bytes(&prepared.document_uris()[0]).unwrap()).unwrap();
     for uri in prepared.document_uris() {
-        crate::xml::parse(&prepared.resources.read_bytes(uri).unwrap(), 24 * 1024 * 1024).unwrap();
+        crate::xml::parse(&prepared.text.resources.read_bytes(uri).unwrap(), 24 * 1024 * 1024).unwrap();
     }
     assert!(html.contains("<em>world</em>"));
     assert!(html.contains("href=\"/fb2/section-2.xhtml#fb2-node-"));
     assert!(html.contains("epub:type=\"noteref\""));
-    let notes = String::from_utf8(prepared.resources.read_bytes(&prepared.document_uris()[2]).unwrap()).unwrap();
+    let notes = String::from_utf8(prepared.text.resources.read_bytes(&prepared.document_uris()[2]).unwrap()).unwrap();
     assert!(notes.contains("role=\"doc-footnote\""));
     assert_eq!(block_on(prepared.read_resource(cover)).unwrap(), b"hello");
 }

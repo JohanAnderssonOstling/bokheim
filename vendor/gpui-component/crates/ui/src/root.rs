@@ -23,6 +23,8 @@ use std::{any::TypeId, collections::HashMap, rc::Rc};
 actions!(root, [Tab, TabPrev]);
 
 const CONTEXT: &str = "Root";
+// Leave room for nested menus between a dialog and the next modal backdrop.
+const DIALOG_LAYER_STRIDE: usize = 16;
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", Tab, Some(CONTEXT)),
@@ -173,14 +175,14 @@ impl Root {
         if let Some(mut menu) = menu {
             while let Some(child) = menu.read(cx).active_submenu() { menu = child; }
             window.defer(cx, move |window, cx| {
-                menu.update(cx, |menu, cx| { if menu.is_open() { menu.cancel_from_back(window, cx); } });
+                menu.update(cx, |menu, cx| { if menu.is_open() { menu.cancel(window, cx); } });
             });
             return true;
         }
         let popover = root.read(cx).active_popovers.iter().rev().filter(|(_, layer, sheet)| *layer == depth && *sheet == sheet_open)
             .filter_map(|(popover, _, _)| popover.upgrade()).find(|popover| popover.read(cx).is_open());
         if let Some(popover) = popover {
-            window.defer(cx, move |window, cx| popover.update(cx, |popover, cx| popover.dismiss(window, cx)));
+            window.defer(cx, move |window, cx| popover.update(cx, |popover, cx| popover.cancel(window, cx)));
             return true;
         }
         let dialog = root.read(cx).active_dialogs.last().cloned();
@@ -302,6 +304,12 @@ impl Root {
         None
     }
 
+    /// Capture the active modal's menu layer when a menu or popover opens.
+    pub(crate) fn menu_layer_priority(window: &Window, cx: &App) -> usize {
+        let depth = window.root::<Root>().flatten().map_or(0, |root| root.read(cx).active_dialogs.len());
+        depth * DIALOG_LAYER_STRIDE + 1
+    }
+
     /// Render the Dialog layer.
     pub fn render_dialog_layer(
         window: &mut Window,
@@ -347,9 +355,11 @@ impl Root {
             }
         }
 
-        // Dialogs must paint above application overlays, including the library
-        // switcher (priority 1) and its context menu (priority 3).
-        Some(gpui::deferred(div().children(dialogs)).with_priority(4))
+        // Menus opened in each dialog paint above its backdrop, while a newer
+        // dialog still covers the older dialog and all of its menus.
+        Some(div().children(dialogs.into_iter().enumerate().map(|(index, dialog)| {
+            gpui::deferred(dialog).with_priority((index + 1) * DIALOG_LAYER_STRIDE)
+        })))
     }
 
     pub fn open_dialog<F>(&mut self, build: F, window: &mut Window, cx: &mut Context<'_, Root>)
@@ -541,73 +551,29 @@ impl Root {
     }
 
     fn on_action_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        // Check if we're inside a focus trap
-        if let Some(container_focus_handle) = FocusTrapManager::find_active_trap(window, cx) {
-            // We're in a focus trap - try to focus next, then check if we're still inside
-            let before_focus = window.focused(cx);
-
-            // Try normal focus navigation
-            window.focus_next(cx);
-
-            // Check if we're still in the trap
-            if !container_focus_handle.contains_focused(window, cx) {
-                // We jumped out of the trap - need to cycle back to the beginning
-                // Find the first focusable element in the trap by continuing to focus_next
-                let mut attempts = 0;
-                const MAX_ATTEMPTS: usize = 100; // Prevent infinite loop
-
-                while !container_focus_handle.contains_focused(window, cx)
-                    && attempts < MAX_ATTEMPTS
-                {
-                    window.focus_next(cx);
-                    attempts += 1;
-
-                    // If we cycled back to where we started, restore original focus
-                    if window.focused(cx) == before_focus {
-                        break;
-                    }
-                }
-            }
-            return;
-        }
-
-        // Normal tab navigation
-        window.focus_next(cx);
+        self.move_focus(false, window, cx);
     }
 
     fn on_action_tab_prev(&mut self, _: &TabPrev, window: &mut Window, cx: &mut Context<Self>) {
-        // Check if we're inside a focus trap
-        if let Some(container_focus_handle) = FocusTrapManager::find_active_trap(window, cx) {
-            // We're in a focus trap - try to focus previous, then check if we're still inside
-            let before_focus = window.focused(cx);
+        self.move_focus(true, window, cx);
+    }
 
-            // Try normal focus navigation
-            window.focus_prev(cx);
-
-            // Check if we're still in the trap
-            if !container_focus_handle.contains_focused(window, cx) {
-                // We jumped out of the trap - need to cycle back to the end
-                // Find the last focusable element in the trap by continuing to focus_prev
-                let mut attempts = 0;
-                const MAX_ATTEMPTS: usize = 100; // Prevent infinite loop
-
-                while !container_focus_handle.contains_focused(window, cx)
-                    && attempts < MAX_ATTEMPTS
-                {
-                    window.focus_prev(cx);
-                    attempts += 1;
-
-                    // If we cycled back to where we started, restore original focus
-                    if window.focused(cx) == before_focus {
-                        break;
-                    }
+    fn move_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let trap = FocusTrapManager::find_active_trap(window, cx);
+        let advance = |window: &mut Window, cx: &mut App| {
+            if reverse { window.focus_prev(cx) } else { window.focus_next(cx) }
+        };
+        advance(window, cx);
+        if let Some(trap) = trap {
+            let first = window.focused(cx);
+            while !trap.contains_focused(window, cx) {
+                advance(window, cx);
+                if window.focused(cx) == first {
+                    trap.focus(window, cx);
+                    break;
                 }
             }
-            return;
         }
-
-        // Normal tab navigation
-        window.focus_prev(cx);
     }
 
     fn on_action_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {

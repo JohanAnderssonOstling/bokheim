@@ -8,11 +8,10 @@ use std::io::{self, Error, Seek, SeekFrom, Write};
 use std::rc::Rc;
 use std::time::Duration;
 
-use client_platform_runtime::executor::{on_storage_thread, run_blocking, storage_call, storage_cleanup};
-use content_address::ContentHash;
-use operation_failure::{Classified, Failure};
+use client_platform_runtime_core::executor::{on_storage_thread, run_blocking, sleep, spawn_detached, storage_call, storage_cleanup};
+use content_address::{BookId, ContentHash};
+use operation_failure::Classified;
 use rusqlite::OptionalExtension;
-use sync_common::BookId;
 use wasm_bindgen::prelude::*;
 
 pub use operation_failure::OperationError as StorageError;
@@ -67,6 +66,8 @@ thread_local! {
 /// Why browser storage could not be opened.
 #[derive(Debug)]
 pub enum StorageInitError {
+    Unavailable,
+    Executor(std::sync::Arc<dyn std::error::Error + Send + Sync>),
     /// Another tab holds the storage's file handles.
     Busy(String),
     Failed(StorageError),
@@ -81,8 +82,20 @@ impl From<StorageError> for StorageInitError {
 impl std::fmt::Display for StorageInitError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Unavailable => formatter.write_str("browser startup requires a window"),
+            Self::Executor(error) => std::fmt::Display::fmt(error, formatter),
             Self::Busy(error) => formatter.write_str(error),
             Self::Failed(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for StorageInitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unavailable | Self::Busy(_) => None,
+            Self::Executor(error) => Some(error.as_ref()),
+            Self::Failed(error) => Some(error),
         }
     }
 }
@@ -93,7 +106,11 @@ pub async fn initialize() -> Result<(), StorageInitError> {
         // A sync access handle cannot be created while another tab holds it.
         let busy = matches!(error, OpfsSAHError::CreateSyncAccessHandle(_));
         let error = storage_error(error);
-        if busy && error.failure().is_none() { StorageInitError::Busy(error.to_string()) } else { StorageInitError::Failed(error) }
+        if busy && error.failure().is_none() {
+            StorageInitError::Busy(error.to_string())
+        } else {
+            StorageInitError::Failed(error)
+        }
     })?;
     super::reference_storage::recover(&storage)?;
     // SQLite can synchronously create short-lived journal files. Keep eight
@@ -106,8 +123,8 @@ pub async fn initialize() -> Result<(), StorageInitError> {
     super::asset_index::initialize(&index).map_err(StorageError::from).map_err(StorageInitError::from)?;
     ASSET_INDEX.with(|slot| *slot.borrow_mut() = Some(index));
     // Initialization must not wait for a library-wide object sweep.
-    client_platform_runtime::executor::spawn_detached(async {
-        if let Err(error) = client_platform_runtime::executor::sleep(Duration::ZERO).await {
+    spawn_detached(async {
+        if let Err(error) = sleep(Duration::ZERO).await {
             log::warn!("Object reclamation could not be scheduled: {error}");
             return;
         }
@@ -133,7 +150,7 @@ async fn reclaim_unreferenced_objects() -> Result<(), StorageError> {
         if !pinned && !published {
             remove_asset(&name).await.map_err(js_error)?;
         }
-        client_platform_runtime::executor::sleep(Duration::ZERO).await.map_err(|error| StorageError::from_error(&error))?;
+        sleep(Duration::ZERO).await?;
     }
     Ok(())
 }
@@ -186,7 +203,7 @@ pub fn prune_reference_databases(prefix: &str, selected: &str) -> Result<(), Sto
 
 pub async fn reserve_database_capacity(additional_databases: usize) -> Result<(), StorageError> {
     if !on_storage_thread() {
-        return storage_call(move || async move { Box::pin(reserve_database_capacity(additional_databases)).await }).await.map_err(|error| StorageError::from_error(&error))?;
+        return storage_call(move || async move { Box::pin(reserve_database_capacity(additional_databases)).await }).await?;
     }
     let storage = storage()?;
     let additional_databases = u32::try_from(additional_databases).unwrap_or(u32::MAX);
@@ -235,12 +252,12 @@ fn physical_name(name: &str) -> Result<Option<String>, StorageError> {
 pub async fn read_file(name: &str) -> Result<Option<Vec<u8>>, StorageError> {
     if !on_storage_thread() {
         let name = name.to_owned();
-        return storage_call(move || async move { Box::pin(read_file(&name)).await }).await.map_err(|error| StorageError::from_error(&error))?;
+        return storage_call(move || async move { Box::pin(read_file(&name)).await }).await?;
     }
     use std::io::Read;
     let Some(mut reader) = open_reader(name).await? else { return Ok(None) };
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).map_err(|error| StorageError::from_error(&error))?;
+    reader.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
 }
 
@@ -258,7 +275,7 @@ pub struct FileWriter {
 pub async fn begin_write(name: &str) -> Result<FileWriter, StorageError> {
     if !on_storage_thread() {
         let name = name.to_owned();
-        return storage_call(move || async move { Box::pin(begin_write(&name)).await }).await.map_err(|error| StorageError::from_error(&error))?;
+        return storage_call(move || async move { Box::pin(begin_write(&name)).await }).await?;
     }
     create_asset_writer(new_asset_writer(name)?).await
 }
@@ -387,13 +404,12 @@ impl FileReader {
             }
             stage_file(&name, &file, Some(checksum), Some(source)).await
         })
-        .await
-        .map_err(|error| StorageError::from_error(&error))?
+        .await?
     }
 
     pub async fn book_id(&self) -> Result<Option<BookId>, StorageError> {
         let physical = self.physical.clone();
-        run_blocking(move || with_index(|index| index.query_row(include_str!("sql/web_storage/content_hash_select.sql"), [&physical], |row| row.get(0)).optional())).await.map_err(|error| StorageError::from_error(&error))?
+        run_blocking(move || with_index(|index| index.query_row(include_str!("sql/web_storage/content_hash_select.sql"), [&physical], |row| row.get(0)).optional())).await?
     }
 
     pub async fn read_chunk(&mut self, length: usize) -> Result<Vec<u8>, StorageError> {
@@ -405,8 +421,7 @@ impl FileReader {
             bytes.truncate(count);
             Ok::<_, StorageError>(bytes)
         })
-        .await
-        .map_err(|error| StorageError::from_error(&error))??;
+        .await??;
         self.position += bytes.len() as u64;
         Ok(bytes)
     }
@@ -460,8 +475,7 @@ impl FileReader {
             });
             receiver.await.map_err(|_| StorageError::from("book verification stopped"))?
         })
-        .await
-        .map_err(|error| StorageError::from_error(&error))?
+        .await?
     }
 
     fn new(physical: String, length: u64) -> Self {
@@ -504,7 +518,11 @@ fn release_reader(physical: String) {
             return readers.remove(&physical);
         };
         state.count = count;
-        if state.count == 0 { readers.remove(&physical) } else { None }
+        if state.count == 0 {
+            readers.remove(&physical)
+        } else {
+            None
+        }
     });
     if let Some(state) = finished {
         if state.delete_on_close {
@@ -559,7 +577,7 @@ async fn prepare_physical(physical: String) -> Result<FileReader, StorageError> 
 pub async fn open_reader(name: &str) -> Result<Option<FileReader>, StorageError> {
     if !on_storage_thread() {
         let name = name.to_owned();
-        return storage_call(move || async move { Box::pin(open_reader(&name)).await }).await.map_err(|error| StorageError::from_error(&error))?;
+        return storage_call(move || async move { Box::pin(open_reader(&name)).await }).await?;
     }
     let Some(physical) = physical_name(name)? else { return Ok(None) };
     prepare_physical(physical).await.map(Some)
@@ -573,14 +591,14 @@ impl FileWriter {
     pub async fn open_reader(&self) -> Result<FileReader, StorageError> {
         let physical = self.physical.clone();
         let length = self.length;
-        run_blocking(move || FileReader::new(physical, length)).await.map_err(|error| StorageError::from_error(&error))
+        run_blocking(move || FileReader::new(physical, length)).await.map_err(StorageError::from)
     }
 
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
         let physical = self.physical.clone();
         let offset = self.length;
         let owned = bytes.to_vec();
-        run_blocking(move || write_staged(&physical, offset as f64, &owned).map_err(storage_js_error)).await.map_err(|error| StorageError::from_error(&error))??;
+        run_blocking(move || write_staged(&physical, offset as f64, &owned).map_err(storage_js_error)).await??;
         self.length = self.length.checked_add(bytes.len() as u64).ok_or("asset length overflow")?;
         Ok(())
     }
@@ -603,7 +621,7 @@ impl FileWriter {
         self.commit_revision(Some(book_id)).await
     }
     async fn commit_revision(self, book_id: Option<BookId>) -> Result<(), StorageError> {
-        storage_call(move || async move { self.commit_revision_on_storage(book_id) }).await.map_err(|error| StorageError::from_error(&error))?
+        storage_call(move || async move { self.commit_revision_on_storage(book_id) }).await?
     }
 
     fn commit_revision_on_storage(mut self, book_id: Option<BookId>) -> Result<(), StorageError> {
@@ -632,7 +650,7 @@ pub struct PublishedFile {
 }
 impl PublishedFile {
     pub async fn discard(self) -> Result<(), StorageError> {
-        storage_call(move || async move { self.discard_on_storage() }).await.map_err(|error| StorageError::from_error(&error))?
+        storage_call(move || async move { self.discard_on_storage() }).await?
     }
 
     fn discard_on_storage(self) -> Result<(), StorageError> {
@@ -709,11 +727,10 @@ where
     let name = name.to_owned();
     storage_call(move || async move {
         let mut cursor = FileWriterCursor { writer: begin_write(&name).await?, position: 0 };
-        write(&mut cursor).map_err(|error| StorageError::from_error(&error))?;
+        write(&mut cursor)?;
         cursor.writer.open_reader().await
     })
-    .await
-    .map_err(|error| StorageError::from_error(&error))?
+    .await?
 }
 
 /// Stream into a staged generation without collecting its bytes in memory.
@@ -725,13 +742,12 @@ where
     let name = name.to_owned();
     storage_call(move || async move {
         let mut cursor = FileWriterCursor { writer: begin_write(&name).await?, position: 0 };
-        if write(&mut cursor).map_err(|error| StorageError::from_error(&error))? {
+        if write(&mut cursor)? {
             cursor.writer.commit().await?;
         }
         Ok(())
     })
-    .await
-    .map_err(|error| StorageError::from_error(&error))?
+    .await?
 }
 
 pub fn remove_file(name: &str) -> Result<bool, StorageError> {
@@ -753,22 +769,22 @@ pub fn file_exists(name: &str) -> Result<bool, StorageError> {
 pub async fn total_file_bytes(prefix: &str) -> Result<u64, StorageError> {
     if !on_storage_thread() {
         let prefix = prefix.to_owned();
-        return storage_call(move || async move { Box::pin(total_file_bytes(&prefix)).await }).await.map_err(|error| StorageError::from_error(&error))?;
+        return storage_call(move || async move { Box::pin(total_file_bytes(&prefix)).await }).await?;
     }
     let prefix = prefix.to_owned();
-    client_platform_runtime::storage_queue::run(move || with_index(|index| super::asset_index::total_bytes(index, &prefix))).await?
+    run_blocking(move || with_index(|index| super::asset_index::total_bytes(index, &prefix))).await?
 }
 
 /// Retire one library's physical OPFS container and its global index entries.
 /// The caller has already detached the library from the registry and stopped
 /// its actor. A failed removal leaves the durable purge record for retry.
-pub async fn purge_library(library: sync_common::LibraryId) -> Result<(), StorageError> {
+pub async fn purge_library(library: uuid::Uuid) -> Result<(), StorageError> {
     if !on_storage_thread() {
-        return storage_call(move || async move { Box::pin(purge_library(library)).await }).await.map_err(|error| StorageError::from_error(&error))?;
+        return storage_call(move || async move { Box::pin(purge_library(library)).await }).await?;
     }
     let physical_prefix = format!("__libraries/{library}/");
     if READERS.with(|readers| readers.borrow().keys().any(|name| name.starts_with(&physical_prefix))) {
-        return Err(StorageError::classified(Failure::StorageBusy, format!("library {library} still has open asset readers")));
+        return Err(Error::new(io::ErrorKind::WouldBlock, format!("library {library} still has open asset readers")).into());
     }
     remove_library(&library.to_string()).await.map_err(js_error)?;
     with_index(|index| {
@@ -776,40 +792,4 @@ pub async fn purge_library(library: sync_common::LibraryId) -> Result<(), Storag
         super::asset_index::purge_library(&tx, &library.to_string())?;
         tx.commit()
     })
-}
-
-/// Rekey published names without reading, copying or hashing their bytes.
-/// The library retains its migration marker until this transaction succeeds.
-pub fn migrate_book_ids(namespace: &str, ids: &[(BookId, BookId)]) -> Result<(), StorageError> {
-    let retired = with_index(|index| {
-        let tx = index.unchecked_transaction()?;
-        let mut retired = Vec::new();
-        for &(old, new) in ids {
-            for kind in ["book", "thumbnail"] {
-                let prefix = format!("{namespace}/{kind}/{old}");
-                let names = tx
-                    .prepare("SELECT name,physical_name,byte_length FROM asset_file WHERE name=?1 OR (name>=?2 AND name<?3)")?
-                    .query_map(rusqlite::params![prefix, format!("{prefix}."), format!("{prefix}/")], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (name, physical, length) in names {
-                    let destination = format!("{namespace}/{kind}/{new}{}", &name[prefix.len()..]);
-                    tx.execute("INSERT OR IGNORE INTO asset_file(name,physical_name,byte_length) VALUES(?1,?2,?3)", rusqlite::params![destination, physical, length])?;
-                    tx.execute("DELETE FROM asset_file WHERE name=?1", [&name])?;
-                    if kind == "book" {
-                        tx.execute("UPDATE asset_revision SET content_hash=?2 WHERE physical_name=?1 AND content_hash=?3", rusqlite::params![physical, new, old])?;
-                    }
-                    let referenced: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM asset_file WHERE physical_name=?1)", [&physical], |row| row.get(0))?;
-                    if !referenced {
-                        retired.push(physical);
-                    }
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(retired)
-    })?;
-    for physical in retired {
-        retire(physical);
-    }
-    Ok(())
 }

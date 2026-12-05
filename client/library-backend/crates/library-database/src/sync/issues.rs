@@ -1,9 +1,22 @@
 //! Durable diagnostics tied to an exact publication, rather than a whole pass.
 use crate::query_methods::{blob_column, query_rows};
 use crate::sync::{MutationIssuesSql, storage_i64};
-use crate::sync_status::{SyncIssueDetail, SyncIssueSummary};
 use crate::{Database, DatabaseError};
 use sync_common::MutationIssue;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncIssueSummary {
+    pub retryable: u64,
+    pub rejected: u64,
+    pub untransmittable: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncIssueDetail {
+    pub kind: String,
+    pub item_name: Option<String>,
+    pub issue: MutationIssue,
+}
 
 impl Database {
     /// Capture issues before acknowledging submissions. An obsolete response
@@ -20,7 +33,7 @@ impl Database {
                     MutationIssue::Rejected(rejection) => (rejection.publisher_seq, 1),
                     MutationIssue::Untransmittable(sequence) => (*sequence, 2),
                 };
-                Ok((storage_i64(sequence.get(), "issue publication sequence")?, class, sync_common::wire::encode(issue).map_err(DatabaseError::operation)?))
+                Ok((storage_i64(sequence.get(), "issue publication sequence")?, class, sync_common::wire::encode(issue)?))
             })
             .collect::<Result<Vec<_>, DatabaseError>>()?;
         self.write(|tx| {
@@ -32,11 +45,11 @@ impl Database {
     }
 
     pub fn sync_issue_summary(&self) -> Result<SyncIssueSummary, DatabaseError> {
-        let (retryable, rejected, untransmittable): (i64, i64, i64) = self.connection.sync_issue_summary(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(DatabaseError::operation)?;
+        let (retryable, rejected, untransmittable): (i64, i64, i64) = self.connection.sync_issue_summary(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(SyncIssueSummary {
-            retryable: u64::try_from(retryable).map_err(DatabaseError::operation)?,
-            rejected: u64::try_from(rejected).map_err(DatabaseError::operation)?,
-            untransmittable: u64::try_from(untransmittable).map_err(DatabaseError::operation)?,
+            retryable: u64::try_from(retryable)?,
+            rejected: u64::try_from(rejected)?,
+            untransmittable: u64::try_from(untransmittable)?,
         })
     }
 
@@ -49,11 +62,4 @@ impl Database {
             },
         )?)
     }
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn sync_record_mutation_issues(issues: &[MutationIssue]) -> ();
-    arguments (Vec<MutationIssue>,) = (issues.to_vec(),);
-    execute database, arguments => database.sync_record_mutation_issues(&arguments.0);
 }

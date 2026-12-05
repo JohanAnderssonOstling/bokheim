@@ -8,7 +8,7 @@ ON CONFLICT(singleton) DO UPDATE SET replica_id = excluded.replica_id;
 -- name: owner_set_server_library_created!
 -- param: value: &str
 INSERT INTO sync_metadata(singleton, server_library_created) VALUES (1, :value)
-ON CONFLICT(singleton) DO UPDATE SET server_library_created = excluded.server_library_created;
+ON CONFLICT(singleton) DO UPDATE SET server_library_created = excluded.server_library_created WHERE server_library_created IS NOT excluded.server_library_created;
 
 -- name: owner_sync_initialized ->
 SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'sync_metadata' AND type = 'table');
@@ -49,9 +49,6 @@ WHERE upload_id IS NULL;
 -- Every queued upload gets a new id, past any stored one, so it is prepared again.
 UPDATE book_transfer SET upload_id = upload_id + (SELECT sequence FROM upload_clock WHERE singleton=1)
 WHERE upload_id IS NOT NULL;
-
--- name: owner_needs_scan ->
-SELECT EXISTS(SELECT 1 FROM library_local_state WHERE singleton=1 AND scan_state IN ('pending','failed'));
 
 -- name: taxonomy_attached?
 SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='curated');

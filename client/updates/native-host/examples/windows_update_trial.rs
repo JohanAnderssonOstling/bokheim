@@ -12,11 +12,18 @@ fn main() {
 #[cfg(windows)]
 mod fixture {
     use fs2::FileExt;
-    use linux_update_host::{now, prepare_candidate, windows::{WindowsHost, WindowsStartup}, windows_process};
+    use native_update_host::{
+        now, prepare_candidate,
+        windows::{WindowsHost, WindowsStartup},
+        windows_process,
+    };
     use ring::{digest::{digest, SHA256}, signature::{Ed25519KeyPair, KeyPair}};
     use std::{fs::{self, File, OpenOptions}, io::{Cursor, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
     use subject_projection::runtime_format::DOWNLOAD_FORMATS;
-    use update_client::{ApplicationRelease, Artifact, DiscoveryConfig, Manifest, SignedManifest, SIGNATURE_CONTEXT, coordinator::{ArtifactKind, Phase}};
+    use update_client::{
+        coordinator::{ArtifactKind, Phase},
+        ApplicationRelease, Artifact, DiscoveryConfig, Manifest, SignedManifest, SIGNATURE_CONTEXT,
+    };
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }

@@ -18,7 +18,7 @@ create table if not exists book(
     -- local PDF annotation writes retain this identity and format. NULL only on a row that has never been observed on any
     -- device's disk.
     format          INTEGER,
-    read_pos        TEXT                DEFAULT NULL,
+    read_pos        BLOB                DEFAULT NULL,
     read_progress   REAL                DEFAULT 0,
     -- When the reading position last changed, on any device' || ':' || ' the time of its
     -- synchronized register. NULL for a book never opened.
@@ -138,11 +138,6 @@ create table if not exists sync_state_version(
     body BLOB,
     book_key BLOB,
     primary key(state_kind, state_key, state_subkey)
-);
-
-CREATE TABLE IF NOT EXISTS sync_projection_dirty(
-    state_kind TEXT NOT NULL, state_key BLOB NOT NULL, state_subkey TEXT NOT NULL,
-    PRIMARY KEY(state_kind,state_key,state_subkey)
 );
 
 -- Replica metadata lives in one singleton row with one explicit column per

@@ -5,12 +5,12 @@ use ui_text::text;
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-use app::{AppClient, BackendError};
-use operation_failure::OperationError;
+use app::{AppClient, StartupError, host::web::StorageInitError};
 use application_shell::ApplicationRoot;
-use browser_ui::{AppServices, AppStartup, NavigationSession};
+use browser_ui::{AppServices, NavigationSession};
 use gpui::{App, AppContext, Bounds, SharedString, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
+use operation_failure::OperationError;
 use wasm_bindgen::{JsCast, JsValue};
 
 mod browser_back;
@@ -30,34 +30,34 @@ pub fn start() {
     gpui_platform::web_init();
     let application = gpui_platform::application().with_assets(ui_components::Assets::default());
     wasm_bindgen_futures::spawn_local(async move {
-        let (backend, state) = match connect_backend().await {
+        let (backend, startup) = match connect_backend().await {
             Ok(initialized) => initialized,
             Err(error) => {
                 log::error!("failed to start SQLite web backend: {error}");
-                notify_startup("__BOKHEIM_STARTUP_FAILED__", &OperationError::from_classified(&error).into_js());
+                notify_startup_failure(&error);
                 return;
             }
         };
-        let startup = AppStartup {
-            default_library_root: state.default_library_root,
-            dictionary_storage_root: state.dictionary_storage_root,
-            preference_storage_root: state.preference_storage_root,
-            libraries: state.libraries,
-            browsing_preferences: state.browsing_preferences,
-            account_status: state.account_status,
-        };
         let mut preferences = reader_preferences::load();
-        preferences.apply_synchronized(&state.reader_preferences);
+        preferences.apply_synchronized(&startup.reader_preferences);
         let handle = application.run_embedded(move |cx| match open_bokheim(backend, startup, preferences, cx) {
             Ok(()) => notify_startup("__BOKHEIM_STARTUP_READY__", &JsValue::UNDEFINED),
             Err(error) => {
                 log::error!("failed to open the Bokheim browser window: {error}");
-                notify_startup("__BOKHEIM_STARTUP_FAILED__", &OperationError::from_classified(&error).into_js());
+                notify_startup_failure(&error);
                 cx.quit();
             }
         });
         APPLICATION.with(|application| assert!(application.set(handle).is_ok(), "web application already initialized"));
     });
+}
+
+fn notify_startup_failure(error: &StartupError) {
+    let detail = OperationError::from_classified(error).into_js();
+    if std::iter::successors(Some(error.as_ref() as &(dyn std::error::Error + 'static)), |error| error.source()).any(|cause| matches!(cause.downcast_ref::<StorageInitError>(), Some(StorageInitError::Busy(_)))) {
+        let _ = js_sys::Reflect::set(&detail, &"storageBusy".into(), &JsValue::TRUE);
+    }
+    notify_startup("__BOKHEIM_STARTUP_FAILED__", &detail);
 }
 
 fn notify_startup(name: &str, detail: &JsValue) {
@@ -68,14 +68,13 @@ fn notify_startup(name: &str, detail: &JsValue) {
     }
 }
 
-async fn connect_backend() -> Result<(AppClient, app::AppStartupState), BackendError> {
+async fn connect_backend() -> Result<(AppClient, app::AppStartupState), StartupError> {
     let asset_base = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("__BOKHEIM_ASSET_BASE__")).ok().and_then(|value| value.as_string()).unwrap_or_else(|| "./pkg".to_owned());
     AppClient::connect_web(&asset_base).await
 }
 
-fn open_bokheim(backend: AppClient, startup: AppStartup, reader_preferences: reader_ui::ReaderPreferences, cx: &mut App) -> Result<(), BackendError> {
+fn open_bokheim(backend: AppClient, startup: app::AppStartupState, reader_preferences: reader_ui::ReaderPreferences, cx: &mut App) -> Result<(), StartupError> {
     gpui_component::init(cx);
-    ui_components::init_page_scrolling(cx);
     browser_ui::bind_keys(cx);
     reader_ui::bind_keys(cx);
     let reader_preferences_store = backend.preferences.clone();
@@ -104,8 +103,7 @@ fn open_bokheim(backend: AppClient, startup: AppStartup, reader_preferences: rea
             browser_back::install(window, cx);
             cx.new(|cx| Root::new(application, window, cx))
         },
-    )
-    .map_err(BackendError::operation)?;
+    )?;
     cx.activate(true);
     Ok(())
 }
@@ -116,8 +114,8 @@ const NAVIGATION_STORAGE_KEY: &str = "bokheim.navigation.v1";
 
 fn load_navigation_session() -> NavigationSession {
     let load = || -> Result<Option<NavigationSession>, OperationError> {
-        let storage = web_sys::window().ok_or("browser window is unavailable")?.local_storage().map_err(OperationError::from)?.ok_or("local storage is unavailable")?;
-        storage.get_item(NAVIGATION_STORAGE_KEY).map_err(OperationError::from)?.map(|value| serde_json::from_str(&value).map_err(OperationError::operation)).transpose()
+        let storage = web_sys::window().ok_or("browser window is unavailable")?.local_storage()?.ok_or("local storage is unavailable")?;
+        storage.get_item(NAVIGATION_STORAGE_KEY)?.map(|value| serde_json::from_str(&value).map_err(OperationError::operation)).transpose()
     };
     match load() {
         Ok(session) => session.unwrap_or_default(),
@@ -130,7 +128,7 @@ fn load_navigation_session() -> NavigationSession {
 
 fn save_navigation_session(session: NavigationSession, _: &mut App) {
     let save = || -> Result<(), OperationError> {
-        let storage = web_sys::window().ok_or("browser window is unavailable")?.local_storage().map_err(OperationError::from)?.ok_or("local storage is unavailable")?;
+        let storage = web_sys::window().ok_or("browser window is unavailable")?.local_storage()?.ok_or("local storage is unavailable")?;
         let value = serde_json::to_string(&session).map_err(OperationError::operation)?;
         storage.set_item(NAVIGATION_STORAGE_KEY, &value).map_err(OperationError::from)
     };

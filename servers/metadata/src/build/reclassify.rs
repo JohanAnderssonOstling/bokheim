@@ -18,7 +18,7 @@ fn lcc(m: &RichWorkMetadataMatch) -> Vec<Classification> {
 }
 
 /// Reclassification requires the recorded immutable inputs and current recipe.
-/// Only work LCC and dependent search/queue entries are changed, together with
+/// Only work LCC and dependent search entries are changed, together with
 /// pending provider/demand evidence. Readers must use ordinary SQLite reads.
 pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Option<&Path>, descriptions: Option<&Path>, answers: &Path) -> Result<BuildReport, MetadataError> {
     let started = Instant::now();
@@ -29,7 +29,7 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
     let out = Connection::open_with_flags(answers, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
     out.busy_timeout(Duration::from_secs(30)).map_err(error)?;
     if crate::snapshot::is_update(&out)? {
-        return Err(MetadataError("in-place reclassification requires a full answer database, not an overlay".into()));
+        return Err(MetadataError::from("in-place reclassification requires a full answer database, not an overlay"));
     }
     for input in [Some(snapshot), providers, demand, descriptions].into_iter().flatten() {
         crate::snapshot::require_separate(&out, input, "reclassification input")?;
@@ -37,11 +37,11 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
     out.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-65536; BEGIN IMMEDIATE;").map_err(error)?;
     let (version, date): (i64, String) = out.query_row("SELECT schema_version,dump_date FROM snapshot WHERE singleton=1", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(error)?;
     if version != schema::ANSWER_VERSION || date != resolver.state.snapshot.dump_date {
-        return Err(MetadataError("reclassification requires the same answer schema and imported dump date".into()));
+        return Err(MetadataError::from("reclassification requires the same answer schema and imported dump date"));
     }
     let (recipe, identity, count, bytes) = state(&out)?;
     if recipe != RECIPE_VERSION || serde_json::from_str::<InputIdentity>(&identity).map_err(error)? != inputs {
-        return Err(MetadataError("reclassification requires current classification rules and unchanged immutable inputs".into()));
+        return Err(MetadataError::from("reclassification requires current classification rules and unchanged immutable inputs"));
     }
     let (mut count, mut bytes) = (u64::try_from(count).map_err(error)?, u64::try_from(bytes).map_err(error)?);
     let provider = providers.map(read_connection).transpose()?;
@@ -62,7 +62,7 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
         let mut visited = 0_u64;
         // Visit the ISBN index in edition order: edition/classification page
         // reads stay ordered instead of probing millions of singleton works.
-        let mut uri = reqwest::Url::from_file_path(snapshot.canonicalize().map_err(error)?).map_err(|_| MetadataError("invalid reclassification source path".into()))?;
+        let mut uri = reqwest::Url::from_file_path(snapshot.canonicalize().map_err(error)?).map_err(|_| MetadataError::from("invalid reclassification source path"))?;
         uri.set_query(Some("mode=ro"));
         out.execute("ATTACH DATABASE ?1 AS classification_source", [uri.as_str()]).map_err(error)?;
         tracing::info!("selecting work-classification owners with unclassified ISBN editions");
@@ -131,7 +131,7 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
                     let mut stored: schema::StoredAnswer = serde_json::from_slice(&json).map_err(error)?;
                     // Preserve ambiguity, identities and every rich field.
                     if stored.result.matches.len() != fresh.matches.len() || stored.result.matches.iter().zip(&fresh.matches).any(|(a, b)| a.open_library_work_id != b.open_library_work_id || a.exact_edition_ids != b.exact_edition_ids) {
-                        return Err(MetadataError(format!("cached identity differs from the supplied core for ISBN {isbn}; reclassification was rolled back")));
+                        return Err(MetadataError::from(format!("cached identity differs from the supplied core for ISBN {isbn}; reclassification was rolled back")));
                     }
                     let mut different = false;
                     for (cached, new) in stored.result.matches.iter_mut().zip(fresh.matches) {
@@ -172,11 +172,11 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
                 if rebuild.contains(edition) {
                     continue;
                 }
-                let codes = selected.get(work).cloned().unwrap_or_default().into_iter().map(|(scheme, notation)| Classification { scheme, notation, source: ClassificationSource::Work, evidence: vec![] }).collect::<Vec<_>>();
+                let codes = selected.get(work).cloned().unwrap_or_default().into_iter().map(|(scheme, notation)| Classification { scheme, notation, source: EvidenceScope::Work, evidence: vec![] }).collect::<Vec<_>>();
                 let existing: Option<Vec<u8>> = out.query_row("SELECT classifications FROM edition_candidate WHERE edition_id=?1", [edition], |r| r.get(0)).optional().map_err(error)?;
                 let existing: Vec<Classification> = existing.map(|json| serde_json::from_slice(&json)).transpose().map_err(error)?.unwrap_or_default();
                 // Empty work codes can leave an exact authority/ISBN fallback.
-                let replace = if codes.is_empty() { existing.iter().any(|c| c.scheme == ClassificationScheme::LibraryOfCongress && c.source == ClassificationSource::Work) } else { codes != existing };
+                let replace = if codes.is_empty() { existing.iter().any(|c| c.scheme == ClassificationScheme::LibraryOfCongress && c.source == EvidenceScope::Work) } else { codes != existing };
                 if replace {
                     out.execute("INSERT OR IGNORE INTO changed_work VALUES(?1)", [work]).map_err(error)?;
                     if !existing.is_empty() && codes.iter().any(|c| classification_consensus_notation(c.scheme, &c.notation).is_some()) {
@@ -219,8 +219,8 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
                         Ok((r.get(0)?, r.get(1)?))
                     })
                     .map_err(error)?;
-                // A surviving answer or candidate already closes the queue.
-                // Recount when evidence was removed or the work may reopen.
+                // A surviving classification keeps the work summary valid.
+                // Recount when evidence was removed or classification is absent.
                 if removed || !classified {
                     recount.insert(work);
                 }
@@ -228,8 +228,6 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
             if !recount.is_empty() {
                 refresh_work_state(&source, &out, &recount)?;
             }
-            let sql = format!("DELETE FROM wanted WHERE work_id IN ({}) AND (work_id IN (SELECT work_id FROM answer_work_lcc) OR EXISTS(SELECT 1 FROM edition_candidate c WHERE c.work_id=wanted.work_id))", sql_placeholders(works.len()));
-            out.execute(&sql, params_from_iter(&works)).map_err(error)?;
         }
         drop(rows);
         drop(q);
@@ -258,7 +256,6 @@ pub fn reclassify_answers(snapshot: &Path, providers: Option<&Path>, demand: Opt
             write_seconds: 0.0,
             edition_index_seconds: 0.0,
             authority_index_seconds: 0.0,
-            queue_seconds: 0.0,
         })
     })();
     if result.is_err() {
@@ -283,7 +280,7 @@ fn refresh_inputs(
     }
     let (refresh, editions, works) = incremental::affected(source, &metadata)?;
     if changes.len() > 100_000 || refresh.len() > 100_000 {
-        return Err(MetadataError("pending provider/demand changes exceed the update limit; reclassification was rolled back".into()));
+        return Err(MetadataError::from("pending provider/demand changes exceed the update limit; reclassification was rolled back"));
     }
     let mut resolved = 0;
     let mut removed = 0;
@@ -300,11 +297,10 @@ fn refresh_inputs(
                 removed += 1;
             }
             if incremental::included(source, provider, demand, isbn)? {
-                let requests = demand.map(|c| c.query_row("SELECT requests FROM demand WHERE isbn13=?1", [isbn], |r| r.get::<_, i64>(0)).optional().map_err(error)).transpose()?.flatten().unwrap_or(0);
-                rows.push((isbn, requests));
+                rows.push(isbn);
             }
         }
-        let mut response = resolver.enrich_build_batch_cached(rows.iter().map(|(isbn, _)| format!("{isbn:013}")).collect(), cache)?;
+        let mut response = resolver.enrich_build_batch_cached(rows.iter().map(|isbn| format!("{isbn:013}")).collect(), cache)?;
         if let Some(c) = provider {
             providers::apply_many(c, &mut response)?;
         }
@@ -323,11 +319,6 @@ fn refresh_inputs(
         out.execute("INSERT OR IGNORE INTO changed_work VALUES(?1)", [work]).map_err(error)?;
     }
     incremental::sync_inputs(out, provider, demand, &changes)?;
-    for &isbn in &demand_updates {
-        let requests = out.query_row("SELECT requests FROM answer_demand WHERE isbn13=?1", [isbn], |r| r.get::<_, i64>(0)).optional().map_err(error)?.unwrap_or(0);
-        let rank = if requests > 0 { (-1_000_000_000_000_i64).saturating_sub(requests) } else { 0 };
-        out.execute("UPDATE wanted SET rank=?1 WHERE isbn13=?2", params![rank, isbn]).map_err(error)?;
-    }
     Ok((resolved, removed))
 }
 
@@ -348,11 +339,6 @@ fn refresh_work_state(source: &Connection, out: &Connection, works: &BTreeSet<i6
             for work in classified_works(&stored.result) {
                 out.execute("INSERT OR IGNORE INTO answer_work_lcc VALUES(?1)", [work]).map_err(error)?;
             }
-        } else {
-            let work = stored.result.matches.first().filter(|_| stored.result.matches.len() == 1).and_then(|m| m.open_library_work_id.as_deref()).and_then(|id| open_library_id(id, 'W'));
-            let requests = out.query_row("SELECT requests FROM answer_demand WHERE isbn13=?1", [isbn], |r| r.get::<_, i64>(0)).optional().map_err(error)?.unwrap_or(0);
-            let rank = if requests > 0 { (-1_000_000_000_000_i64).saturating_sub(requests) } else { 0 };
-            out.execute("INSERT OR IGNORE INTO wanted VALUES(?1,?2,?3)", params![isbn, rank, work]).map_err(error)?;
         }
     }
     Ok(())

@@ -3,6 +3,7 @@
 create table if not exists annotation(
     id              TEXT primary key,
     book_row_id         INTEGER not null references book(row_id) on delete cascade,
+    is_bookmark     INTEGER NOT NULL CHECK(is_bookmark IN (0,1)),
     toc_ordinal     INTEGER,
     progress        REAL,
     body            BLOB not null,
@@ -11,9 +12,7 @@ create table if not exists annotation(
     check(toc_ordinal IS NULL OR toc_ordinal >= 0)
 );
 
--- A small derived index of shared rules; ordinary annotations have no row.
+-- Only library-wide notes need cross-book lookup.
 create table if not exists annotation_recurrence(
-    annotation_id TEXT primary key references annotation(id) on delete cascade,
-    scope INTEGER not null check(scope between 1 and 3)
+    annotation_id TEXT primary key references annotation(id) on delete cascade
 );
-create index if not exists idx_annotation_recurrence_scope on annotation_recurrence(scope);

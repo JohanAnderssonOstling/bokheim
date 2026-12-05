@@ -1,13 +1,11 @@
 //! The reader's HTML-engine adapter for renderer-independent book content.
 
 use book_content::{Book, BookFormat as BookSourceFormat, ReadingBook};
-use book_model::{AnnotationAnchor, BookTocEntry, PUBLICATION_CFI_PREFIX};
+use book_model::{AnnotationAnchor, BookTocEntry, EpubCfi, EpubCfiScope, BookLocation};
 use futures_lite::future::block_on;
 use html::resources::ImageLoader;
 use html::resources::ResourceMetadata;
 use html::resources::ResourceProvider;
-use html::search::SearchIndex;
-use html_dom as dom_values;
 use html_dom::ImageSource;
 use html_resources::ImageLoadCompletion;
 use html_resources::ImageResourceContext;
@@ -23,7 +21,6 @@ use std::sync::Arc;
 pub struct BookSource {
     pub provider: Arc<dyn ResourceProvider>,
     pub cfi: PublicationCfi,
-    pub publication_cfi_bases: Option<Vec<Option<String>>>,
     source: Source,
 }
 
@@ -32,61 +29,57 @@ enum Source {
     Document { documents: Vec<String>, languages: Vec<String>, toc: Vec<BookTocEntry>, weights: Vec<u64> },
 }
 
-struct Provider {
-    content: Arc<ReadingBook>,
-    language: Option<String>,
-}
+struct Provider(Arc<ReadingBook>);
 
 impl ResourceProvider for Provider {
     fn read_bytes(&self, uri: &str) -> io::Result<Vec<u8>> {
-        self.content.resources.read_bytes(uri)
+        self.0.text.resources.read_bytes(uri)
     }
     fn read_bytes_async<'a>(&'a self, uri: &'a str) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + 'a>> {
-        Box::pin(self.content.read_resource(uri.to_owned()))
+        Box::pin(self.0.read_resource(uri.to_owned()))
     }
     fn metadata(&self, uri: &str) -> io::Result<ResourceMetadata> {
-        Ok(ResourceMetadata { media_type: self.content.resources.media_type(uri)?, charset: None })
+        Ok(ResourceMetadata { media_type: self.0.text.resources.media_type(uri)?, charset: None })
     }
 
     fn primary_language(&self) -> Option<String> {
-        self.language.clone()
+        self.0.languages().iter().map(|language| language.trim()).find(|language| !language.is_empty()).map(str::to_owned)
     }
     fn exists(&self, uri: &str) -> bool {
-        self.content.resources.exists(uri)
+        self.0.text.resources.exists(uri)
     }
     fn resolve(&self, base: &str, href: &str) -> String {
-        self.content.resources.resolve(base, href)
+        self.0.text.resources.resolve(base, href)
     }
     fn list_html_candidates(&self, _root: &str) -> io::Result<Vec<String>> {
-        Ok(self.content.document_uris().to_vec())
+        Ok(self.0.document_uris().to_vec())
     }
 }
 
 type ImageTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-struct BookImageContext(Arc<dyn ResourceProvider>);
-
-impl ImageResourceContext for BookImageContext {
-    fn resolve(&self, base: &str, href: &str) -> String {
-        self.0.resolve(base, href)
-    }
-
-    fn metadata(&self, uri: &str) -> io::Result<ResourceMetadata> {
-        self.0.metadata(uri)
-    }
-}
-
+#[derive(Clone)]
 struct BookImageLoader {
     provider: Arc<dyn ResourceProvider>,
     spawn: Arc<dyn Fn(ImageTask) + Send + Sync>,
 }
+
+impl ImageResourceContext for BookImageLoader {
+    fn resolve(&self, base: &str, href: &str) -> String {
+        self.provider.resolve(base, href)
+    }
+
+    fn metadata(&self, uri: &str) -> io::Result<ResourceMetadata> {
+        self.provider.metadata(uri)
+    }
+}
+
 impl ImageLoader for BookImageLoader {
     fn load(&self, source: ImageSource, complete: ImageLoadCompletion) {
-        let provider = self.provider.clone();
+        let loader = self.clone();
         (self.spawn)(Box::pin(async move {
-            let context = BookImageContext(provider.clone());
-            let bytes = load_image_bytes_async(&context, &source, |uri| {
-                let provider = provider.clone();
+            let bytes = load_image_bytes_async(&loader, &source, |uri| {
+                let provider = loader.provider.clone();
                 async move { provider.read_bytes_async(&uri).await }
             })
             .await;
@@ -101,16 +94,14 @@ impl BookSource {
     }
 
     pub fn from_shared(content: Arc<ReadingBook>) -> Self {
-        let publication_cfi_bases = content.publication_cfi_bases();
-        let cfi = PublicationCfi::new(publication_cfi_bases.clone());
-        let language = content.languages().into_iter().map(|language| language.trim().to_owned()).find(|language| !language.is_empty());
-        Self { source: Source::Book(content.clone()), provider: Arc::new(Provider { content, language }), cfi, publication_cfi_bases }
+        let cfi = PublicationCfi::new(content.publication_cfi_bases());
+        Self { source: Source::Book(content.clone()), provider: Arc::new(Provider(content)), cfi }
     }
 
     /// A standalone document shares the reader without library persistence.
     pub fn from_document(provider: Arc<dyn ResourceProvider>, uri: String, toc: Vec<BookTocEntry>, weight: u64) -> Self {
         let languages = provider.primary_language().into_iter().collect();
-        Self { provider, cfi: PublicationCfi::new(None), publication_cfi_bases: None, source: Source::Document { documents: vec![uri], languages, toc, weights: vec![weight] } }
+        Self { provider, cfi: PublicationCfi::new(None), source: Source::Document { documents: vec![uri], languages, toc, weights: vec![weight] } }
     }
 
     pub fn is_transient(&self) -> bool {
@@ -118,17 +109,18 @@ impl BookSource {
     }
 
     /// Decode the stored publication address for an EPUB reading position.
-    pub fn restore_cfi(&self, stored: &str) -> Option<String> {
-        if !self.cfi.is_epub() {
-            return Some(stored.to_owned());
+    pub fn resolve_cfi(&self, stored: &BookLocation) -> Option<String> {
+        let BookLocation::Epub(cfi) = stored else { return None };
+        if self.cfi.is_epub() {
+            if cfi.scope() != EpubCfiScope::Publication { return None; }
+            self.cfi.document_index(cfi.as_str())?;
         }
-        let cfi = stored.strip_prefix(PUBLICATION_CFI_PREFIX)?;
-        self.cfi.document_index(cfi)?;
-        Some(cfi.to_owned())
+        Some(cfi.as_str().to_owned())
     }
 
-    pub fn store_cfi(&self, cfi: String) -> String {
-        if self.cfi.is_epub() { format!("{PUBLICATION_CFI_PREFIX}{cfi}") } else { cfi }
+    pub fn location_for_cfi(&self, cfi: String) -> BookLocation {
+        let scope = if self.cfi.is_epub() { EpubCfiScope::Publication } else { EpubCfiScope::Document };
+        BookLocation::Epub(EpubCfi::new(cfi, scope))
     }
 
     pub fn text_search_cfi(&self, target: &book_model::BookTextTarget) -> Option<String> {
@@ -150,10 +142,16 @@ impl BookSource {
         }
         anchor.epub_cfi_value().map(str::to_owned)
     }
-    pub fn languages(&self) -> Vec<String> {
+    pub fn publication_cfi_bases(&self) -> Option<Vec<Option<String>>> {
+        match &self.source {
+            Source::Book(content) => content.publication_cfi_bases(),
+            Source::Document { .. } => None,
+        }
+    }
+    pub fn languages(&self) -> &[String] {
         match &self.source {
             Source::Book(content) => content.languages(),
-            Source::Document { languages, .. } => languages.clone(),
+            Source::Document { languages, .. } => languages,
         }
     }
     pub fn document_uris(&self) -> &[String] {
@@ -164,13 +162,13 @@ impl BookSource {
     }
     pub fn toc(&self) -> &[BookTocEntry] {
         match &self.source {
-            Source::Book(content) => &content.toc,
+            Source::Book(content) => &content.text.toc,
             Source::Document { toc, .. } => toc,
         }
     }
     pub fn document_weights(&self) -> &[u64] {
         match &self.source {
-            Source::Book(content) => &content.document_weights,
+            Source::Book(content) => &content.text.document_weights,
             Source::Document { weights, .. } => weights,
         }
     }
@@ -186,9 +184,12 @@ impl BookSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use html::resources::{ImageService, InlineJobSpawner};
+    use html_dom as dom_values;
     use html_pipeline::{DocumentFactory, ResourceContext};
     use html_resources::ImagePipeline;
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
     use std::collections::HashSet;
     use std::io::{Cursor, Write};
     use std::time::{Duration, Instant};
@@ -336,5 +337,33 @@ mod tests {
                 assert_eq!(provider.read_string(name).unwrap(), cover, "recovery must preserve publication bytes");
             }
         }
+    }
+    #[test]
+    fn fb2_adapter_loads_embedded_images_through_the_html_pipeline() {
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 3, Rgb([20, 100, 180]))).write_to(&mut png, ImageFormat::Png).unwrap();
+        let xml = format!(
+            r##"<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><book-title>Test book</book-title></title-info></description><body><section><title><p>Chapter</p></title><p>Reading text.</p><image l:href="#picture"/></section></body><binary id="picture" content-type="image/png">{}</binary></FictionBook>"##,
+            STANDARD.encode(png.into_inner())
+        );
+        let book = BookSource::from_reader(BookSourceFormat::Fb2, Cursor::new(xml.into_bytes())).unwrap();
+        let uri = &book.document_uris()[0];
+        let source = String::from_utf8(book.provider.read_bytes(uri).unwrap()).unwrap();
+        let mut factory = DocumentFactory::new();
+        let document = factory.with_resources(ResourceContext::new(book.provider.as_ref(), uri)).parse_to_dom(&source);
+        assert_eq!(document.images().len(), 1);
+        let loader = book.image_loader(|task| {
+            std::thread::spawn(move || block_on(task));
+        });
+        let service = ImageService::with_loader(loader, Arc::new(InlineJobSpawner), ImageService::DEFAULT_BYTE_BUDGET);
+        let mut pipeline = ImagePipeline::with_service(service);
+        let image = dom_values::image_id_new(0);
+        pipeline.ensure_window(document.images(), &HashSet::from([image]));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while image_resources::decoded_images_get(pipeline.decoded_images(), image).is_none() && Instant::now() < deadline {
+            pipeline.poll(document.images());
+            std::thread::yield_now();
+        }
+        assert_eq!(image_resources::decoded_image_dimensions(&image_resources::decoded_images_get(pipeline.decoded_images(), image).expect("FB2 image must load through the real HTML resource pipeline")), (2, 3));
     }
 }

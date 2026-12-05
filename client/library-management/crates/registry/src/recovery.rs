@@ -1,12 +1,12 @@
 //! Recover folder identity before reopening device-owned library resources.
 
 use super::{LibraryEntry, LocalRegistry, RegistryResult, platform};
+use account_contract::LibraryId;
 #[cfg(not(target_arch = "wasm32"))]
 use client_platform_runtime::filesystem as fs;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use sync_common::LibraryId;
 
 pub enum LibraryRootRecovery {
     Unchanged(LibraryEntry),

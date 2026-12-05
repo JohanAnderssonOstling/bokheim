@@ -6,11 +6,11 @@ use operation_failure::OperationError;
 const STORAGE_KEY: &str = "bokheim.reader-preferences.v1";
 
 fn storage() -> Result<web_sys::Storage, OperationError> {
-    web_sys::window().ok_or("browser window is unavailable")?.local_storage().map_err(OperationError::from)?.ok_or_else(|| "local storage is unavailable".into())
+    web_sys::window().ok_or("browser window is unavailable")?.local_storage()?.ok_or_else(|| "local storage is unavailable".into())
 }
 
 pub(super) fn load() -> ReaderPreferences {
-    let load = || -> Result<Option<ReaderPreferences>, OperationError> { storage()?.get_item(STORAGE_KEY).map_err(OperationError::from)?.map(|value| serde_json::from_str(&value).map_err(OperationError::operation)).transpose() };
+    let load = || -> Result<Option<ReaderPreferences>, OperationError> { storage()?.get_item(STORAGE_KEY)?.map(|value| serde_json::from_str(&value).map_err(OperationError::operation)).transpose() };
     match load() {
         Ok(preferences) => preferences.unwrap_or_default(),
         Err(error) => {

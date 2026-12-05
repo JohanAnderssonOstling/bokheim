@@ -7,6 +7,7 @@ mod loading;
 mod state;
 mod table;
 
+pub use crate::actions::{Cancel, SelectDown, SelectPageDown, SelectPageUp, SelectUp};
 pub use column::*;
 pub use data_table::*;
 pub use delegate::*;

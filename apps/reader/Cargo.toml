@@ -8,17 +8,20 @@ default = ["native-audio", "image-zoom"]
 image-zoom = ["ui-components/canvas"]
 native-audio = ["audiobook-player/native-rodio"]
 native-tts = ["dep:reader-speech"]
-kobo = ["mobile", "dep:kobo-device", "library-backend/kobo", "audiobook-player/kobo", "ui-components/kobo", "gpui-image-eviction/kobo"]
+kobo = ["mobile", "annotation-editor/kobo", "audiobook-player/kobo", "ui-components/kobo", "gpui-image-eviction/kobo"]
 mobile = ["ui-components/mobile"]
 packaged-pdfium = ["pdf-reader-core/packaged-pdfium"]
 
 [dependencies]
+operation-failure = { path = "../../client/operation-failure" }
+annotation-editor = { path = "../../client/annotation-editor" }
+reader-types = { path = "../../client/reader-types" }
+html-pipeline-tools = { path = "crates/html", default-features = false }
 annotation-format = { path = "../../client/annotation-format" }
-ui-html-components = { path = "../../client/ui/html-components" }
+ui-html-components = { path = "../ui/html-components" }
 html-parse = { package = "skrift-parse", path = "../../../HtmlEngine/crates/02-html-parse" }
 html-resources = { package = "skrift-resources", path = "../../../HtmlEngine/crates/html-resources" }
 html-style-model = { package = "skrift-style-model", path = "../../../HtmlEngine/crates/html-style-model" }
-html-style = { package = "skrift-style", path = "../../../HtmlEngine/crates/03-html-style" }
 html-dom = { package = "skrift-dom", path = "../../../HtmlEngine/crates/html-dom" }
 html-pipeline = { package = "skrift-pipeline", path = "../../../HtmlEngine/crates/html-pipeline" }
 language-tags = { version = "0.3.2", features = ["serde"] }
@@ -31,16 +34,13 @@ futures-lite = "2"
 library-backend = { path = "../../client/library-backend" }
 content-address = { path = "../../shared/content-address" }
 app-preferences = { path = "../../client/preferences" }
-client-protocol = { path = "../../client/client-protocol" }
 async-channel = "2"
 ui-components = { path = "../components", default-features = false }
 audiobook-player = { path = "../audiobook-player", default-features = false }
 gpui.workspace = true
 gpui-component.workspace = true
-kobo-device = { path = "../kobo-device", optional = true }
 skrift-column-paginator.workspace = true
 html-view-gpui = { path = "../../../HtmlViewCore/adapters/html-view-gpui" }
-html-gpui.workspace = true
 html.workspace = true
 book-content = { path = "../../client/book-content" }
 library-model = { path = "../../client/library-model" }
@@ -59,12 +59,12 @@ image = { workspace = true, features = ["bmp", "gif", "jpeg", "png", "webp", "ti
 gpui-image-eviction = { path = "../../../HtmlEngine/adapters/gpui-image-eviction" }
 
 [dev-dependencies]
+html-gpui.workspace = true
 tempfile = "3"
 app = { path = "../../client/app", default-features = false }
 dictionary = { path = "../../client/dictionaries/core", features = ["store"] }
 html-engine-model = { package = "skrift-engine-model", path = "../../../HtmlEngine/crates/html-engine-model" }
 
-base64 = "0.22"
 book-access = { path = "../../client/library-backend/crates/book-access" }
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true

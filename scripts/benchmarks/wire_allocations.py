@@ -5,7 +5,6 @@ Uses local Cargo storage and cached dependencies. No database or service access.
 Do not run concurrently with another Rust compilation.
 """
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,9 +16,8 @@ def main():
     for process in ("cargo", "rustc"):
         if subprocess.run(["pgrep", "-x", process], stdout=subprocess.DEVNULL).returncode == 0:
             raise SystemExit(f"Wait for the existing {process} process before profiling.")
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    target = cache / "bokheim/builds/wire-allocations"
-    # Reject remote build storage even if the user's cache directory is redirected.
+    target = ROOT / "target"
+    # Reject remote build storage even if the checkout directory is redirected.
     existing = target.resolve()
     while not existing.exists():
         existing = existing.parent
@@ -29,7 +27,6 @@ def main():
     dependencies = {
         "library-replica": "client/library-backend/crates/library-replica",
         "book-model": "shared/book-model",
-        "pdf-view-common": "shared/pdf-view-common",
         "sync-common": "shared/sync-common",
     }
     with tempfile.TemporaryDirectory(prefix="bokheim-wire-allocation-profile-") as directory:

@@ -5,7 +5,7 @@ use crate::core::IssuedSession;
 use crate::core::AuthAttempt;
 use crate::postgres::PostgresAccountService;
 use account_contract::{
-    AuthResponse, DeleteAccountRequest, EmailRequest, EmailVerificationRequest, LoginRequest, MeResponse, OtherSessionsRevocationResponse, PublicRegistrationRequest, RefreshRequest, ResetPasswordRequest, SessionRevocationResponse, SessionSummary,
+    AuthResponse, DeleteAccountRequest, EmailRequest, EmailVerificationRequest, AccountIdentity, OtherSessionsRevocationResponse, PasswordCredentials, RefreshRequest, ResetPasswordRequest, SessionSummary,
 };
 use axum::async_trait;
 use axum::body::Bytes;
@@ -67,10 +67,7 @@ pub fn router(accounts: Arc<PostgresAccountService>, client_address_source: Clie
         .with_state(state)
 }
 
-struct AccountUser {
-    user_id: String,
-    email: String,
-}
+struct AccountUser(AccountIdentity);
 
 #[async_trait]
 impl FromRequestParts<AccountState> for AccountUser {
@@ -79,7 +76,7 @@ impl FromRequestParts<AccountState> for AccountUser {
     async fn from_request_parts(parts: &mut Parts, state: &AccountState) -> Result<Self, Self::Rejection> {
         let token = bearer_token(&parts.headers)?;
         let user = state.accounts.resolve_token(token).await.map_err(auth_error)?;
-        Ok(Self { user_id: user.user_id, email: user.email })
+        Ok(Self(user))
     }
 }
 
@@ -106,7 +103,7 @@ pub fn client_address(source: ClientAddressSource, headers: &HeaderMap, remote: 
 }
 
 async fn post_login(State(state): State<AccountState>, headers: HeaderMap, remote: Option<ConnectInfo<SocketAddr>>, body: Bytes) -> Result<Response, StatusCode> {
-    let request: LoginRequest = server_wire_http::decode_request(&headers, &body, MAX_AUTH_BODY_BYTES)?;
+    let request: PasswordCredentials = server_wire_http::decode_request(&headers, &body, MAX_AUTH_BODY_BYTES)?;
     let address = client_address(state.client_address_source, &headers, remote)?.to_string();
     state.accounts.enforce_rate_limit(AuthAttempt::Login, &address, &request.email).await.map_err(auth_error)?;
     let issued = state.accounts.login(&request.email, &request.password).await.map_err(auth_error)?;
@@ -148,7 +145,7 @@ async fn post_refresh(State(state): State<AccountState>, headers: HeaderMap, bod
 
 
 async fn post_public_registration(State(state): State<AccountState>, headers: HeaderMap, remote: Option<ConnectInfo<SocketAddr>>, body: Bytes) -> Result<StatusCode, StatusCode> {
-    let request: PublicRegistrationRequest = server_wire_http::decode_request(&headers, &body, MAX_AUTH_BODY_BYTES)?;
+    let request: PasswordCredentials = server_wire_http::decode_request(&headers, &body, MAX_AUTH_BODY_BYTES)?;
     let started = tokio::time::Instant::now();
     let address = client_address(state.client_address_source, &headers, remote)?.to_string();
     state.accounts.enforce_rate_limit(AuthAttempt::PublicRegistration, &address, &request.email).await.map_err(auth_error)?;
@@ -178,7 +175,7 @@ async fn post_verify_email(State(state): State<AccountState>, headers: HeaderMap
 
 
 fn auth_response(issued: IssuedSession) -> AuthResponse {
-    AuthResponse { token: issued.token, expires_at: issued.expires_at.timestamp(), refresh_token: issued.refresh_token, refresh_expires_at: issued.refresh_expires_at.timestamp(), user_id: issued.user.user_id, email: issued.user.email }
+    AuthResponse { token: issued.token, expires_at: issued.expires_at.timestamp(), refresh_token: issued.refresh_token, refresh_expires_at: issued.refresh_expires_at.timestamp(), user: issued.user }
 }
 
 async fn post_request_password_reset(State(state): State<AccountState>, headers: HeaderMap, remote: Option<ConnectInfo<SocketAddr>>, body: Bytes) -> Result<StatusCode, StatusCode> {
@@ -199,8 +196,8 @@ async fn post_reset_password(State(state): State<AccountState>, headers: HeaderM
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_me(headers: HeaderMap, user: AccountUser) -> Result<Response, StatusCode> {
-    server_wire_http::response(&headers, MeResponse { user_id: user.user_id, email: user.email })
+async fn get_me(headers: HeaderMap, AccountUser(user): AccountUser) -> Result<Response, StatusCode> {
+    server_wire_http::response(&headers, user)
 }
 
 async fn get_sessions(State(state): State<AccountState>, headers: HeaderMap) -> Result<Response, StatusCode> {
@@ -216,7 +213,7 @@ async fn delete_session(State(state): State<AccountState>, headers: HeaderMap, P
         return Err(StatusCode::BAD_REQUEST);
     }
     let revocation = state.accounts.revoke_session(bearer_token(&headers)?, &session_id).await.map_err(auth_error)?;
-    server_wire_http::response(&headers, SessionRevocationResponse { revoked: revocation.revoked, signed_out: revocation.signed_out })
+    server_wire_http::response(&headers, revocation)
 }
 
 async fn delete_other_sessions(State(state): State<AccountState>, headers: HeaderMap) -> Result<Response, StatusCode> {

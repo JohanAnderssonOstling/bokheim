@@ -22,9 +22,12 @@ The generator's field order determines protobuf field numbers. Changing the HTTP
 contract requires reviewing and bumping `protocol.json`. Notification handling
 is in `shared/sync-common/src/http_notifications.rs`.
 
-Encoding writes borrowed strings and byte buffers directly into the final body;
-it does not construct protobuf copies of the domain messages. Size calculation
-uses the same fields without copying or serializing payloads. Decoding first
+HTTP and stored-state encoding share one field encoder and envelope writer.
+Each contract defines one borrowed field traversal for both sizing and writing;
+strings and byte buffers copy directly into the final body without intermediate
+protobuf copies of the domain messages. The two generators share scalar and field
+mechanics in `scripts/protobuf_contracts.py`, with independent domain conversions
+and protocol versions. Decoding first
 scans borrowed bytes against the endpoint schema, then constructs typed prost
 messages and moves their buffers into the domain objects. It neither builds a
 generic value tree nor re-encodes the received message for canonical comparison.
@@ -40,15 +43,14 @@ The scan checks these limits before prost allocates messages or collections:
 Batch limits are 1,000 submitted mutations, 4,096 manifest/presence entries, and
 16 thumbnail entries. Each thumbnail buffer is at most 4 MiB. Ordinary strings
 are at most 4 KiB; state keys are at most 1 KiB. Top-level list responses are
-limited to 4,096 messages. The sync pull budget is 4 MiB including the conservative
-per-entry delivery allowance, which also keeps the page under 4,096 entries.
-The push budget is also 4 MiB for the complete exchange request, including
-mutation wrappers, IDs, the protocol envelope, and space for the largest valid
-cursor. A single stored payload must leave room for its address bytes and the
-1 KiB delivery allowance within both push and pull budgets. State encoding
-checks that allowance before allocating the output buffer; the relay rejects
-undeliverable submissions as invalid payloads before storing them. The HTTP
-exchange endpoint enforces the complete request-byte limit as well.
+limited to 4,096 messages. Sync push and pull pages normally target 4 MiB,
+including mutation wrappers and conservative per-entry delivery allowances.
+A value larger than that target travels alone; it has no separate size limit.
+The complete HTTP request, including its cursor and envelope, remains limited
+to 8 MiB. Client batching reserves space for the largest valid cursor before
+accepting a publication. The relay enforces the request limit before decoding,
+and pull pagination delivers larger values individually within the existing
+64 MiB response limit.
 These bounds are part of the contract even where standard protobuf cannot
 express them. The scan bounds structural expansion; it is not an exact heap-byte
 accounting system, and request concurrency and body limits still matter.
@@ -63,12 +65,12 @@ and the nested book-record codec. Their schema and conversions live under
 and byte limits are specified in the generated schema. Multiple alternatives of
 a protobuf oneof are rejected before decoding.
 
-Normal replicas accept only the current storage version. The offline
-`library-cloud-upgrade` tool converts legacy generic payloads, archives the old
-rows, and changes the sync-history generation in one transaction. No database
-migration is run automatically by the client or server. Local bincode storage
-is unchanged. Persisted format changes must still be reviewed independently of
-HTTP changes.
+Replicas accept only the current typed storage version. Historical generic
+payload conversion is not supported. Local bincode storage serializes domain
+values and version metadata directly; historical local layouts are unsupported. Sync
+request, response, publication and delivery envelopes use explicit protobuf
+contracts and do not implement Serde serialization.
+Persisted format changes must still be reviewed independently of HTTP changes.
 
 Stored-state encoding writes borrowed domain fields directly into the final
 buffer, including embedded book records and formatted reading positions.

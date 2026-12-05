@@ -1,10 +1,22 @@
 //! Portable account HTTP contracts shared by clients and account transports.
 
+use content_address::BookId;
 use serde::{Deserialize, Serialize};
 
 mod billing;
 mod http_contracts;
+mod http_notifications;
+mod libraries;
+mod notifications;
+mod storage;
 pub use billing::{AccountEntitlementsResponse, AccountSubscription, ScheduledStoragePlanChange, StoragePlan, SubscriptionStatus};
+pub use libraries::{CloudStorageChange, DeleteLibraryResponse, LibraryCloudStorage, LibraryDefinition};
+pub use notifications::NotificationMessage;
+pub use protobuf_wire::typed as http;
+pub use storage::LibraryStorage;
+
+/// An account-owned library.
+pub type LibraryId = uuid::Uuid;
 
 pub const PASSWORD_MIN_CHARACTERS: usize = 12;
 pub const PASSWORD_MAX_BYTES: usize = 1024;
@@ -13,8 +25,9 @@ pub const EMAIL_VERIFICATION_PIN_DIGITS: usize = 6;
 pub const EMAIL_RESEND_COOLDOWN_SECONDS: u32 = 60;
 pub const ONE_TIME_TOKEN_BYTES: usize = 43;
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-pub struct LoginRequest {
+/// Email and password supplied when signing in or registering an account.
+#[derive(PartialEq, Eq)]
+pub struct PasswordCredentials {
     pub email: String,
     pub password: String,
 }
@@ -27,18 +40,12 @@ pub struct DeleteAccountRequest {
     pub confirmation: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-pub struct PublicRegistrationRequest {
-    pub email: String,
-    pub password: String,
-}
-
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct EmailRequest {
     pub email: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct EmailVerificationRequest {
     pub email: String,
     pub pin: String,
@@ -47,18 +54,18 @@ pub struct EmailVerificationRequest {
     pub password: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct ResetPasswordRequest {
     pub token: String,
     pub new_password: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct RefreshRequest {
     pub refresh_token: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct AuthResponse {
     /// Short-lived bearer credential used for ordinary API requests.
     pub token: String,
@@ -68,18 +75,17 @@ pub struct AuthResponse {
     pub refresh_token: String,
     /// Absolute Unix timestamp after which the refresh token is invalid.
     pub refresh_expires_at: i64,
+    pub user: AccountIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountIdentity {
     pub user_id: String,
     pub email: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MeResponse {
-    pub user_id: String,
-    pub email: String,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StorageUsageResponse {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageUsage {
     /// Bytes held by completed, user-owned book and thumbnail assets.
     pub used_bytes: u64,
     /// Bytes temporarily reserved for uploads that have not completed yet.
@@ -87,22 +93,16 @@ pub struct StorageUsageResponse {
     pub quota_bytes: u64,
 }
 
-impl StorageUsageResponse {
+impl StorageUsage {
     pub const fn available_bytes(self) -> u64 {
         self.quota_bytes.saturating_sub(self.used_bytes.saturating_add(self.reserved_bytes))
     }
 }
 
-/// One library's share of [`StorageUsageResponse::used_bytes`].
-///
-/// A separate response rather than a field on `StorageUsageResponse`: the
-/// storage endpoint is already deployed, and adding a field to its encoding
-/// would break clients and servers that disagree about the version. Clients
-/// treat a missing route the same way they already treat a server with no quota
-/// endpoint at all.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// One library's share of the account's charged bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryStorageUsage {
-    pub library_id: String,
+    pub library_id: LibraryId,
     /// Bytes charged to the account and attributed to this library. The
     /// attributions across libraries partition the account's used bytes, so a
     /// book held by two libraries is counted under one of them only. A thumbnail
@@ -113,24 +113,23 @@ pub struct LibraryStorageUsage {
 pub const MAX_ACCOUNT_STORAGE_BOOKS: usize = 100;
 
 /// An account-owned book's charged bytes. Titles remain client-owned metadata.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookStorageUsage {
-    #[serde(rename = "content_hash")]
-    pub book_id: sync_common::BookId,
+    pub book_id: BookId,
     pub used_bytes: u64,
 }
 
 /// Everything an account settings screen needs in one server response.
 /// Device-local storage remains a client concern.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountSnapshotResponse {
-    pub libraries: Vec<sync_common::api::libraries::LibrarySummary>,
-    pub deleted_library_ids: Vec<sync_common::LibraryId>,
-    pub storage: StorageUsageResponse,
+    pub libraries: Vec<LibraryDefinition>,
+    pub deleted_library_ids: Vec<LibraryId>,
+    pub storage: StorageUsage,
     pub library_storage: Vec<LibraryStorageUsage>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSummary {
     pub session_id: String,
     pub created_at: i64,
@@ -138,13 +137,13 @@ pub struct SessionSummary {
     pub current: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionRevocationResponse {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionRevocation {
     pub revoked: bool,
     pub signed_out: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct OtherSessionsRevocationResponse {
     pub revoked: u64,
 }

@@ -6,51 +6,46 @@ use crate::SqlParam;
 use crate::annotations::AnnotationsSql;
 use crate::books::audiobook::AudiobookSql;
 use crate::books::toc::TocSql;
+use crate::contributors::ContributorResolver;
 use crate::import::ImportCommitSql;
 use crate::purge::remove_book;
 use crate::query_methods::{parse_uuid_column, query_rows, text_column};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::shared_sql::SharedSql;
 use crate::stored_document;
 use crate::sync::SyncApplySql;
 use crate::sync::{nonnegative_u64, normalized_description, storage_i64, toc_entry_count};
+use crate::transactions::{ProjectionChanges, WriteTransaction};
+use book_model::ReadProgress;
 use client_platform_runtime::profiling::ProfileSpan;
 use content_address::BookId;
+use library_model::{DirId, ROOT_DIR_ID};
+use library_replica::storage;
 use library_replica::{BookAddition, BookLifecycleState, DirectoryIntent, DirectoryLifecycleState, EnrichmentResult, LibraryStateEntry};
-use rusqlite::Transaction;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use sync_common::{DirId, ROOT_DIR_ID, StateKey, wire};
+use sync_common::StateKey;
 
 mod metadata;
 
 /// Project canonical winners inside the same transaction as their admission.
-pub(crate) fn project_dirty(tx: &Transaction<'_>) -> Result<(), DatabaseError> {
+pub(crate) fn project(tx: &WriteTransaction<'_>, changes: &ProjectionChanges, contributors: &mut ContributorResolver) -> Result<(), DatabaseError> {
     let _profile = ProfileSpan::new("metadata_projection", "transaction");
-    let dirty = query_rows(|callback| tx.projection_dirty_addresses(callback), |r| Ok((r.get::<_, String>(0)?, r.get::<_, StateKey>(1)?, r.get::<_, String>(2)?)))?;
-    if dirty.is_empty() {
+    if changes.is_empty() {
         return Ok(());
     }
-    // Determine queue membership once, rather than scanning every dirty
-    // address again for every projected book in a large sync response.
-    #[cfg(not(target_arch = "wasm32"))]
-    let queued_books = dirty
-        .iter()
-        .filter_map(|(kind, key, _)| match key {
-            StateKey::Book(hash) if matches!(kind.as_str(), "book_add" | "book_lifecycle" | "placement") => Some(*hash),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    let directories = dirty.iter().any(|(kind, _, _)| kind.starts_with("directory_"));
-    let mut books = BTreeMap::<BookId, HashSet<String>>::new();
-    for (hash, kind) in query_rows(|callback| tx.projection_dirty_books(callback), |row| Ok((row.get::<_, BookId>(0)?, row.get::<_, String>(1)?)))? {
-        books.entry(hash).or_default().insert(kind);
+    let directories = changes.keys().any(|(kind, _, _)| kind.starts_with("directory_"));
+    let mut books = BTreeMap::<BookId, HashSet<&str>>::new();
+    for ((kind, key, _), book) in changes {
+        if let Some(hash) = book.or_else(|| key.book()) {
+            books.entry(hash).or_default().insert(kind.as_str());
+        }
     }
-    let directory_scope = if directories { Some(refresh_directory_intents(tx, &dirty)?) } else { None };
-    let purged = if directories || dirty.iter().any(|(kind, _, _)| matches!(kind.as_str(), "placement" | "book_projection")) {
+    let directory_changes = serde_json::to_string(&changes.keys().filter_map(|(kind, key, subkey)| kind.starts_with("directory_").then(|| key.text().map(|key| (kind, key, subkey))).flatten()).collect::<Vec<_>>())?;
+    let annotations = serde_json::to_string(&changes.keys().filter_map(|(kind, key, _)| (kind == "annotation").then(|| key.text()).flatten()).collect::<Vec<_>>())?;
+    let directory_scope = if directories { Some(refresh_directory_intents(tx, changes, &directory_changes)?) } else { None };
+    let purged = if directories || changes.keys().any(|(kind, _, _)| matches!(kind.as_str(), "placement" | "book_projection")) {
         let cached: bool = tx.query_row("SELECT valid FROM local_directory_cache WHERE singleton=1", [], |row| row.get(0))?;
         if directories || !cached {
             if !directories {
-                refresh_directory_intents(tx, &dirty)?;
+                refresh_directory_intents(tx, changes, &directory_changes)?;
             }
             tx.execute("DELETE FROM local_purged_directory", [])?;
             tx.execute(
@@ -62,7 +57,7 @@ pub(crate) fn project_dirty(tx: &Transaction<'_>) -> Result<(), DatabaseError> {
             )?;
             tx.execute("UPDATE local_directory_cache SET valid=1 WHERE singleton=1", [])?;
         }
-        tx.prepare_cached("SELECT id FROM local_purged_directory")?.query_map([], |row| row.get::<_, String>(0))?.map(|id| DirId::parse_str(&id?).map_err(DatabaseError::operation)).collect::<Result<HashSet<_>, _>>()?
+        tx.prepare_cached("SELECT id FROM local_purged_directory")?.query_map([], |row| row.get::<_, String>(0))?.map(|id| DirId::parse_str(&id?).map_err(DatabaseError::from)).collect::<Result<HashSet<_>, _>>()?
     } else {
         HashSet::new()
     };
@@ -74,36 +69,25 @@ pub(crate) fn project_dirty(tx: &Transaction<'_>) -> Result<(), DatabaseError> {
             LEFT JOIN dir d ON d.id=v.state_subkey WHERE d.id IS NULL",
         )?;
         for hash in statement.query_map([scope], |row| row.get::<_, BookId>(0))? {
-            books.entry(hash?).or_default().insert("placement".into());
+            books.entry(hash?).or_default().insert("placement");
         }
     }
     let loading = ProfileSpan::new("metadata_state_loading", "projection");
     let mut pending = Vec::with_capacity(books.len());
     for (hash, changed) in books {
         let full = changed.contains("book_projection");
-        let kinds = serde_json::to_string(&changed).map_err(DatabaseError::operation)?;
-        let rows = query_rows(|callback| tx.projection_book_state(&(&hash), full, &kinds, callback), |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
-        let values = rows
-            .into_iter()
-            .map(|(bytes, time)| Ok((wire::decode::<LibraryStateEntry>(&bytes, wire::MAX_DECODED_REQUEST_BYTES).map_err(DatabaseError::operation)?, nonnegative_u64(time, 1, "register timestamp")?)))
-            .collect::<Result<Vec<_>, DatabaseError>>()?;
+        let kinds = serde_json::to_string(&changed)?;
+        let rows = query_rows(|callback| tx.projection_book_state(&(&hash), full, &kinds, &annotations, callback), |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?;
+        let values = rows.into_iter().map(|(bytes, time)| Ok((storage::decode(&bytes)?, nonnegative_u64(time, 1, "register timestamp")?))).collect::<Result<Vec<_>, DatabaseError>>()?;
         pending.push((hash, changed, values));
     }
-    // Bulk metadata projection updates the format too. Capture its old value
-    // before that write so metadata-only additions can avoid file replay while
-    // actual format changes still request it.
-    #[cfg(not(target_arch = "wasm32"))]
-    let previous_formats = pending
-        .iter()
-        .filter(|(hash, changed, _)| queued_books.contains(hash) && !changed.contains("book_lifecycle") && !changed.contains("placement"))
-        .map(|(hash, _, _)| tx.projection_book_format(hash, |row| row.get::<_, Option<i64>>(0)).map(|format| (*hash, format)))
-        .collect::<Result<HashMap<_, _>, _>>()?;
     drop(loading);
     // Canonical winners have already been admitted under this writer. Build
     // complete metadata sets, then write them together before reader documents.
     let tables = ProfileSpan::new("metadata_tables", "projection");
     metadata::project(
         tx,
+        contributors,
         pending.iter().filter_map(|(hash, changed, values)| {
             let needs_metadata = changed.contains("book_projection") || changed.contains("book_add");
             (needs_metadata && !book_is_purged(values)).then(|| (hash, book_addition(values)))
@@ -112,42 +96,26 @@ pub(crate) fn project_dirty(tx: &Transaction<'_>) -> Result<(), DatabaseError> {
     drop(tables);
     let documents = ProfileSpan::new("metadata_documents", "projection");
     for (hash, changed, values) in pending {
-        project_book(tx, &hash, &values, &changed, &purged)?;
-        // OPFS stores one object per book and has no placement files to replay.
-        // A native work row would otherwise block browser upload preparation.
-        #[cfg(not(target_arch = "wasm32"))]
-        // Enrichment can replace a book's addition without changing any file
-        // facts. Only a changed format needs replay in that case; lifecycle
-        // and placement changes retain their normal reconciliation policy.
-        if queued_books.contains(&hash) {
-            let requires_replay = match previous_formats.get(&hash) {
-                Some(previous) => *previous != tx.projection_book_format(&hash, |row| row.get::<_, Option<i64>>(0))?,
-                None => true,
-            };
-            if requires_replay {
-                tx.queue_book_work_insert(&hash)?;
-            }
-        }
+        project_book(tx, &hash, &values, &changed, &purged, &annotations)?;
     }
     drop(documents);
     if directories {
         // Cache the canonical directory winners before deriving the display tree.
-        for bytes in query_rows(|callback| tx.projection_directory_state(callback), |row| row.get::<_, Vec<u8>>(0))? {
-            let body = wire::decode::<LibraryStateEntry>(&bytes, wire::MAX_DECODED_REQUEST_BYTES).map_err(DatabaseError::operation)?;
+        for bytes in query_rows(|callback| tx.projection_directory_state(&directory_changes, callback), |row| row.get::<_, Vec<u8>>(0))? {
+            let body = storage::decode(&bytes)?;
             project_value(tx, &body, &purged)?;
         }
         project_directory_tree(tx, &purged, directory_scope.as_deref().unwrap())?;
     }
-    tx.projection_clear_dirty()?;
     Ok(())
 }
 
 /// Decode only admitted winners. The cache retains purged and incomplete
 /// intents, which cannot be recovered from the disposable display table.
-fn refresh_directory_intents(tx: &Transaction<'_>, dirty: &[(String, StateKey, String)]) -> Result<String, DatabaseError> {
+fn refresh_directory_intents(tx: &WriteTransaction<'_>, dirty: &ProjectionChanges, changes: &str) -> Result<String, DatabaseError> {
     let ready: bool = tx.query_row("SELECT intents_valid FROM local_directory_cache WHERE singleton=1", [], |row| row.get(0))?;
-    let seeds = dirty.iter().filter(|(kind, _, _)| kind.starts_with("directory_")).filter_map(|(_, key, _)| key.text()).collect::<Vec<_>>();
-    let seeds = serde_json::to_string(&seeds).map_err(DatabaseError::operation)?;
+    let seeds = dirty.keys().filter(|(kind, _, _)| kind.starts_with("directory_")).filter_map(|(_, key, _)| key.text()).collect::<Vec<_>>();
+    let seeds = serde_json::to_string(&seeds)?;
     let descendants = |seeds: &str| -> Result<Vec<String>, DatabaseError> {
         Ok(tx
             .prepare_cached(
@@ -164,15 +132,15 @@ fn refresh_directory_intents(tx: &Transaction<'_>, dirty: &[(String, StateKey, S
     // Old parents still participate in collision repair after a move.
     let old_parents =
         tx.prepare_cached("SELECT parent_id FROM local_directory_intent WHERE id IN (SELECT value FROM json_each(?1)) AND parent_id IS NOT NULL")?.query_map([&seeds], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-    let sql = if ready {
-        "SELECT v.body FROM sync_projection_dirty d JOIN sync_state_version v USING(state_kind,state_key,state_subkey)
-         WHERE d.state_kind IN ('directory_name','directory_parent','directory_lifecycle') AND v.body IS NOT NULL"
+    let values = if ready {
+        query_rows(|callback| tx.projection_directory_state(changes, callback), |row| row.get::<_, Vec<u8>>(0))?
     } else {
-        "SELECT body FROM sync_state_version WHERE state_kind IN ('directory_name','directory_parent','directory_lifecycle') AND body IS NOT NULL"
+        tx.prepare_cached("SELECT body FROM sync_state_version WHERE state_kind IN ('directory_name','directory_parent','directory_lifecycle') AND body IS NOT NULL")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?
     };
-    let values = tx.prepare_cached(sql)?.query_map([], |row| row.get::<_, Vec<u8>>(0))?.collect::<Result<Vec<_>, _>>()?;
     for bytes in values {
-        let entry = wire::decode::<LibraryStateEntry>(&bytes, wire::MAX_DECODED_REQUEST_BYTES).map_err(DatabaseError::operation)?;
+        let entry = storage::decode(&bytes)?;
         match entry {
             LibraryStateEntry::DirectoryName { dir_id, name } => {
                 tx.execute("INSERT INTO local_directory_intent(id,name) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET name=excluded.name", (dir_id.to_string(), name))?;
@@ -188,7 +156,7 @@ fn refresh_directory_intents(tx: &Transaction<'_>, dirty: &[(String, StateKey, S
                 };
                 tx.execute("INSERT INTO local_directory_intent(id,lifecycle) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET lifecycle=excluded.lifecycle", (dir_id.to_string(), value))?;
             }
-            _ => return Err(DatabaseError::message("invalid canonical directory register")),
+            _ => return Err(DatabaseError::from("invalid canonical directory register")),
         }
     }
     tx.execute("UPDATE local_directory_cache SET intents_valid=1 WHERE singleton=1", [])?;
@@ -198,7 +166,7 @@ fn refresh_directory_intents(tx: &Transaction<'_>, dirty: &[(String, StateKey, S
         affected.extend(descendants(&seeds)?);
     }
     affected.extend(old_parents);
-    let affected = serde_json::to_string(&affected).map_err(DatabaseError::operation)?;
+    let affected = serde_json::to_string(&affected)?;
     // Ancestors supply lifecycle/cycle context. Their siblings supply all name
     // reservations; unrelated sibling subtrees need no decoding or projection.
     // Include repaired root children, since a cycle repair can collide at root.
@@ -221,10 +189,10 @@ fn refresh_directory_intents(tx: &Transaction<'_>, dirty: &[(String, StateKey, S
         )?
         .query_map((&affected, ROOT_DIR_ID.to_string()), |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    serde_json::to_string(&scope).map_err(DatabaseError::operation)
+    serde_json::to_string(&scope).map_err(DatabaseError::from)
 }
 
-fn project_directory_tree(tx: &Transaction<'_>, purged: &HashSet<DirId>, scope: &str) -> Result<(), DatabaseError> {
+fn project_directory_tree(tx: &WriteTransaction<'_>, purged: &HashSet<DirId>, scope: &str) -> Result<(), DatabaseError> {
     let before = tx
         .prepare_cached("SELECT d.id,d.parent_id,d.name,d.deleted_at IS NOT NULL FROM json_each(?1) affected JOIN dir d ON d.id=affected.value")?
         .query_map([scope], |r| Ok((parse_uuid_column(text_column(r, 0)?, 0)?, (parse_uuid_column(text_column(r, 1)?, 1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?))))?
@@ -271,10 +239,7 @@ fn project_directory_tree(tx: &Transaction<'_>, purged: &HashSet<DirId>, scope: 
     if unchanged {
         return Ok(());
     }
-    let changed = before
-        .iter()
-        .filter_map(|(id, actual)| (*id != ROOT_DIR_ID && expected.get(id) != Some(actual)).then_some(*id))
-        .collect::<Vec<_>>();
+    let changed = before.iter().filter_map(|(id, actual)| (*id != ROOT_DIR_ID && expected.get(id) != Some(actual)).then_some(*id)).collect::<Vec<_>>();
     // Hide and detach changing edges before installing the final tree so
     // intermediate cycles and live-name collisions cannot escape the writer.
     for id in &changed {
@@ -283,11 +248,7 @@ fn project_directory_tree(tx: &Transaction<'_>, purged: &HashSet<DirId>, scope: 
     for id in purged {
         if before.contains_key(id) {
             let id = id.to_string();
-            #[cfg(not(target_arch = "wasm32"))]
-            tx.projection_queue_purged_directory_files(&id)?;
             tx.projection_remove_directory(&id)?;
-            #[cfg(not(target_arch = "wasm32"))]
-            tx.shared_placements_queue_directory_work(&id)?;
         }
     }
     for (id, (parent, name, _)) in &expected {
@@ -313,25 +274,7 @@ fn project_directory_tree(tx: &Transaction<'_>, purged: &HashSet<DirId>, scope: 
     }
     for id in projection.ordered_active {
         if before.get(&id) != expected.get(&id) {
-            tx.activate_remote_directory(&id.to_string()).map_err(DatabaseError::operation)?;
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let changed = expected
-            .iter()
-            .filter_map(|(id, state)| (before.get(id) != Some(state)).then(|| id.to_string()))
-            .collect::<Vec<_>>();
-        let mut paths = crate::placements::FolderPaths::for_directories(tx, changed.iter().map(String::as_str))?;
-        for id in changed {
-            // Lifecycle changes do not relocate directories. Only materialize
-            // a live directory whose desired path differs from its stored path.
-            let Some(desired) = paths.folder(&id)? else { continue };
-            let retained = tx.projection_directory_path_retained(&id, &desired, |row| row.get::<_, bool>(0))?;
-            if retained {
-                continue;
-            }
-            tx.shared_placements_queue_directory_work(&id)?;
+            tx.activate_remote_directory(&id.to_string())?;
         }
     }
     Ok(())
@@ -349,7 +292,7 @@ fn book_addition(values: &[(LibraryStateEntry, u64)]) -> Option<&BookAddition> {
     })
 }
 
-fn project_book(tx: &Transaction<'_>, hash: &BookId, values: &[(LibraryStateEntry, u64)], changed: &HashSet<String>, purged: &HashSet<DirId>) -> Result<(), DatabaseError> {
+fn project_book(tx: &WriteTransaction<'_>, hash: &BookId, values: &[(LibraryStateEntry, u64)], changed: &HashSet<&str>, purged: &HashSet<DirId>, annotations: &str) -> Result<(), DatabaseError> {
     if book_is_purged(values) {
         return remove_book(tx, hash);
     }
@@ -381,8 +324,8 @@ fn project_book(tx: &Transaction<'_>, hash: &BookId, values: &[(LibraryStateEntr
         let mut read_at = None;
         for (body, time) in values {
             if let LibraryStateEntry::ReadingPosition { value, .. } = body {
-                reading = Some(value.location.as_str());
-                progress = value.progress;
+                reading = Some(stored_document::encode(&value.location)?);
+                progress = value.progress.value();
                 read_at = Some(storage_i64(*time, "reading timestamp")?);
             }
         }
@@ -396,13 +339,13 @@ fn project_book(tx: &Transaction<'_>, hash: &BookId, values: &[(LibraryStateEntr
             tx.projection_clear_description(&hash)?;
             tx.projection_clear_navigation(&hash)?;
             tx.projection_clear_pdf_metadata(&hash)?;
-            tx.projection_clear_recording(&hash)?;
+            tx.projection_clear_narrator(&hash)?;
         }
     }
     if needs("book_content") || needs("book_add") {
         use crate::sync::apply::registers::canonical_body;
         if let Some((bytes, _)) = canonical_body(tx, "book_content", &StateKey::Book(*hash), "")? {
-            if let LibraryStateEntry::BookContent { pdf, .. } = wire::decode::<LibraryStateEntry>(&bytes, wire::MAX_DECODED_REQUEST_BYTES).map_err(DatabaseError::operation)? {
+            if let LibraryStateEntry::BookContent { pdf, .. } = storage::decode(&bytes)? {
                 if let Some(pdf) = pdf {
                     let bytes = stored_document::encode(&pdf)?;
                     tx.pdf_reader_metadata_upsert(hash, &bytes)?;
@@ -413,7 +356,7 @@ fn project_book(tx: &Transaction<'_>, hash: &BookId, values: &[(LibraryStateEntr
     if changed.contains("book_projection") {
         tx.projection_trim_annotations(&hash)?;
     } else if needs("annotation") {
-        tx.projection_trim_dirty_annotations(&hash)?;
+        tx.projection_trim_dirty_annotations(&hash, annotations)?;
     }
     if needs("placement") {
         tx.projection_trim_placements(&hash)?;
@@ -423,13 +366,10 @@ fn project_book(tx: &Transaction<'_>, hash: &BookId, values: &[(LibraryStateEntr
             project_value(tx, body, purged)?;
         }
     }
-    if needs("book_add") || needs("book_content") || (needs("annotation") && values.iter().any(|(body, _)| matches!(body,LibraryStateEntry::Annotation { value } if value.id.starts_with("pdf-import:")))) {
-        crate::notebook::project_pdf(tx, *hash)?;
-    }
     Ok(())
 }
 
-fn project_value(tx: &Transaction<'_>, body: &LibraryStateEntry, purged: &HashSet<DirId>) -> Result<(), DatabaseError> {
+fn project_value(tx: &WriteTransaction<'_>, body: &LibraryStateEntry, purged: &HashSet<DirId>) -> Result<(), DatabaseError> {
     if let LibraryStateEntry::DirectoryName { dir_id, .. } | LibraryStateEntry::DirectoryParent { dir_id, .. } | LibraryStateEntry::DirectoryLifecycle { dir_id, .. } | LibraryStateEntry::Placement { dir_id, .. } = body {
         if purged.contains(dir_id) {
             return Ok(());
@@ -440,13 +380,13 @@ fn project_value(tx: &Transaction<'_>, body: &LibraryStateEntry, purged: &HashSe
     }
     match body {
         LibraryStateEntry::DirectoryName { dir_id, name } => {
-            tx.set_remote_directory_name(&dir_id.to_string(), name.as_str()).map_err(DatabaseError::operation)?;
+            tx.set_remote_directory_name(&dir_id.to_string(), name.as_str())?;
         }
         LibraryStateEntry::DirectoryParent { dir_id, parent_id } => {
             if *parent_id != ROOT_DIR_ID && !purged.contains(parent_id) {
-                tx.ensure_remote_directory_placeholder(&parent_id.to_string()).map_err(DatabaseError::operation)?;
+                tx.ensure_remote_directory_placeholder(&parent_id.to_string())?;
             }
-            tx.set_remote_directory_parent(&dir_id.to_string(), &parent_id.to_string()).map_err(DatabaseError::operation)?;
+            tx.set_remote_directory_parent(&dir_id.to_string(), &parent_id.to_string())?;
         }
         LibraryStateEntry::DirectoryLifecycle { dir_id, value } => {
             let value = match value {
@@ -454,7 +394,7 @@ fn project_value(tx: &Transaction<'_>, body: &LibraryStateEntry, purged: &HashSe
                 DirectoryLifecycleState::Deleted => 1,
                 DirectoryLifecycleState::Purged => 2,
             };
-            tx.set_remote_directory_lifecycle(&dir_id.to_string(), value).map_err(DatabaseError::operation)?;
+            tx.set_remote_directory_lifecycle(&dir_id.to_string(), value)?;
         }
         LibraryStateEntry::BookLifecycle { .. } | LibraryStateEntry::ReadingPosition { .. } | LibraryStateEntry::ChapterReadStatus { .. } | LibraryStateEntry::BookAdd { .. } | LibraryStateEntry::BookContent { .. } => {
             unreachable!("book records and scalar registers are projected together")
@@ -471,19 +411,19 @@ fn project_value(tx: &Transaction<'_>, body: &LibraryStateEntry, purged: &HashSe
                     let occupied = query_rows(|callback| tx.projection_other_placement_names(&directory, &(&book_id), callback), |row| row.get::<_, String>(0))?;
                     // Use a short fallback when the old name conflicts or fills
                     // the filesystem's component byte limit.
-                    library_replica::unique_file_name("Untitled", occupied.iter().map(String::as_str))
+                    library_model::unique_file_name("Untitled", occupied.iter().map(String::as_str))
                 } else {
                     requested
                 };
-                tx.apply_remote_book_dir_added(&directory, book_id, &chosen).map_err(DatabaseError::operation)?;
+                tx.apply_remote_book_dir_added(&directory, book_id, &chosen)?;
             } else {
-                tx.apply_remote_book_dir_removed(&dir_id.to_string(), book_id, origin_folder_id.as_deref()).map_err(DatabaseError::operation)?;
+                tx.apply_remote_book_dir_removed(&dir_id.to_string(), book_id, origin_folder_id.as_deref())?;
             }
         }
         LibraryStateEntry::Annotation { value } => {
-            let modified_at = storage_i64(value.modified_at, "annotation modification timestamp").map_err(DatabaseError::operation)?;
-            let body = value.encode().map_err(DatabaseError::operation)?;
-            tx.upsert_annotation(value.id.as_str(), &value.book_id, value.toc_ordinal, value.progress, body.as_slice(), modified_at, value.deleted.then_some(modified_at)).map_err(DatabaseError::operation)?;
+            let modified_at = storage_i64(value.modified_at, "annotation modification timestamp")?;
+            let body = stored_document::encode(value)?;
+            tx.upsert_annotation(value.id.as_str(), &value.book_id, value.is_bookmark(), value.toc_ordinal, value.progress.map(ReadProgress::value), body.as_slice(), modified_at, value.deleted.then_some(modified_at))?;
             crate::annotations::project_recurrence(tx, value)?;
             crate::notebook::project_annotation(tx, value)?;
         }
@@ -493,22 +433,21 @@ fn project_value(tx: &Transaction<'_>, body: &LibraryStateEntry, purged: &HashSe
 
 /// Project the finalized record. Enrichment was already applied to it before
 /// publication, or while decoding a historical two-record addition.
-fn project_addition(tx: &Transaction<'_>, hash: &BookId, addition: &BookAddition) -> Result<(), DatabaseError> {
+fn project_addition(tx: &WriteTransaction<'_>, hash: &BookId, addition: &BookAddition) -> Result<(), DatabaseError> {
     let enriched_entries = match &addition.enrichment {
         Some(EnrichmentResult::Found { toc, .. }) => toc.as_deref(),
         _ => None,
     };
-    tx.set_description(hash, &normalized_description(&addition.record.description)).map_err(DatabaseError::operation)?;
+    tx.set_description(hash, &normalized_description(&addition.record.description))?;
 
-    if let Some(recording) = &addition.recording {
-        let json = serde_json::to_string(recording).map_err(DatabaseError::operation)?;
-        tx.audiobook_record_recording(hash, &json)?;
+    if let Some(narrator) = addition.recording.as_ref().and_then(|request| request.recording.narrators.first()) {
+        tx.audiobook_record_narrator(hash, narrator)?;
     } else {
-        tx.projection_clear_recording(&hash)?;
+        tx.projection_clear_narrator(&hash)?;
     }
     if let Some(pdf) = &addition.pdf {
         let bytes = stored_document::encode(pdf)?;
-        tx.pdf_reader_metadata_upsert(hash, &bytes).map_err(DatabaseError::operation)?;
+        tx.pdf_reader_metadata_upsert(hash, &bytes)?;
     } else {
         tx.projection_clear_pdf_metadata(&hash)?;
     }
@@ -517,8 +456,8 @@ fn project_addition(tx: &Transaction<'_>, hash: &BookId, addition: &BookAddition
         // offsets always come from the file, including when entries are empty.
         let entries = if navigation.duration_ms.is_some() { enriched_entries.unwrap_or(&navigation.entries) } else { &navigation.entries };
         let tracks = navigation.tracks.as_ref().map(stored_document::encode).transpose()?;
-        let duration_ms = navigation.duration_ms.map(i64::try_from).transpose().map_err(DatabaseError::operation)?;
-        let entry_count = i64::try_from(toc_entry_count(entries)).map_err(DatabaseError::operation)?;
+        let duration_ms = navigation.duration_ms.map(i64::try_from).transpose()?;
+        let entry_count = i64::try_from(toc_entry_count(entries))?;
         let toc = stored_document::encode(entries)?;
         tx.navigation_upsert(hash, entry_count, &toc, duration_ms, tracks.as_deref())?;
     } else {
@@ -530,7 +469,7 @@ fn project_addition(tx: &Transaction<'_>, hash: &BookId, addition: &BookAddition
 /// Local filenames are projection inputs, not synchronized
 /// registers. Seed local values, then admit membership
 /// through the same canonical path used by directory commands.
-pub(crate) fn place_book(tx: &Transaction<'_>, directory: &DirId, hash: &BookId, name: &str) -> Result<(), DatabaseError> {
+pub(crate) fn place_book(tx: &WriteTransaction<'_>, directory: &DirId, hash: &BookId, name: &str) -> Result<(), DatabaseError> {
     tx.projection_upsert_placement(&(directory.to_string()), &(&hash), &name)?;
     crate::sync::apply::registers::record_local(tx, LibraryStateEntry::Placement { dir_id: *directory, book_id: *hash, present: true, origin_folder_id: None })
 }
@@ -544,7 +483,7 @@ mod tests {
     use crate::sql_fixtures::FixturesSql;
     use crate::sync::apply::registers::record_local;
     use crate::taxonomy_update::TaxonomySql;
-    use book_model::{BookFormat, BookRecord, BookSubject};
+    use book_model::{BookFormat, BookLocation, BookRecord, BookSubject, EpubCfi};
     use library_replica::BookFacts;
 
     #[test]
@@ -597,15 +536,15 @@ mod tests {
     fn cached_placement_lookup_retains_names_and_checks_only_other_live_books() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.create_scalar_function("portable_name_key", 1, rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |context| {
-            Ok(library_replica::portable_name_key(&context.get::<String>(0)?))
+            Ok(library_model::portable_name_key(&context.get::<String>(0)?))
         })
         .unwrap();
         conn.execute_batch(include_str!("sync/sql/schema/tables.sql")).unwrap();
         conn.execute_batch(include_str!("placements/sql/schema/tables.sql")).unwrap();
         let directory = ROOT_DIR_ID.to_string();
         conn.execute("INSERT INTO dir(id,parent_id,name) VALUES(?1,?1,'Root')", [&directory]).unwrap();
-        let hash = BookId::new(&"a".repeat(64));
-        let other = BookId::new(&"b".repeat(64));
+        let hash = BookId::from_bytes([0xaa; 32]);
+        let other = BookId::from_bytes([0xbb; 32]);
         for hash in [hash, other] {
             conn.execute("INSERT INTO book(content_hash) VALUES(?1)", [hash]).unwrap();
         }
@@ -625,11 +564,16 @@ mod tests {
     fn book_record_lookup_uses_the_existing_primary_key() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection.execute_batch(include_str!("sync/sql/schema/tables.sql")).unwrap();
-        let target = BookId::new(&format!("{:064x}", 128));
+        let target = format!("{:064x}", 128).parse::<BookId>().unwrap();
         for number in 1..=256 {
-            let hash = BookId::new(&format!("{number:064x}"));
+            let hash = format!("{number:064x}").parse::<BookId>().unwrap();
             connection.execute("INSERT INTO book(content_hash) VALUES(?1)", [&hash]).unwrap();
-            connection.execute("INSERT INTO sync_state_version(state_kind,state_key,state_subkey,changed_at,conflict_rank,replica_id,replica_seq,body,book_key) VALUES('book_add',?1,'',0,0,'',0,?2,?1)", rusqlite::params![hash, number.to_string().as_bytes()]).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO sync_state_version(state_kind,state_key,state_subkey,changed_at,conflict_rank,replica_id,replica_seq,body,book_key) VALUES('book_add',?1,'',0,0,'',0,?2,?1)",
+                    rusqlite::params![hash, number.to_string().as_bytes()],
+                )
+                .unwrap();
         }
         for (full, kinds, expected) in [(true, "[]", 1), (false, "[\"book_add\"]", 1), (false, "[\"reading_position\"]", 0)] {
             let mut bodies = Vec::new();
@@ -651,7 +595,7 @@ mod tests {
     fn addition_and_enrichment_project_only_the_final_metadata() {
         let db = Database::open(":memory:").unwrap();
         db.initialize_library().unwrap();
-        let hash = BookId::new(&"e".repeat(64));
+        let hash = BookId::from_bytes([0xee; 32]);
         db.connection.fixtures_insert_book(&hash).unwrap();
         db.connection.fixtures_create_transaction_probe().unwrap();
         db.connection.fixtures_track_subject_projection_writes().unwrap();
@@ -674,18 +618,18 @@ mod tests {
         let subjects = query_rows(|callback| db.connection.taxonomy_book_subjects(&book, callback), |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(subjects, ["Enriched"]);
         db.connection.fixtures_guard_non_reading_projection_writes().unwrap();
-        db.update_reading_position(&hash, "epubcfi(/6/2)", Some(0.25), Some("Chapter")).unwrap();
-        assert_eq!(db.reading_position(&hash).unwrap().as_deref(), Some("epubcfi(/6/2)"));
+        db.update_reading_position(&hash, &BookLocation::Epub(EpubCfi::parse("epubcfi(/6/2)").unwrap()), Some(0.25), Some(&"Chapter".into())).unwrap();
+        assert_eq!(db.reading_position(&hash).unwrap(), Some(BookLocation::Epub(EpubCfi::parse("epubcfi(/6/2)").unwrap())));
         assert_eq!(db.browse_book_detail(&hash).unwrap().book.title, "File title");
         assert_eq!(db.connection.fixtures_read_transaction_probe(|row| row.get::<_, i64>(0)).unwrap(), 1);
 
         db.connection.fixtures_drop_non_reading_projection_guards().unwrap();
         db.write(|tx| {
-            tx.pull_mark_book_dirty(&hash)?;
+            tx.mark_book(hash);
             Ok(())
         })
         .unwrap();
-        assert_eq!(db.reading_position(&hash).unwrap().as_deref(), Some("epubcfi(/6/2)"));
+        assert_eq!(db.reading_position(&hash).unwrap(), Some(BookLocation::Epub(EpubCfi::parse("epubcfi(/6/2)").unwrap())));
         assert_eq!(db.connection.fixtures_read_transaction_probe(|row| row.get::<_, i64>(0)).unwrap(), 1, "unchanged projection must not rewrite metadata");
     }
 }

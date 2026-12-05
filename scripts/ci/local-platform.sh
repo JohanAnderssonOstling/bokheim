@@ -55,12 +55,11 @@ case "$platform" in
     ;;
   android)
     : "${ANDROID_CERT_SHA256:?Production certificate SHA-256 is required}"
-    # Cargo and Gradle stage native libraries from the same persistent cache.
-    cargo check --release -p client-platform-android --target aarch64-linux-android
+    # Gradle builds Rust with its configured NDK and stages libraries under target.
     gradle -p apps/desktop-gpui/android --no-daemon assembleRelease
     cp apps/desktop-gpui/android/build/outputs/apk/release/*-release.apk "$output/Bokheim-Android-arm64.apk"
     version=$(python3 -c 'import tomllib; print(tomllib.load(open("apps/desktop-gpui/Cargo.toml", "rb"))["package"]["version"])')
-    cargo run --release -p linux-update-host --example release_metadata -- "$version" > "$output/build-compatibility.json"
+    cargo run --release -p native-update-host --example release_metadata -- "$version" > "$output/build-compatibility.json"
     python3 apps/desktop-gpui/android/verify-package.py \
       --cert-sha256 "$ANDROID_CERT_SHA256" --version "$version" \
       --apk "$output/Bokheim-Android-arm64.apk" --metadata "$output/build-compatibility.json" \

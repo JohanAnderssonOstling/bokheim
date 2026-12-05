@@ -29,13 +29,12 @@ fn rendering_keeps_simple_annotations_in_rotated_cropped_display_coordinates() -
         let bytes = annotated_streaming_fixture(rotation);
         let (_, metadata, _) = inspect_reader_metadata(Cursor::new(bytes.clone()))?;
         assert!(metadata.valid_for(&metadata.book_id));
-        assert!(metadata.annotations.is_empty());
         let document = PdfDocumentSession::from_reader("annotations", Cursor::new(bytes))?;
         let rendered = document.render_page_for_display(PageRenderKey::new(0, 320))?;
         let annotations = rendered.embedded_annotations();
         assert_eq!(annotations.len(), 2, "complex and app-owned annotations must be omitted");
         assert_eq!(annotations[0].note, "Imported highlight");
-        assert_eq!(annotations[1].kind, PdfStoredAnnotationKind::Note);
+        assert_eq!(annotations[1].kind, book_model::PdfStoredAnnotationKind::Note);
         assert_eq!(annotations[1].note, "Imported note");
         let rect = annotations[0].rects[0];
         let expected = if rotation == 0 { [40.0 / 560.0, 128.0 / 720.0, 180.0 / 560.0, 32.0 / 720.0] } else { [560.0 / 720.0, 40.0 / 560.0, 32.0 / 720.0, 180.0 / 560.0] };
@@ -48,7 +47,7 @@ fn rendering_keeps_simple_annotations_in_rotated_cropped_display_coordinates() -
 
 #[test]
 fn render_window_scales_with_settings_and_prioritizes_visible_pages() {
-    let mut info = PdfDocumentInfo { source_name: "window".into(), pages: vec![PdfPageInfo { width_points: 600.0, height_points: 800.0 }; 30], outline: vec![], right_to_left: false };
+    let mut info = PdfDocumentInfo { source_name: "window".into(), pages: vec![PdfPageSize { width_points: 600.0, height_points: 800.0 }; 30], outline: vec![], right_to_left: false };
     assert_eq!(info.render_window(10, &[10], 1), vec![10, 11]);
     assert_eq!(info.render_window(10, &[10, 11], 2), vec![10, 11, 12, 9]);
     assert_eq!(info.render_window(10, &[10, 11, 12, 13], 4), vec![10, 11, 12, 13, 14, 15, 16, 9]);

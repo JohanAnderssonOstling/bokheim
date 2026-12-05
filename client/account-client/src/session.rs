@@ -1,8 +1,9 @@
+use operation_failure::{Classified, Failure};
 use crate::Url;
+use account_contract::http::WireError;
 use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::{self, Formatter};
-use sync_common::http::WireError;
 use url::ParseError;
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -41,9 +42,11 @@ impl std::error::Error for AuthError {
             Self::Http(error) => Some(error),
             Self::Runtime(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::Wire(WireError::UnsupportedVersion(_)) => Some(&Failure::ClientUpgradeRequired),
             Self::Wire(error) => Some(error),
             Self::Url(error) => Some(error),
-            Self::InvalidData(_) | Self::PasswordTooLong | Self::SignInRequired(_) => None,
+            Self::SignInRequired(_) => Some(&Failure::SignInRequired),
+            Self::InvalidData(_) | Self::PasswordTooLong => None,
         }
     }
 }
@@ -59,12 +62,6 @@ impl AuthError {
 
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Http(error) if error.status() == Some(StatusCode::UNAUTHORIZED))
-    }
-
-    /// The server refused the request as made (400 or 409): sending it again
-    /// cannot succeed.
-    pub fn is_rejected(&self) -> bool {
-        matches!(self, Self::Http(error) if matches!(error.status(), Some(StatusCode::BAD_REQUEST | StatusCode::CONFLICT)))
     }
 }
 
@@ -240,4 +237,8 @@ mod tests {
         let invalid = serde_json::json!({ "server_url": "https://example.com", "user_id": "user-1", "email": "reader@example.com", "token": TEST_TOKEN, "expires_at": 0, "refresh_token": null, "refresh_expires_at": null });
         assert!(serde_json::from_value::<Session>(invalid).is_err());
     }
+}
+
+impl Classified for AuthError {
+    fn failure(&self) -> Option<Failure> { Failure::from_error(self) }
 }

@@ -14,7 +14,7 @@ pub(crate) mod native;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
 
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug)]
 pub struct AppStartupState {
     pub default_library_root: String,
     pub dictionary_storage_root: String,
@@ -31,6 +31,6 @@ pub(crate) fn client(backend: Arc<AppBackend>, stopped: Option<oneshot::Sender<(
     }
     let management = ManagementClient::local(backend.library_service.clone(), backend.clone());
     let account = AccountClient::local(backend.account_service.clone(), backend.clone());
-    let preferences = app_preferences::Client::local(backend.preferences.clone(), backend.executor.clone(), backend);
-    AppClient { account, management, preferences }
+    let preferences = app_preferences::Client::local(backend.preferences.clone(), backend.clone());
+    AppClient { backend, account, management, preferences }
 }

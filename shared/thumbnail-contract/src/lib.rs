@@ -30,3 +30,6 @@ pub struct ThumbnailVersions {
     #[serde(with = "serde_bytes")]
     pub high_density: Vec<u8>,
 }
+
+/// Maximum encoded size of a synchronized JPEG cover.
+pub const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;

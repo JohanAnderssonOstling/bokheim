@@ -40,11 +40,6 @@ pub fn inspect_mobi_with_frontmatter(path: &Path, reader: impl Read + Seek + Sen
     Ok(InspectedBook { metadata, toc, pdf: None, audiobook: None })
 }
 
-#[cfg(test)]
-fn metadata_from_raw(path: &Path, raw: &MobiMetadata) -> MetadataResult<BookRecord> {
-    metadata_from_declared(path, book_content::mobi::declared_metadata(raw))
-}
-
 pub fn inspect_mobi_pages_reader(path: &Path, reader: impl Read) -> MetadataResult<BookRecord> {
     let (metadata, text) = book_content::mobi::inspect_text(reader)?;
     inspect_mobi_frontmatter(metadata_from_declared(path, metadata)?, &text)
@@ -102,7 +97,7 @@ mod tests {
     fn invalid_asin_uuid_is_not_identity_and_mislabelled_isbn_is_recovered() {
         let mut raw = MobiMetadata::default();
         raw.exth.records.insert(ExthRecord::Asin, vec![b"9780192854216".to_vec(), b"814e491c-9ed1-43a5-b4ee-517c1a9b772c".to_vec()]);
-        let book = metadata_from_raw(Path::new("book.mobi"), &raw).unwrap();
+        let book = metadata_from_declared(Path::new("book.mobi"), book_content::mobi::declared_metadata(&raw)).unwrap();
         assert_eq!(book.book.identifiers.len(), 1);
         assert_eq!(book.book.identifiers[0].scheme(), &Scheme::Isbn);
     }

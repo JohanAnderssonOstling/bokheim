@@ -1,7 +1,9 @@
+use operation_failure::{Classified, Failure};
 use crate::{AccountStatus, AuthError, Session, Url};
+use library_registry::LibraryRegistry;
+use std::error::Error;
 use std::fmt;
 use std::future::Future;
-use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, watch};
@@ -10,23 +12,6 @@ use tokio::sync::{Mutex, watch};
 pub type SessionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
 pub type SessionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
-/// Persistence supplied by the application; writes complete before session readers are notified.
-pub trait SessionPersistence: Clone + fmt::Debug + Send + Sync + 'static {
-    /// Runs a complete state-and-persistence operation on the storage owner.
-    /// Dispatch must happen before acquiring a session state lock.
-    fn run<T: Send + 'static>(&self, operation: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
-        Ok(operation())
-    }
-
-    fn run_async<T: Send + 'static>(&self, operation: impl FnOnce() -> T + Send + 'static) -> SessionFuture<'_, io::Result<T>> {
-        Box::pin(async move { self.run(operation) })
-    }
-
-    fn load_account_session(&self) -> io::Result<Option<Session>>;
-    fn save_account_session(&self, session: &Session) -> io::Result<()>;
-    fn clear_account_session(&self) -> io::Result<()>;
-}
 
 const EXPIRY_SAFETY_WINDOW_SECONDS: i64 = 60;
 const REFRESH_WINDOW_SECONDS: i64 = 15 * 60;
@@ -40,7 +25,7 @@ struct SessionState {
 #[derive(Debug)]
 pub enum AccountSessionError {
     Authentication(AuthError),
-    Persistence(io::Error),
+    Persistence(Box<dyn Error + Send + Sync>),
     Poisoned,
     Changed,
     DeletionIdentityMismatch,
@@ -58,19 +43,20 @@ impl fmt::Display for AccountSessionError {
     }
 }
 
-impl std::error::Error for AccountSessionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl Error for AccountSessionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Authentication(error) => Some(error),
-            Self::Persistence(error) => Some(error),
-            Self::Poisoned | Self::Changed | Self::DeletionIdentityMismatch => None,
+            Self::Persistence(error) => Some(error.as_ref()),
+            Self::Changed | Self::DeletionIdentityMismatch => Some(&Failure::AccountChanged),
+            Self::Poisoned => None,
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct AccountSession<P: SessionPersistence> {
-    persistence: P,
+pub struct AccountSession {
+    registry: LibraryRegistry,
     server: Url,
     state: Arc<RwLock<SessionState>>,
     refresh: Arc<Mutex<()>>,
@@ -78,15 +64,16 @@ pub struct AccountSession<P: SessionPersistence> {
     status: watch::Sender<AccountStatus>,
 }
 
-impl<P: SessionPersistence> AccountSession<P> {
-    pub fn load(persistence: P, server: Url) -> Result<Self, AccountSessionError> {
-        let mut session = persistence.load_account_session().map_err(AccountSessionError::Persistence)?;
+impl AccountSession {
+    pub fn load(registry: LibraryRegistry, server: Url) -> Result<Self, AccountSessionError> {
+        let mut session =
+            registry.read_value("account_session").map_err(AccountSessionError::Persistence)?.map(|bytes| serde_json::from_slice::<Session>(&bytes).map_err(|error| AccountSessionError::Persistence(error.into()))).transpose()?;
         if session.as_ref().is_some_and(|session| !Self::is_usable(session, &server)) {
-            persistence.clear_account_session().map_err(AccountSessionError::Persistence)?;
+            registry.remove_value("account_session").map_err(AccountSessionError::Persistence)?;
             session = None;
         }
         let status = watch::channel(AccountStatus::from_session(session.as_ref())).0;
-        Ok(Self { persistence, server, state: Arc::new(RwLock::new(SessionState { session, generation: 0 })), refresh: Arc::new(Mutex::new(())), changes: watch::channel(0).0, status })
+        Ok(Self { registry, server, state: Arc::new(RwLock::new(SessionState { session, generation: 0 })), refresh: Arc::new(Mutex::new(())), changes: watch::channel(0).0, status })
     }
 
     pub fn server_url(&self) -> &Url {
@@ -97,28 +84,15 @@ impl<P: SessionPersistence> AccountSession<P> {
         self.changes.subscribe()
     }
 
+    /// Published local identity. Reading it never reloads or refreshes a session.
+    pub fn status(&self) -> AccountStatus {
+        self.status.borrow().clone()
+    }
+
     /// Observe persisted login, logout, and identity changes. Token renewal for
     /// the same identity leaves this subscription unchanged.
     pub fn subscribe_status(&self) -> watch::Receiver<AccountStatus> {
         self.status.subscribe()
-    }
-
-    /// Read the latest usable session without performing persistence or refresh work.
-    pub fn credentials_session(&self) -> Option<Session> {
-        self.state.read().ok()?.session.as_ref().filter(|session| !Self::is_expired(session)).cloned()
-    }
-
-    pub fn restore_if_empty(&self) -> Result<Option<Session>, AccountSessionError> {
-        self.with_storage(|this, state| {
-            if state.session.is_none() {
-                if let Some(restored) = this.persistence.load_account_session().map_err(AccountSessionError::Persistence)? {
-                    let usable = Self::is_usable(&restored, &this.server);
-                    this.replace(state, usable.then_some(restored))?;
-                }
-            }
-            this.remove_expired(state)?;
-            Ok(state.session.clone())
-        })
     }
 
     pub fn current(&self) -> Result<Option<Session>, AccountSessionError> {
@@ -134,8 +108,15 @@ impl<P: SessionPersistence> AccountSession<P> {
     }
 
     pub async fn session(&self) -> Result<Option<Session>, AccountSessionError> {
+        // Expiry cleanup needs persistence; ordinary reads use published memory.
+        {
+            let state = self.state.read().map_err(|_| AccountSessionError::Poisoned)?;
+            if state.session.as_ref().is_none_or(|session| !Self::is_expired(session)) {
+                return Ok(state.session.clone());
+            }
+        }
         let account = self.clone();
-        self.persistence.run_async(move || account.current()).await.map_err(AccountSessionError::Persistence)?
+        self.registry.access(move |_| Ok(account.current())).await.map_err(AccountSessionError::Persistence)?
     }
 
     fn remove_expired(&self, state: &mut SessionState) -> Result<(), AccountSessionError> {
@@ -164,8 +145,7 @@ impl<P: SessionPersistence> AccountSession<P> {
     /// A completed deletion must not clear a different account signed in
     /// while the server request was in flight.
     pub fn clear_user(&self, user_id: &str) -> Result<(), AccountSessionError> {
-        let user_id = user_id.to_owned();
-        self.with_storage(move |this, state| {
+        self.with_storage(|this, state| {
             if state.session.as_ref().is_some_and(|session| session.user_id() == user_id) {
                 this.replace(state, None)?;
             }
@@ -173,25 +153,14 @@ impl<P: SessionPersistence> AccountSession<P> {
         })
     }
 
-    fn with_storage<T: Send + 'static>(&self, operation: impl FnOnce(&Self, &mut SessionState) -> Result<T, AccountSessionError> + Send + 'static) -> Result<T, AccountSessionError> {
-        let this = self.clone();
-        self.persistence
-            .run(move || {
-                let mut state = this.state.write().map_err(|_| AccountSessionError::Poisoned)?;
-                operation(&this, &mut state)
-            })
-            .map_err(AccountSessionError::Persistence)?
+    fn with_storage<T>(&self, operation: impl FnOnce(&Self, &mut SessionState) -> Result<T, AccountSessionError>) -> Result<T, AccountSessionError> {
+        let mut state = self.state.write().map_err(|_| AccountSessionError::Poisoned)?;
+        operation(self, &mut state)
     }
 
     async fn with_storage_async<T: Send + 'static>(&self, operation: impl FnOnce(&Self, &mut SessionState) -> Result<T, AccountSessionError> + Send + 'static) -> Result<T, AccountSessionError> {
         let this = self.clone();
-        self.persistence
-            .run_async(move || {
-                let mut state = this.state.write().map_err(|_| AccountSessionError::Poisoned)?;
-                operation(&this, &mut state)
-            })
-            .await
-            .map_err(AccountSessionError::Persistence)?
+        self.registry.access(move |_| Ok(this.with_storage(operation))).await.map_err(AccountSessionError::Persistence)?
     }
 
     /// Called on the storage owner: persistence completes before publishing
@@ -206,9 +175,10 @@ impl<P: SessionPersistence> AccountSession<P> {
             if !Self::is_usable(session, &self.server) {
                 return Err(AccountSessionError::Authentication(AuthError::InvalidData("cannot adopt an expired session or a session from another server".to_owned())));
             }
-            self.persistence.save_account_session(session).map_err(AccountSessionError::Persistence)?;
+            let bytes = serde_json::to_vec_pretty(session).map_err(|error| AccountSessionError::Persistence(error.into()))?;
+            self.registry.write_value("account_session", &bytes).map_err(AccountSessionError::Persistence)?;
         } else {
-            self.persistence.clear_account_session().map_err(AccountSessionError::Persistence)?;
+            self.registry.remove_value("account_session").map_err(AccountSessionError::Persistence)?;
         }
         state.session = session;
         state.generation += 1;
@@ -297,22 +267,6 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[derive(Clone, Debug, Default)]
-    struct MemoryPersistence(Arc<RwLock<Option<Session>>>);
-    impl SessionPersistence for MemoryPersistence {
-        fn load_account_session(&self) -> io::Result<Option<Session>> {
-            Ok(self.0.read().unwrap().clone())
-        }
-        fn save_account_session(&self, session: &Session) -> io::Result<()> {
-            *self.0.write().unwrap() = Some(session.clone());
-            Ok(())
-        }
-        fn clear_account_session(&self) -> io::Result<()> {
-            *self.0.write().unwrap() = None;
-            Ok(())
-        }
-    }
-
     fn session(token: char) -> Session {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         Session::try_new("https://example.com".parse().unwrap(), "user".into(), "reader@example.com".into(), token.to_string().repeat(43), now + 120, "r".repeat(43), now + 3600).unwrap()
@@ -320,21 +274,23 @@ mod tests {
 
     #[test]
     fn completed_deletion_clears_only_the_deleted_users_credentials() {
-        let persistence = MemoryPersistence::default();
+        let root = tempfile::tempdir().unwrap();
+        let persistence = LibraryRegistry::open(root.path().to_string_lossy()).unwrap();
         let account = AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap();
         account.set(session('a')).unwrap();
         account.clear_user("previous-user").unwrap();
         assert!(account.current().unwrap().is_some(), "a newer account must stay signed in");
-        assert!(persistence.load_account_session().unwrap().is_some());
+        assert!(AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap().current().unwrap().is_some());
         account.clear_user("user").unwrap();
-        assert!(account.credentials_session().is_none());
-        assert!(persistence.load_account_session().unwrap().is_none());
+        assert!(account.current().unwrap().is_none());
+        assert!(AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap().current().unwrap().is_none());
         account.clear_user("user").unwrap();
     }
 
     #[tokio::test]
     async fn rejected_current_token_refreshes_early_but_stale_rejections_reuse_the_session() {
-        let persistence = MemoryPersistence::default();
+        let root = tempfile::tempdir().unwrap();
+        let persistence = LibraryRegistry::open(root.path().to_string_lossy()).unwrap();
         let account = AccountSession::load(persistence, "https://example.com".parse().unwrap()).unwrap();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         let initial = Session::try_new("https://example.com".parse().unwrap(), "user".into(), "reader@example.com".into(), "a".repeat(43), now + 3600, "r".repeat(43), now + 7200).unwrap();
@@ -351,7 +307,8 @@ mod tests {
     async fn delayed_refresh_cannot_restore_logout_or_overwrite_login() {
         for replacement in [None, Some(session('c'))] {
             for rejected in [false, true] {
-                let persistence = MemoryPersistence::default();
+                let root = tempfile::tempdir().unwrap();
+                let persistence = LibraryRegistry::open(root.path().to_string_lossy()).unwrap();
                 let account = AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap();
                 account.set(session('a')).unwrap();
                 let credentials = account.clone();
@@ -360,7 +317,11 @@ mod tests {
                 let refresh = account.refresh_using(None, |_| async move {
                     started_tx.send(()).unwrap();
                     resume_rx.await.unwrap();
-                    if rejected { Err(AuthError::InvalidData("refresh rejected".into())) } else { Ok(session('b')) }
+                    if rejected {
+                        Err(AuthError::InvalidData("refresh rejected".into()))
+                    } else {
+                        Ok(session('b'))
+                    }
                 });
                 let supersede = async {
                     started_rx.await.unwrap();
@@ -374,24 +335,29 @@ mod tests {
                 let expected = replacement.as_ref().map(|session| session.token().to_owned());
                 assert!(matches!(result, Err(AccountSessionError::Changed)));
                 assert_eq!(account.current().unwrap().map(|session| session.token().to_owned()), expected);
-                assert_eq!(persistence.load_account_session().unwrap().map(|session| session.token().to_owned()), expected);
-                assert_eq!(credentials.credentials_session().map(|credentials| credentials.token().to_owned()), expected);
+                assert_eq!(AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap().current().unwrap().map(|session| session.token().to_owned()), expected);
+                assert_eq!(credentials.current().unwrap().map(|credentials| credentials.token().to_owned()), expected);
             }
         }
     }
 
     #[tokio::test]
     async fn refresh_publishes_to_existing_credentials_readers_and_persistence() {
-        let persistence = MemoryPersistence::default();
+        let root = tempfile::tempdir().unwrap();
+        let persistence = LibraryRegistry::open(root.path().to_string_lossy()).unwrap();
         let account = AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap();
         let credentials = account.clone();
         account.set(session('a')).unwrap();
         account.refresh_using(None, |_| async { Ok(session('b')) }).await.unwrap();
-        assert_eq!(credentials.credentials_session().unwrap().token(), session('b').token());
-        assert_eq!(persistence.load_account_session().unwrap().unwrap().token(), session('b').token());
+        assert_eq!(credentials.current().unwrap().unwrap().token(), session('b').token());
+        assert_eq!(AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap().current().unwrap().unwrap().token(), session('b').token());
         account.refresh_using(None, |_| async { Err(AuthError::InvalidData("revoked".into())) }).await.unwrap_err();
         assert!(account.current().unwrap().is_none());
-        assert!(persistence.load_account_session().unwrap().is_none());
-        assert!(credentials.credentials_session().is_none());
+        assert!(AccountSession::load(persistence.clone(), "https://example.com".parse().unwrap()).unwrap().current().unwrap().is_none());
+        assert!(credentials.current().unwrap().is_none());
     }
+}
+
+impl Classified for AccountSessionError {
+    fn failure(&self) -> Option<Failure> { Failure::from_error(self) }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "annotation-editor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+kobo = ["ui-components/kobo"]
+
+[dependencies]
+book-model = { path = "../../shared/book-model", default-features = false }
+library-backend = { path = "../library-backend", default-features = false }
+ui-components = { path = "../../apps/components", default-features = false }
+ui-text = { path = "../../apps/ui-text" }
+gpui.workspace = true
+gpui-component.workspace = true
+web-time = "1"

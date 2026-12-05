@@ -2,28 +2,30 @@ use ui_text::text;
 
 mod annotation_paint;
 mod ruler;
+mod search;
 mod selection;
 mod session;
 mod touch;
 pub use ruler::ReadingRulerStyle;
+pub use session::PdfPreparation;
 
-use fixed_page::{DISPLAY_CACHE_BUDGET, PageCache, PageImage, PageSwipe, PageZoom};
+use book_model::{AnnotationStyle, PdfStoredAnnotation};
+use fixed_page::{DISPLAY_CACHE_BUDGET, LINE_SCROLL_HEIGHT, PageCache, PageEvent, PageImage, PageScroll, PageViewport, PageZoom, effective_page_gap, flow_scroll_delta};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Axis, Bounds, ClipboardItem, ContentMask, Context, Corners, DispatchPhase, Element, ElementId, EventEmitter, FocusHandle, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, LongPressEvent, MouseButton,
-    MouseMoveEvent, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, Style, Task, TouchEvent, TouchId, TouchPhase, Window, canvas, container_query, div, fill, point, px, rgba, size,
+    MouseMoveEvent, PinchEvent, Pixels, Point, Render, ScrollHandle, ScrollWheelEvent, Style, Task, TouchEvent, TouchId, TouchPhase, Window, canvas, container_query, div, fill, point, px, rgba, size,
 };
 use gpui_component::ElementExt;
 use gpui_image_eviction::track_image;
 use image::RgbaImage;
 use pdf_reader_core::{
-    DISPLAY_TILE_HEIGHT, FitWidthAnchor, FitWidthAnchorPager, FitWidthColumn, FitWidthPage, FitWidthPlan, FitWidthViewport, NormalizedRect, PageRenderKey, PdfDocumentInfo, PdfDocumentSession, PdfPageGeometry, PdfPageTextLayout, PdfResult,
-    PdfSearchHit, PdfTextSelection, PixelCrop, ReaderInteractionStyle, SelectionGranularity, SelectionOptions,
+    DISPLAY_TILE_HEIGHT, FitWidthAnchor, FitWidthAnchorPager, FitWidthColumn, FitWidthPage, FitWidthPlan, FitWidthViewport, NormalizedRect, PageRenderKey, PageTextGeometry, PdfDocumentInfo, PdfPageGeometry, PdfResult, PdfSearchHit,
+    PdfTextSelection, PixelCrop, ReaderInteractionStyle, SelectionGranularity, SelectionOptions,
 };
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,15 +35,12 @@ use web_time::Instant;
 // PDF raster cost grows with area. A 64px bucket keeps resize cache reuse
 // without routinely producing far more pixels than the viewport can display.
 const RENDER_WIDTH_BUCKET: f32 = 64.0;
-const SEARCH_PAGE_CHUNK: usize = 1;
-const LINE_SCROLL_HEIGHT: f32 = 16.0;
 const TEXT_HIT_TOLERANCE_PX: f32 = 8.0;
 const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 10.0;
 /// US Letter, used only until the real page size is known.
 const DEFAULT_PAGE_WIDTH_POINTS: f32 = 612.0;
 const DEFAULT_PAGE_HEIGHT_POINTS: f32 = 792.0;
-const FIT_WIDTH_SURFACE_PADDING: f32 = 0.0;
 const WHEEL_SCROLL_END_DELAY: Duration = Duration::from_millis(150);
 const SMOOTH_SCROLL_DURATION: Duration = Duration::from_millis(120);
 const DEFAULT_AVAILABLE_WIDTH: f32 = 948.0;
@@ -80,73 +79,15 @@ struct ResolvedLayout {
     zoom: f32,
 }
 
-/// A reading position in the original, untrimmed PDF. Display-column
-/// coordinates are converted explicitly before updating it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PdfSourcePosition {
-    page_index: usize,
-    page_y: f32,
-}
-
-impl PdfSourcePosition {
-    fn new(page_index: usize, page_y: f32) -> Self {
-        Self { page_index, page_y: page_y.clamp(0.0, 1.0) }
-    }
-
-    pub fn page_index(self) -> usize {
-        self.page_index
-    }
-
-    pub fn page_y(self) -> f32 {
-        self.page_y
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum PdfViewEvent {
-    SelectionAdjustmentStarted,
-    NavigationJump {
-        from: PdfSourcePosition,
-    },
-    /// An exact document position, including movement inside one PDF page.
-    PositionChanged {
-        position: PdfSourcePosition,
-        total: usize,
-    },
-    SearchChanged {
-        current: usize,
-        total: usize,
-    },
-    AnnotationActivated {
-        id: String,
-        position: Point<Pixels>,
-    },
-    PageTapped,
     /// A pinch finished; persist its resulting fit mode and zoom.
     ZoomChanged {
         mode: PdfZoomMode,
     },
-    /// A right-click lookup when no text is selected.
-    WordSelected {
-        selection: PdfDocumentSelectionSnapshot,
-        position: Point<Pixels>,
-    },
-    /// Published after painting, when window-space passage geometry is current.
-    PassageBoundsChanged {
-        bounds: Option<Bounds<Pixels>>,
-    },
     /// Cached text layers or the visible page regions changed.
     TextLayersChanged,
-    EmbeddedAnnotations(Vec<pdf_view_common::PdfStoredAnnotation>),
-    LoadFailed(pdf_reader_core::PdfError),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PdfAnnotationStyle {
-    Highlight,
-    Underline,
-    Squiggly,
-    Strikethrough,
+    EmbeddedAnnotations(Vec<PdfStoredAnnotation>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,7 +96,7 @@ pub struct PdfAnnotationOverlay {
     pub page_index: usize,
     /// Untrimmed, normalized PDF page coordinates.
     pub rects: Vec<NormalizedRect>,
-    pub style: PdfAnnotationStyle,
+    pub style: AnnotationStyle,
     /// Packed as `0xRRGGBBAA`.
     pub color: u32,
 }
@@ -168,13 +109,6 @@ pub struct PdfSelectionSnapshot {
     pub rects: Vec<NormalizedRect>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct PdfDocumentSelectionSnapshot {
-    pub text: String,
-    /// Selected passages in document order, in untrimmed page coordinates.
-    pub pages: Vec<PdfSelectionSnapshot>,
-}
-
 struct SelectedPdfPage {
     page_index: usize,
     selection: Arc<PdfTextSelection>,
@@ -182,7 +116,7 @@ struct SelectedPdfPage {
 }
 
 struct SelectionTextPage {
-    layout: Arc<PdfPageTextLayout>,
+    layout: Arc<PageTextGeometry>,
     crop: NormalizedRect,
 }
 
@@ -204,7 +138,7 @@ struct PdfScrollAnimation {
     started_at: Instant,
     /// Line navigation settles at its original source anchor, preserving the
     /// same text boundary even when its distance reaches a viewport edge.
-    target_anchor: Option<PdfSourcePosition>,
+    target_anchor: Option<FitWidthAnchor>,
 }
 
 impl PdfScrollAnimation {
@@ -221,17 +155,26 @@ impl PdfScrollAnimation {
     }
 }
 
+#[derive(Default)]
+struct SelectionDrag {
+    anchor: (usize, usize),
+    // A handle press keeps the existing selection until the first movement.
+    active: Option<(usize, (f32, f32))>,
+    position: Option<Point<Pixels>>,
+    scroll_tick: Option<Instant>,
+    touch: Option<(TouchId, Point<Pixels>)>,
+}
+
 pub struct PdfView {
     session: Option<session::Session>,
-    info: Option<PdfDocumentInfo>,
     pages: Vec<(usize, Arc<DisplayPage>)>,
     annotation_regions: Vec<(usize, NormalizedRect)>,
     display_cache: DisplayPageCache,
     paper_color: [u8; 3],
     ink_color: [u8; 3],
     /// The only durable reading position: untrimmed PDF page coordinates.
-    source_position: PdfSourcePosition,
-    pending_jump_origin: Cell<Option<PdfSourcePosition>>,
+    source_position: FitWidthAnchor,
+    pending_jump_origin: Cell<Option<usize>>,
     page_geometry: HashMap<PageGeometryKey, PdfPageGeometry>,
     geometry_loading: bool,
     fit_width_plan: FitWidthPlan,
@@ -250,35 +193,19 @@ pub struct PdfView {
     /// Device pixels per logical pixel, sampled from the window each frame so
     /// pages are rastered at the resolution they are actually painted at.
     device_pixel_ratio: f32,
-    available_width: f32,
-    available_height: f32,
-    surface_bounds: Bounds<Pixels>,
-    pan_x: f32,
+    viewport: PageViewport,
     page_gap: f32,
     trim_margins: bool,
-    load_generation: u64,
     render_generation: u64,
     pending_render: Option<(u64, Vec<PageRenderKey>)>,
-    search_generation: u64,
-    search_in_flight: bool,
-    pending_search: Option<(u64, String)>,
     rendering: bool,
     error: Option<String>,
-    selection_anchor: Option<(f32, f32)>,
-    selection_anchor_source_index: Option<usize>,
-    selection_active: Option<(f32, f32)>,
-    selection_active_page: Option<usize>,
-    selection_drag_position: Option<Point<Pixels>>,
-    selection_scroll_tick: Option<Instant>,
+    selection_drag: Option<SelectionDrag>,
     tap_start: Option<(Point<Pixels>, Instant)>,
     touch_selection_handles_visible: bool,
-    touch_selection_id: Option<TouchId>,
-    touch_selection_offset: Point<Pixels>,
     touch_momentum: gpui::TouchScroll,
     touch_scroll_offset: Point<Pixels>,
     touch_scroll_axis: Option<Axis>,
-    selection_page: Option<usize>,
-    selection_page_column: Option<u32>,
     selection_granularity: SelectionGranularity,
     selection: Vec<SelectedPdfPage>,
     /// Retain text while dragging through new viewports, without pinning rasters.
@@ -299,10 +226,6 @@ pub struct PdfView {
     flow_offset: f32,
     wheel_delta: f32,
     wheel_debounce: Option<Task<()>>,
-    touchpad: components::TouchpadNavigation,
-    /// How far the finger has travelled on both axes, while a touch swipe is
-    /// in progress.
-    touch_swipe: PageSwipe,
     swipe_preview: components::SwipePreview,
     page_turn: Option<PageTurn<PdfFlowSnapshot>>,
     scroll_animation: Option<PdfScrollAnimation>,
@@ -312,7 +235,7 @@ pub struct PdfView {
 
 struct DisplayPage {
     raster: PageImage,
-    text_layout: Arc<PdfPageTextLayout>,
+    text_layout: Arc<PageTextGeometry>,
     ruler_lines: Arc<[ruler::TextLine]>,
     raster_crop: PixelCrop,
     page_crop: NormalizedRect,
@@ -429,42 +352,23 @@ struct PdfPagePrepaint {
 #[derive(Clone, Copy)]
 struct PdfInteractionTarget {
     page_index: usize,
-    column: FitWidthColumn,
     page_point: (f32, f32),
     page_display_size: (f32, f32),
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
+impl EventEmitter<PageEvent> for PdfView {}
 
 impl PdfView {
-    pub fn from_bytes(source_name: String, bytes: Vec<u8>, initial_page: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn from_preparation(preparation: PdfPreparation, initial_page: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut view = Self::empty(initial_page, window, cx);
-        view.start_load(move || PdfDocumentSession::from_bytes(source_name, bytes), cx);
-        view
-    }
-
-    pub fn from_reader<R>(source_name: String, reader: R, initial_page: usize, window: &mut Window, cx: &mut Context<Self>) -> Self
-    where
-        R: Read + Seek + Send + 'static,
-    {
-        let mut view = Self::empty(initial_page, window, cx);
-        view.start_load(move || PdfDocumentSession::from_reader(source_name, reader), cx);
-        view
-    }
-
-    /// Metadata has already been matched to the opened remote revision by the backend.
-    pub fn from_reader_with_metadata<R>(source_name: String, reader: R, metadata: Option<pdf_reader_core::PdfReaderMetadata>, initial_page: usize, window: &mut Window, cx: &mut Context<Self>) -> Self
-    where
-        R: Read + Seek + Send + 'static,
-    {
-        let mut view = Self::empty(initial_page, window, cx);
-        view.start_load(
-            move || {
-                let book_id = metadata.as_ref().map(|m| m.book_id.clone()).unwrap_or_default();
-                PdfDocumentSession::from_reader_with_metadata(source_name, reader, &book_id, metadata)
-            },
-            cx,
-        );
+        let info = preparation.session.info();
+        view.right_to_left = info.right_to_left();
+        view.source_position = FitWidthAnchor::new(initial_page.min(info.page_count().saturating_sub(1)), 0.0);
+        view.session = Some(preparation.session);
+        view.rebuild_fit_width_plan();
+        // The owner installs preferences and subscriptions before page work emits events.
+        cx.defer_in(window, |view, _, cx| view.request_current_pages(cx));
         view
     }
 
@@ -473,13 +377,12 @@ impl PdfView {
         focus.focus(window, cx);
         Self {
             session: None,
-            info: None,
             pages: Vec::new(),
             annotation_regions: Vec::new(),
             display_cache: DisplayPageCache::new(DISPLAY_CACHE_BUDGET),
             paper_color: [255; 3],
             ink_color: [0; 3],
-            source_position: PdfSourcePosition::new(initial_page, 0.0),
+            source_position: FitWidthAnchor::new(initial_page, 0.0),
             pending_jump_origin: Cell::new(None),
             page_geometry: HashMap::new(),
             geometry_loading: false,
@@ -494,35 +397,19 @@ impl PdfView {
             zoom_mode: PdfZoomMode::default(),
             right_to_left: false,
             device_pixel_ratio: 1.0,
-            available_width: DEFAULT_AVAILABLE_WIDTH,
-            available_height: DEFAULT_AVAILABLE_HEIGHT,
-            surface_bounds: Bounds::default(),
-            pan_x: 0.0,
+            viewport: PageViewport { width: DEFAULT_AVAILABLE_WIDTH, height: DEFAULT_AVAILABLE_HEIGHT, ..Default::default() },
             page_gap: 0.0,
             trim_margins: true,
-            load_generation: 1,
             render_generation: 0,
             pending_render: None,
-            search_generation: 0,
-            search_in_flight: false,
-            pending_search: None,
             rendering: false,
             error: None,
-            selection_anchor: None,
-            selection_anchor_source_index: None,
-            selection_active: None,
-            selection_active_page: None,
-            selection_drag_position: None,
-            selection_scroll_tick: None,
+            selection_drag: None,
             tap_start: None,
             touch_selection_handles_visible: true,
-            touch_selection_id: None,
-            touch_selection_offset: Point::default(),
             touch_momentum: gpui::TouchScroll::default(),
             touch_scroll_offset: Point::default(),
             touch_scroll_axis: None,
-            selection_page: None,
-            selection_page_column: None,
             selection_granularity: SelectionGranularity::Word,
             selection: Vec::new(),
             selection_text: HashMap::new(),
@@ -540,8 +427,6 @@ impl PdfView {
             flow_offset: 0.0,
             wheel_delta: 0.0,
             wheel_debounce: None,
-            touchpad: components::TouchpadNavigation::default(),
-            touch_swipe: PageSwipe::default(),
             swipe_preview: components::SwipePreview::default(),
             page_turn: None,
             scroll_animation: None,
@@ -551,7 +436,7 @@ impl PdfView {
     }
 
     pub fn info(&self) -> Option<&PdfDocumentInfo> {
-        self.info.as_ref()
+        self.session.as_ref().map(|session| session.info())
     }
 
     pub fn current_page(&self) -> usize {
@@ -562,7 +447,7 @@ impl PdfView {
     }
 
     pub fn page_count(&self) -> usize {
-        self.info.as_ref().map(PdfDocumentInfo::page_count).unwrap_or(0)
+        self.info().map(PdfDocumentInfo::page_count).unwrap_or(0)
     }
 
     /// How many pages currently sit side by side. Chosen directly in
@@ -571,29 +456,25 @@ impl PdfView {
         self.resolve_layout().columns
     }
 
-    pub fn set_available_width(&mut self, available_width: f32, cx: &mut Context<Self>) {
-        self.set_available_size(available_width, self.available_height, cx);
-    }
-
     fn set_available_size(&mut self, available_width: f32, available_height: f32, cx: &mut Context<Self>) {
-        let width_changed = available_width.is_finite() && available_width > 0.0 && (self.available_width - available_width).abs() >= 1.0;
-        let height_changed = available_height.is_finite() && available_height > 0.0 && (self.available_height - available_height).abs() >= 1.0;
-        if !width_changed && !height_changed {
+        if !self.viewport.resize(available_width, available_height) {
             return;
         }
+        self.reflow(Some(self.current_page_position()), false, cx);
+    }
+
+    fn reflow(&mut self, position: Option<f32>, clear_selection: bool, cx: &mut Context<Self>) {
         self.scroll_animation = None;
         self.page_turn = None;
         self.swipe_preview.clear();
-        let page_position = self.current_page_position();
-        if width_changed {
-            self.available_width = available_width;
-        }
-        if height_changed {
-            self.available_height = available_height;
-        }
         self.rebuild_fit_width_plan();
-        self.restore_page_position(page_position);
+        if let Some(position) = position {
+            self.restore_page_position(position);
+        }
         self.preserve_reading_ruler(cx);
+        if clear_selection {
+            self.clear_selection();
+        }
         self.request_current_pages(cx);
         cx.notify();
     }
@@ -604,16 +485,8 @@ impl PdfView {
             return;
         }
         self.page_gap = page_gap.max(0.0);
-        self.scroll_animation = None;
-        self.page_turn = None;
-        self.swipe_preview.clear();
-        let position = self.current_page_position();
         self.plan_key = None;
-        self.rebuild_fit_width_plan();
-        self.restore_page_position(position);
-        self.preserve_reading_ruler(cx);
-        self.request_current_pages(cx);
-        cx.notify();
+        self.reflow(Some(self.current_page_position()), false, cx);
     }
 
     pub fn trim_margins(&self) -> bool {
@@ -621,18 +494,11 @@ impl PdfView {
     }
 
     pub fn set_trim_margins(&mut self, trim_margins: bool, cx: &mut Context<Self>) {
-        self.scroll_animation = None;
-        self.page_turn = None;
-        self.swipe_preview.clear();
         if self.trim_margins == trim_margins {
             return;
         }
         self.trim_margins = trim_margins;
-        self.rebuild_fit_width_plan();
-        self.preserve_reading_ruler(cx);
-        self.clear_selection();
-        self.request_current_pages(cx);
-        cx.notify();
+        self.reflow(None, true, cx);
     }
 
     pub fn can_previous_page(&self) -> bool {
@@ -648,11 +514,15 @@ impl PdfView {
         Some((columns.first()?.page_index(), columns.last()?.page_index()))
     }
 
-    pub fn full_page_position(&self) -> f32 {
-        self.current_page_position()
-    }
-
-    pub fn set_full_page_position(&mut self, full_page_position: f32, cx: &mut Context<Self>) {
+    /// Restore a source page and vertical position in one navigation update.
+    pub fn set_source_position(&mut self, position: FitWidthAnchor, cx: &mut Context<Self>) {
+        if position.page_index() >= self.page_count() || !position.page_y().is_finite() {
+            return;
+        }
+        if position != self.source_position {
+            self.remember_jump();
+        }
+        self.touch_momentum.cancel();
         self.pending_search_scroll = None;
         self.scroll_animation = None;
         self.page_turn = None;
@@ -661,30 +531,18 @@ impl PdfView {
             pager.clear_history();
         }
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
-        self.restore_page_position(full_page_position);
+        self.source_position = position;
+        self.restore_page_position(position.page_y());
+        self.clear_selection();
         self.request_current_pages(cx);
         cx.notify();
-    }
-
-    pub fn next_page(&mut self, cx: &mut Context<Self>) {
-        self.turn_page(true, cx);
-    }
-
-    pub fn previous_page(&mut self, cx: &mut Context<Self>) {
-        self.turn_page(false, cx);
     }
 
     pub fn right_to_left(&self) -> bool {
         self.right_to_left
     }
 
-    /// `towards_right` describes a physical control, such as the right arrow.
-    /// Next/previous-page commands themselves retain document order.
-    pub fn horizontal_page(&mut self, towards_right: bool, cx: &mut Context<Self>) {
-        self.turn_page(towards_right != self.right_to_left, cx);
-    }
-
-    fn turn_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub fn turn_page(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.touch_momentum.cancel();
         self.pending_search_scroll = None;
         self.finish_scroll_animation(cx);
@@ -695,14 +553,14 @@ impl PdfView {
             self.move_viewport_anchor(forward, cx);
         } else {
             let target = self.keyboard_page_target(forward);
-            if self.selection_anchor.is_none() {
+            if self.selection_drag.is_none() {
                 self.clear_selection();
             }
             self.set_flow_offset(target, cx);
         }
         if before != (self.source_position, self.flow_offset) {
             let drag = self.swipe_preview.take_offset();
-            let viewport = size(px(self.available_width), px(self.flow_column_height()));
+            let viewport = size(px(self.viewport.width), px(self.flow_column_height()));
             let axis = if self.zoom_mode == PdfZoomMode::FitHeight && drag.x.abs() >= drag.y.abs() { Axis::Horizontal } else { Axis::Vertical };
             let physical_forward = if axis == Axis::Horizontal && self.right_to_left { !forward } else { forward };
             self.page_turn = outgoing.and_then(|outgoing| PageTurn::new_on_axis(outgoing, physical_forward, drag, viewport, axis, cx));
@@ -723,10 +581,10 @@ impl PdfView {
         if forward { forward_page_snap_offset(self.flow_offset, unsnapped, &offsets).unwrap_or(unsnapped) } else { backward_page_snap_offset(self.flow_offset, unsnapped, &offsets).unwrap_or(unsnapped) }
     }
 
-    pub fn next_item(&mut self, cx: &mut Context<Self>) {
+    pub fn step_item(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.pending_search_scroll = None;
         if self.zoom_mode == PdfZoomMode::FitHeight {
-            self.next_page(cx);
+            self.turn_page(forward, cx);
             return;
         }
         self.page_turn = None;
@@ -734,58 +592,33 @@ impl PdfView {
         self.finish_scroll_animation(cx);
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
         if let Some(pager) = &self.viewport_pager {
-            if let Some(target) = pager.adjacent_boundary(true) {
+            if let Some(target) = pager.adjacent_boundary(forward) {
                 self.animate_anchor_scroll(target, cx);
             } else {
-                self.animate_flow_scroll(-LINE_SCROLL_HEIGHT, cx);
+                self.animate_flow_scroll(if forward { -LINE_SCROLL_HEIGHT } else { LINE_SCROLL_HEIGHT }, cx);
             }
             self.clear_selection();
             return;
         }
         let offsets = self.atomic_flow_offsets();
-        let Some(target) = next_snap_offset(self.flow_offset, &offsets) else {
+        let target = if forward { next_snap_offset(self.flow_offset, &offsets) } else { previous_snap_offset(self.flow_offset, &offsets) };
+        let Some(target) = target else {
             return;
         };
         self.clear_selection();
         self.animate_item_scroll(target, cx);
     }
 
-    pub fn previous_item(&mut self, cx: &mut Context<Self>) {
-        self.pending_search_scroll = None;
-        if self.zoom_mode == PdfZoomMode::FitHeight {
-            self.previous_page(cx);
-            return;
-        }
-        self.page_turn = None;
-        self.swipe_preview.clear();
-        self.finish_scroll_animation(cx);
-        self.navigation_revision = self.navigation_revision.wrapping_add(1);
-        if let Some(pager) = &self.viewport_pager {
-            if let Some(target) = pager.adjacent_boundary(false) {
-                self.animate_anchor_scroll(target, cx);
-            } else {
-                self.animate_flow_scroll(LINE_SCROLL_HEIGHT, cx);
-            }
-            self.clear_selection();
-            return;
-        }
-        let offsets = self.atomic_flow_offsets();
-        let Some(target) = previous_snap_offset(self.flow_offset, &offsets) else {
-            return;
-        };
-        self.clear_selection();
-        self.animate_item_scroll(target, cx);
-    }
-
-    pub fn source_position(&self) -> PdfSourcePosition {
+    pub fn source_position(&self) -> FitWidthAnchor {
         self.source_position
     }
 
-    /// Restore a history entry without creating a new jump.
-    pub fn restore_position(&mut self, position: PdfSourcePosition, cx: &mut Context<Self>) {
+    /// Return to a page's start without creating a history jump.
+    pub fn restore_page(&mut self, page: usize, cx: &mut Context<Self>) {
         self.pending_jump_origin.set(None);
-        self.set_page_impl(position.page_index(), false, cx);
-        self.set_full_page_position(position.page_y(), cx);
+        self.viewport.pan_x = 0.0;
+        self.set_page_impl(page, false, cx);
+        cx.notify();
     }
 
     pub fn set_page(&mut self, page_index: usize, cx: &mut Context<Self>) {
@@ -809,7 +642,7 @@ impl PdfView {
             self.clear_selection();
             return;
         }
-        self.source_position = PdfSourcePosition::new(page_index, 0.0);
+        self.source_position = FitWidthAnchor::new(page_index, 0.0);
         self.reset_page_scroll();
         self.clear_selection();
         self.request_current_pages(cx);
@@ -826,7 +659,7 @@ impl PdfView {
         let device_width = display_width * self.device_pixel_ratio.max(1.0) / crop_width;
         let bucketed = (device_width / RENDER_WIDTH_BUCKET).ceil() * RENDER_WIDTH_BUCKET;
         let columns = (self.visible_page_count() + 1) as f32;
-        let device_height = self.page_display_height() * self.device_pixel_ratio.max(1.0);
+        let device_height = self.flow_column_height() * self.device_pixel_ratio.max(1.0);
         let maximum_width = DISPLAY_CACHE_BUDGET as f32 / 4.0 / columns / (device_height + 2.0 * DISPLAY_TILE_HEIGHT as f32) / crop_width;
         PageRenderKey::new(0, bucketed.min(maximum_width).clamp(0.0, u16::MAX as f32) as u16).target_width()
     }
@@ -841,23 +674,15 @@ impl PdfView {
     }
 
     pub fn set_zoom_mode(&mut self, zoom_mode: PdfZoomMode, cx: &mut Context<Self>) {
-        self.scroll_animation = None;
-        self.page_turn = None;
-        self.swipe_preview.clear();
         if self.zoom_mode == zoom_mode {
             return;
         }
         let page_position = self.current_page_position();
         self.wheel_debounce.take();
         self.wheel_delta = 0.0;
-        self.touch_swipe.cancel();
+        self.viewport.gestures.cancel_gesture();
         self.zoom_mode = zoom_mode;
-        self.rebuild_fit_width_plan();
-        self.restore_page_position(page_position);
-        self.preserve_reading_ruler(cx);
-        self.clear_selection();
-        self.request_current_pages(cx);
-        cx.notify();
+        self.reflow(Some(page_position), true, cx);
     }
 
     /// Switches to a fixed zoom, letting the page count fall out of it.
@@ -869,34 +694,24 @@ impl PdfView {
         self.set_zoom_mode(PdfZoomMode::Fixed { zoom }, cx);
     }
 
-    pub fn change_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
-        if self.zoom_mode == PdfZoomMode::FitHeight {
-            return;
-        }
-        self.set_zoom(self.zoom() + delta, cx);
-    }
-
     fn handle_pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
         self.wheel_debounce.take();
         self.wheel_delta = 0.0;
-        self.touch_swipe.cancel();
-        self.touchpad.consume();
         self.swipe_preview.settle();
         self.tap_start = None;
-        let factor = 1.0 + event.delta;
-        if event.phase != TouchPhase::Cancelled && factor.is_finite() && factor > 0.0 && factor != 1.0 {
-            let target = self.interaction_target(event.position, self.surface_bounds);
+        if let Some(factor) = self.viewport.gestures.pinch(event) {
+            let target = self.interaction_target(event.position, self.viewport.bounds);
             let previous_zoom = self.zoom();
             self.set_zoom(self.zoom() * factor, cx);
             if let Some(target) = target {
-                let local = event.position - self.surface_bounds.origin;
+                let local = event.position - self.viewport.bounds.origin;
                 let scale = self.zoom() / previous_zoom;
                 let height = target.page_display_size.1 * scale;
                 let anchor = FitWidthAnchor::new(target.page_index, target.page_point.1 - f32::from(local.y) / height.max(1.0));
                 self.seek_viewport_anchor(anchor, false, cx);
                 let width = self.page_display_width();
-                let left = page_slots(self.available_width, &[width], self.right_to_left, self.page_gap)[0].0;
-                self.pan_x = self.clamp_pan_x(f32::from(local.x) - left - target.page_point.0 * width);
+                let left = page_slots(self.viewport.width, &[width], self.right_to_left, self.page_gap)[0].0;
+                self.viewport.pan_x = self.clamp_pan_x(f32::from(local.x) - left - target.page_point.0 * width);
                 cx.notify();
             }
         }
@@ -905,23 +720,18 @@ impl PdfView {
         }
     }
 
-    fn horizontal_overflow(&self) -> f32 {
-        (self.page_display_width() - self.available_width).max(0.0)
-    }
-
     fn clamp_pan_x(&self, pan_x: f32) -> f32 {
-        let overflow = self.horizontal_overflow();
+        let overflow = (self.page_display_width() - self.viewport.width).max(0.0);
         if self.right_to_left { pan_x.clamp(0.0, overflow) } else { pan_x.clamp(-overflow, 0.0) }
     }
 
     fn pan_document(&mut self, travel: Point<f32>, phase: TouchPhase, cx: &mut Context<Self>) {
-        self.touch_swipe.cancel();
-        self.touchpad.consume();
+        self.viewport.gestures.cancel_gesture();
         self.tap_start = None;
         if phase == TouchPhase::Cancelled || !travel.x.is_finite() || !travel.y.is_finite() {
             return;
         }
-        self.pan_x = self.clamp_pan_x(self.pan_x + travel.x);
+        self.viewport.pan_x = self.clamp_pan_x(self.viewport.pan_x + travel.x);
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
         self.scroll_animation = None;
         self.sync_flow_scroll_target(travel.y, cx);
@@ -931,13 +741,8 @@ impl PdfView {
     fn handle_touchpad_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         self.wheel_debounce.take();
         self.wheel_delta = 0.0;
-        if let Some(travel) = self.touchpad.update(event) {
-            let forward = if travel.x != 0.0 { (travel.x < 0.0) != self.right_to_left } else { travel.y < 0.0 };
-            if forward {
-                self.next_page(cx);
-            } else {
-                self.previous_page(cx);
-            }
+        if let Some((forward, _)) = self.viewport.gestures.trackpad_turn(event, self.right_to_left) {
+            self.turn_page(forward, cx);
         }
     }
 
@@ -949,169 +754,12 @@ impl PdfView {
         cx.notify();
     }
 
-    pub fn search(&mut self, query: String, cx: &mut Context<Self>) {
-        self.search_generation = self.search_generation.wrapping_add(1);
-        let generation = self.search_generation;
-        if query.trim().is_empty() {
-            self.pending_search = None;
-            self.search_hits.clear();
-            self.search_page_hits.clear();
-            self.active_search_hit = None;
-            self.pending_search_scroll = None;
-            cx.emit(PdfViewEvent::SearchChanged { current: 0, total: 0 });
-            cx.notify();
-            return;
-        }
-        if self.search_in_flight || self.session.is_none() {
-            self.pending_search = Some((generation, query));
-            return;
-        }
-        self.start_search(generation, query, cx);
-    }
-
-    fn start_search(&mut self, generation: u64, query: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            self.pending_search = Some((generation, query));
-            return;
-        };
-        self.search_in_flight = true;
-        self.search_hits.clear();
-        self.search_page_hits.clear();
-        self.active_search_hit = None;
-        self.pending_search_scroll = None;
-        let page_count = self.page_count();
-        cx.spawn(async move |this, cx| {
-            let mut page_index = 0;
-            while page_index < page_count {
-                // Visible pages get the document before another background search
-                // page. Recheck cancellation while yielding during navigation.
-                let state = this.update(cx, |this, _| (this.search_generation == generation, this.rendering || this.geometry_loading));
-                match state {
-                    Ok((true, false)) => {}
-                    Ok((true, true)) => {
-                        cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
-                        continue;
-                    }
-                    _ => break,
-                }
-                let last = (page_index + SEARCH_PAGE_CHUNK).min(page_count);
-                let session = session.clone();
-                let query = query.clone();
-                let chunk = session.search(page_index..last, query).await;
-                if !this.update(cx, |this, cx| this.apply_search_chunk(generation, chunk, cx)).unwrap_or(false) {
-                    break;
-                }
-                page_index = last;
-            }
-            let _ = this.update(cx, |this, cx| this.finish_search(generation, cx));
-        })
-        .detach();
-    }
-
-    /// Folds one chunk of hits in, reporting whether the search that produced
-    /// them is still the one the reader is waiting for.
-    fn apply_search_chunk(&mut self, generation: u64, chunk: PdfResult<Vec<PdfSearchHit>>, cx: &mut Context<Self>) -> bool {
-        if self.search_generation != generation {
-            return false;
-        }
-        let hits = match chunk {
-            Ok(hits) => hits,
-            Err(error) => {
-                self.error = Some(components::user_facing_error(&error, text!(reader::could_not_display_this_pdf_page_try_reopening_the_book)).to_owned());
-                cx.notify();
-                return false;
-            }
-        };
-        if hits.is_empty() {
-            return true;
-        }
-        let first_chunk_with_hits = self.search_hits.is_empty();
-        // Search visits pages in order. Publish only the new page slices; older
-        // pages keep their Arc even while later results arrive.
-        let mut start = 0;
-        while start < hits.len() {
-            let page_index = hits[start].page_index();
-            let end = start + hits[start..].partition_point(|hit| hit.page_index() == page_index);
-            let entry = self.search_page_hits.entry(page_index).or_insert_with(|| PageSearchHits { first_index: self.search_hits.len() + start, hits: Arc::from([]) });
-            entry.hits = if entry.hits.is_empty() {
-                Arc::from(&hits[start..end])
-            } else {
-                // Also support a page split across successive result batches.
-                let mut combined = Vec::with_capacity(entry.hits.len() + end - start);
-                combined.extend_from_slice(&entry.hits);
-                combined.extend_from_slice(&hits[start..end]);
-                combined.into()
-            };
-            start = end;
-        }
-        self.search_hits.extend(hits);
-        // Jump to the first match as soon as it is known, rather than after the
-        // whole document has been scanned.
-        if first_chunk_with_hits && let Some(hit) = self.search_hits.first().cloned() {
-            self.remember_jump();
-            self.active_search_hit = Some(0);
-
-            self.pending_search_scroll = Some((hit.page_index(), hit.bounds()));
-            self.seek_viewport_anchor(FitWidthAnchor::new(hit.page_index(), 0.0), false, cx);
-            self.source_position = PdfSourcePosition::new(hit.page_index(), 0.0);
-            self.reset_page_scroll();
-            self.clear_selection();
-            self.request_current_pages(cx);
-        }
-        cx.emit(PdfViewEvent::SearchChanged { current: self.active_search_hit.map_or(0, |index| index + 1), total: self.search_hits.len() });
-        cx.notify();
-        true
-    }
-
-    fn finish_search(&mut self, generation: u64, cx: &mut Context<Self>) {
-        self.search_in_flight = false;
-        if self.search_generation == generation {
-            cx.emit(PdfViewEvent::SearchChanged { current: self.active_search_hit.map_or(0, |index| index + 1), total: self.search_hits.len() });
-        }
-        if let Some((next_generation, next_query)) = self.pending_search.take().filter(|(next_generation, _)| *next_generation == self.search_generation) {
-            self.start_search(next_generation, next_query, cx);
-        }
-        cx.notify();
-    }
-
-    pub fn navigate_search(&mut self, step: i8, cx: &mut Context<Self>) {
-        self.navigation_revision = self.navigation_revision.wrapping_add(1);
-        if self.search_hits.is_empty() {
-            return;
-        }
-        let current = self.active_search_hit.unwrap_or(0);
-        let next = if step < 0 { (current + self.search_hits.len() - 1) % self.search_hits.len() } else { (current + 1) % self.search_hits.len() };
-        self.go_to_search_hit(next, cx);
-    }
-
-    /// The search hits found so far, in document order.
-    pub fn search_hits(&self) -> &[PdfSearchHit] {
-        &self.search_hits
-    }
-
-    /// Shows one hit from the results list and makes it the active match.
-    pub fn go_to_search_hit(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.navigation_revision = self.navigation_revision.wrapping_add(1);
-        let Some(hit) = self.search_hits.get(index).cloned() else { return };
-        self.remember_jump();
-        let next = index;
-        self.active_search_hit = Some(next);
-
-        self.pending_search_scroll = Some((hit.page_index(), hit.bounds()));
-        self.seek_viewport_anchor(FitWidthAnchor::new(hit.page_index(), 0.0), false, cx);
-        self.source_position = PdfSourcePosition::new(hit.page_index(), 0.0);
-        self.reset_page_scroll();
-        self.clear_selection();
-        self.request_current_pages(cx);
-        cx.emit(PdfViewEvent::SearchChanged { current: next + 1, total: self.search_hits.len() });
-    }
-
     /// Only text in the visible page regions. Unpainted neighbouring characters
     /// preserve word boundaries with `None` bounds and cannot become matches.
     /// Reading this never starts PDF extraction or rendering.
     pub fn annotation_text_layers(&self) -> impl Iterator<Item = (usize, impl Iterator<Item = (char, Option<NormalizedRect>)> + '_)> + '_ {
         self.pages.iter().enumerate().filter(|(position, (index, _))| self.annotation_regions.iter().any(|(visible, _)| visible == index) && !self.pages[*position + 1..].iter().any(|(later, _)| later == index)).map(|(_, (index, page))| {
-            let characters = page.text_layout.geometry().characters();
+            let characters = page.text_layout.characters();
             let regions = &self.annotation_regions;
             let visible = move |offset: usize| {
                 characters.get(offset).is_some_and(|character| {
@@ -1146,7 +794,7 @@ impl PdfView {
                     let (_, start) = column.column_point_to_page((0.0, from / column.display_height()));
                     let (_, end) = column.column_point_to_page((1.0, to / column.display_height()));
                     let rect = column.page_rect();
-                    regions.push((column.page_index(), uncrop_rect(self.geometry_crop(column.page_index()), NormalizedRect::new(rect.left(), start, rect.width(), end - start))));
+                    regions.push((column.page_index(), uncrop_rect(self.geometry_crop(column.page_index()), NormalizedRect::clamped(rect.left(), start, rect.width(), end - start))));
                 }
             }
         }
@@ -1168,7 +816,7 @@ impl PdfView {
         let contains = |pages: &[(usize, Arc<DisplayPage>)], index, crop| pages.iter().any(|(candidate, page)| *candidate == index && page.page_crop == crop);
         let changed = self.pages.iter().any(|(index, page)| !contains(&pages, *index, page.page_crop)) || pages.iter().any(|(index, page)| !contains(&self.pages, *index, page.page_crop));
         self.pages = pages;
-        if self.selection_anchor.is_some() {
+        if self.selection_drag.is_some() {
             self.retain_selection_text();
             self.update_selection();
         }
@@ -1262,7 +910,7 @@ impl PdfView {
 
         self.pending_search_scroll = Some((page_index, bounds));
         self.seek_viewport_anchor(FitWidthAnchor::new(page_index, 0.0), false, cx);
-        self.source_position = PdfSourcePosition::new(page_index, 0.0);
+        self.source_position = FitWidthAnchor::new(page_index, 0.0);
         self.reset_page_scroll();
         self.clear_selection();
         self.request_current_pages(cx);
@@ -1272,53 +920,15 @@ impl PdfView {
         self.focus.clone()
     }
 
-    fn start_load(&mut self, load: impl FnOnce() -> pdf_reader_core::PdfResult<PdfDocumentSession> + Send + 'static, cx: &mut Context<Self>) {
-        self.embedded_annotation_pages.clear();
-        let generation = self.load_generation;
-        cx.spawn(async move |this, cx| {
-            let result = session::load(load).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.load_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(session) => {
-                        this.right_to_left = session.info().right_to_left();
-                        this.info = Some(session.info().clone());
-                        this.session = Some(session);
-                        let page_index = this.source_position.page_index().min(this.page_count().saturating_sub(1));
-                        this.source_position = PdfSourcePosition::new(page_index, this.source_position.page_y());
-                        this.rebuild_fit_width_plan();
-                        if !this.fit_width_plan.columns().iter().any(|column| column.page_index() == this.current_page())
-                            && let Some(first) = this.fit_width_plan.columns().first().copied()
-                        {
-                            this.source_position = PdfSourcePosition::new(first.page_index(), 0.0);
-                        }
-                        this.request_current_pages(cx);
-                        if let Some((search_generation, query)) = this.pending_search.take().filter(|(search_generation, _)| *search_generation == this.search_generation) {
-                            this.start_search(search_generation, query, cx);
-                        }
-                    }
-                    Err(error) => {
-                        this.error = Some(components::user_facing_error(&error, text!(reader::could_not_open_this_pdf_try_reopening_it_or_download_another_copy)).to_owned());
-                        cx.emit(PdfViewEvent::LoadFailed(error));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn render_priority_window(&self) -> Vec<usize> {
         let PdfZoomMode::FitWidth { columns } = self.zoom_mode else { return Vec::new() };
-        let Some(info) = &self.info else { return Vec::new() };
+        let Some(info) = self.info() else { return Vec::new() };
         let visible = self.visible_columns().iter().map(|column| column.page_index()).collect::<Vec<_>>();
         info.render_window(self.current_page(), &visible, columns.clamp(MIN_VISIBLE_PAGE_COUNT, MAX_VISIBLE_PAGE_COUNT))
     }
 
     fn request_current_pages(&mut self, cx: &mut Context<Self>) {
-        if self.info.is_some() {
+        if self.info().is_some() {
             self.rebuild_fit_width_plan();
         }
         let window = self.render_priority_window();
@@ -1371,37 +981,31 @@ impl PdfView {
         keys.sort_by_key(|key| (window.iter().position(|page| *page == key.page_index).unwrap_or(usize::MAX), key.page_index));
         keys.dedup();
         self.geometry_loading = true;
-        let load_generation = self.load_generation;
         let generation = self.render_generation;
         cx.spawn(async move |this, cx| {
             let mut completed = true;
             for key in keys {
                 // Do not enqueue another page from a window that navigation or
                 // settings have already replaced.
-                if !this.update(cx, |this, _| this.load_generation == load_generation && this.render_generation == generation).unwrap_or(false) {
+                if !this.update(cx, |this, _| this.render_generation == generation).unwrap_or(false) {
                     completed = false;
                     break;
                 }
                 let result = session.page_geometry(key.page_index, key.trim_margins).await;
                 let proceed = this
-                    .update(cx, |this, cx| {
-                        if this.load_generation != load_generation {
-                            return false;
+                    .update(cx, |this, cx| match result {
+                        Ok(geometry) => {
+                            this.page_geometry.insert(key, geometry);
+                            this.geometry_revision = this.geometry_revision.wrapping_add(1);
+                            this.rebuild_fit_width_plan();
+                            this.render_generation == generation
                         }
-                        match result {
-                            Ok(geometry) => {
-                                this.page_geometry.insert(key, geometry);
-                                this.geometry_revision = this.geometry_revision.wrapping_add(1);
-                                this.rebuild_fit_width_plan();
-                                this.render_generation == generation
+                        Err(error) => {
+                            if this.render_generation == generation {
+                                this.error = Some(components::user_facing_error(&error, text!(reader::could_not_analyze_this_pdf_page_try_reopening_the_book)).to_owned());
+                                cx.notify();
                             }
-                            Err(error) => {
-                                if this.render_generation == generation {
-                                    this.error = Some(components::user_facing_error(&error, text!(reader::could_not_analyze_this_pdf_page_try_reopening_the_book)).to_owned());
-                                    cx.notify();
-                                }
-                                false
-                            }
+                            false
                         }
                     })
                     .unwrap_or(false);
@@ -1411,13 +1015,11 @@ impl PdfView {
                 }
             }
             let _ = this.update(cx, |this, cx| {
-                if this.load_generation != load_generation {
-                    return;
-                }
                 this.geometry_loading = false;
                 if completed || this.render_generation != generation {
                     this.request_current_pages(cx);
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -1428,9 +1030,9 @@ impl PdfView {
         for column in self.render_window_columns() {
             let column = self.painting_column(*column);
             let width = self.render_target_width(column.page_index());
-            let Some(page) = self.info.as_ref().and_then(|info| info.page(column.page_index())) else { continue };
+            let Some(page) = self.info().and_then(|info| info.page(column.page_index())) else { continue };
             let crop = self.geometry_crop(column.page_index());
-            let full_height = (page.height_points() as f64 / page.width_points() as f64 * width as f64).round().max(1.0) as f32;
+            let full_height = (page.height_points as f64 / page.width_points as f64 * width as f64).round().max(1.0) as f32;
             let crop_top = (crop.top() * full_height).floor();
             let crop_height = (crop.bottom() * full_height).ceil() - crop_top;
             let source_top = crop.top() + column.page_rect().top() * crop.height();
@@ -1505,9 +1107,7 @@ impl PdfView {
                     // render can now satisfy part or all of the pending window.
                     this.request_current_pages(cx);
                 }
-                if this.render_generation == generation {
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
@@ -1553,18 +1153,18 @@ impl PdfView {
 
     fn remember_jump(&self) {
         if self.pending_jump_origin.get().is_none() {
-            self.pending_jump_origin.set(Some(self.source_position));
+            self.pending_jump_origin.set(Some(self.current_page()));
         }
     }
 
     fn emit_position_changed(&self, cx: &mut Context<Self>) {
         if self.pending_search_scroll.is_none()
             && let Some(from) = self.pending_jump_origin.take()
-            && from != self.source_position
+            && from != self.current_page()
         {
-            cx.emit(PdfViewEvent::NavigationJump { from });
+            cx.emit(PageEvent::NavigationJump { from });
         }
-        cx.emit(PdfViewEvent::PositionChanged { position: self.source_position, total: self.page_count() });
+        cx.emit(PageEvent::PositionChanged { page: self.current_page(), total: self.page_count(), last_visible_page: self.visible_page_range().map_or(self.current_page(), |(_, last)| last) });
     }
 
     fn reset_page_scroll(&mut self) {
@@ -1602,7 +1202,6 @@ impl PdfView {
             return true;
         }
         let source = self.source_anchor(anchor);
-        let source = FitWidthAnchor::new(source.page_index(), source.page_y());
         let reflowed = self.viewport_pager.as_mut().and_then(|pager| pager.seek(source, remember_previous).ok().map(|_| pager.window().plan().clone()));
         let Some(plan) = reflowed else {
             return false;
@@ -1617,7 +1216,7 @@ impl PdfView {
         self.scroll_handle.set_offset(point(Pixels::ZERO, Pixels::ZERO));
         if let Some(pager) = &self.viewport_pager {
             let anchor = pager.window().start();
-            self.source_position = PdfSourcePosition::new(anchor.page_index(), anchor.page_y());
+            self.source_position = anchor;
         } else {
             self.update_source_position();
         }
@@ -1637,7 +1236,7 @@ impl PdfView {
         };
         let plan = pager.window().plan().clone();
         self.apply_viewport_plan(plan);
-        if self.selection_anchor.is_none() {
+        if self.selection_drag.is_none() {
             self.clear_selection();
         }
         self.request_current_pages(cx);
@@ -1647,11 +1246,11 @@ impl PdfView {
     fn animate_anchor_scroll(&mut self, anchor: FitWidthAnchor, cx: &mut Context<Self>) {
         let distance = self.viewport_pager.as_ref().and_then(|pager| pager.distance_to(anchor)).unwrap_or(0.0);
         if !PageTurn::<PdfFlowSnapshot>::enabled(cx) || distance == 0.0 {
-            self.seek_viewport_anchor(self.display_anchor(PdfSourcePosition::new(anchor.page_index(), anchor.page_y())), false, cx);
+            self.seek_viewport_anchor(self.display_anchor(FitWidthAnchor::new(anchor.page_index(), anchor.page_y())), false, cx);
             return;
         }
         self.animate_flow_scroll(-distance, cx);
-        let target = PdfSourcePosition::new(anchor.page_index(), anchor.page_y());
+        let target = FitWidthAnchor::new(anchor.page_index(), anchor.page_y());
         if let Some(animation) = &mut self.scroll_animation {
             animation.target_anchor = Some(target);
         }
@@ -1729,79 +1328,12 @@ impl PdfView {
     }
 
     fn page_drag(&self, travel: Point<f32>) -> Point<f32> {
-        if self.zoom_mode == PdfZoomMode::FitHeight { travel } else { point(0.0, if travel.x.abs() > travel.y.abs() { if self.right_to_left { -travel.x } else { travel.x } } else { travel.y }) }
+        if self.zoom_mode == PdfZoomMode::FitHeight { travel } else { point(0.0, flow_scroll_delta(travel, self.right_to_left)) }
     }
 
-    fn flow_scroll_delta(&self, travel: Point<f32>) -> f32 {
-        if travel.y.abs() >= travel.x.abs() {
-            travel.y
-        } else if self.right_to_left {
-            -travel.x
-        } else {
-            travel.x
-        }
-    }
-
-    /// Touch page-navigation swipes turn a complete viewport. Physical
-    /// wheel bursts also turn complete pages in fit-height mode.
-    /// `travel` is this event's movement on both axes. `from_edge` says a
-    /// swipe began in the bottom gesture area; it is read when the swipe
-    /// starts.
-    fn handle_page_scroll(&mut self, travel: Point<f32>, phase: TouchPhase, from_edge: bool, window: &Window, cx: &mut Context<Self>) {
-        if window.is_touch_scroll() || self.touch_swipe.is_active() {
-            let viewport = size(px(self.available_width), px(self.flow_column_height()));
-            let travel = if travel.x.is_finite() && travel.y.is_finite() { travel } else { gpui::point(0.0, 0.0) };
-            match phase {
-                TouchPhase::Started => {
-                    self.scroll_animation = None;
-                    self.page_turn = None;
-                    self.wheel_debounce.take();
-                    self.touch_swipe.begin(from_edge);
-                    if self.touch_swipe.push(travel.x, travel.y).is_some() {
-                        if self.swipe_preview.drag_in_viewport(self.page_drag(travel), viewport) {
-                            cx.notify();
-                        }
-                    }
-                    return;
-                }
-                TouchPhase::Moved if self.touch_swipe.is_active() => {
-                    if let Some((dx, dy)) = self.touch_swipe.push(travel.x, travel.y) {
-                        let travel = point(dx, dy);
-                        if self.swipe_preview.drag_in_viewport(self.page_drag(travel), viewport) {
-                            cx.notify();
-                        }
-                    }
-                    return;
-                }
-                TouchPhase::Ended if self.touch_swipe.is_active() => {
-                    self.touch_swipe.push(travel.x, travel.y);
-                    let forward = self.touch_swipe.finish().and_then(|(dx, dy)| components::swipe_turns_forward_with_direction(point(dx, dy), window, self.right_to_left));
-                    match forward {
-                        Some(forward) => {
-                            if forward {
-                                self.next_page(cx)
-                            } else {
-                                self.previous_page(cx)
-                            }
-                        }
-                        None => self.swipe_preview.settle(),
-                    }
-                    cx.notify();
-                    return;
-                }
-                TouchPhase::Cancelled => {
-                    self.swipe_preview.settle();
-                    cx.notify();
-                    self.touch_swipe.cancel();
-                    self.wheel_delta = 0.0;
-                    self.wheel_debounce.take();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        // A wheel or trackpad: whichever axis it moved on.
-        let delta = self.flow_scroll_delta(travel);
+    /// Physical wheel bursts turn one complete page in fit-height mode.
+    fn handle_wheel_scroll(&mut self, travel: Point<f32>, cx: &mut Context<Self>) {
+        let delta = flow_scroll_delta(travel, self.right_to_left);
         if !delta.is_finite() || delta == 0.0 {
             return;
         }
@@ -1821,9 +1353,9 @@ impl PdfView {
             return;
         }
         if delta < 0.0 {
-            self.next_page(cx);
+            self.turn_page(true, cx);
         } else if delta > 0.0 {
-            self.previous_page(cx);
+            self.turn_page(false, cx);
         }
     }
 
@@ -1837,32 +1369,19 @@ impl PdfView {
             return None;
         }
         let slots = self.screen_slots(f32::from(surface.size.width));
-        let (slot_index, &(slot_left, column_width)) = slots.iter().enumerate().find(|(_, slot)| relative_x >= slot.0 && relative_x < slot.0 + slot.1)?;
+        let (slot_index, _) = slots.iter().enumerate().find(|(_, slot)| relative_x >= slot.0 && relative_x < slot.0 + slot.1)?;
         let streamed_y = relative_y + self.flow_remainder();
         let stream_index = (streamed_y / column_height).floor() as usize;
         if stream_index > 1 || (self.zoom_mode == PdfZoomMode::FitHeight && stream_index != 0) {
             return None;
         }
         let display_index = self.flow_base_index().checked_add(slot_index)?.checked_add(stream_index)?;
-        let y_in_column = streamed_y - stream_index as f32 * column_height;
-        let x_in_slot = relative_x - slot_left;
-        for column in columns_for_display(self.fit_width_plan.columns(), display_index) {
-            let column = self.painting_column(*column);
-            let fragment_top = self.column_offset_within_display(column);
-            let fragment_bottom = fragment_top + column.display_height();
-            let fragment_width = column.display_width();
-            let fragment_left = if self.zoom_mode == PdfZoomMode::FitHeight { ((column_width - fragment_width) * 0.5).max(0.0) } else { 0.0 };
-            if fragment_left <= x_in_slot && x_in_slot <= fragment_left + fragment_width && fragment_top <= y_in_column && y_in_column <= fragment_bottom {
-                let bounds = Bounds {
-                    origin: point(surface.origin.x + px(slot_left + fragment_left), surface.origin.y - px(self.flow_remainder()) + px(stream_index as f32 * column_height + fragment_top)),
-                    size: size(px(fragment_width), px(column.display_height())),
-                };
-                let page_point = column.column_point_to_page(normalized_point(position, bounds));
-                let page_display_size = (fragment_width / column.page_rect().width().max(f32::EPSILON), column.display_height() / column.page_rect().height().max(f32::EPSILON));
-                return Some(PdfInteractionTarget { page_index: column.page_index(), column, page_point, page_display_size });
-            }
-        }
-        None
+        let (_, column, bounds) = self.screen_fragments(surface).find(|(slot, column, bounds)| {
+            *slot == slot_index && column.display_column_index() == display_index && bounds.left() <= position.x && position.x <= bounds.right() && bounds.top() <= position.y && position.y <= bounds.bottom()
+        })?;
+        let page_point = column.column_point_to_page(normalized_point(position, bounds));
+        let page_display_size = (f32::from(bounds.size.width) / column.page_rect().width().max(f32::EPSILON), f32::from(bounds.size.height) / column.page_rect().height().max(f32::EPSILON));
+        Some(PdfInteractionTarget { page_index: column.page_index(), page_point, page_display_size })
     }
 
     fn annotation_at(&self, target: PdfInteractionTarget) -> Option<String> {
@@ -1911,47 +1430,43 @@ impl PdfView {
     /// Trimming changes a page's effective size, so this follows the page being
     /// read rather than the document, and the page count changes with it.
     fn reference_page_size(&self) -> (f32, f32) {
-        self.info
-            .as_ref()
+        self.info()
             .and_then(|info| info.page(self.source_position.page_index()))
             .map(|page| {
                 let crop = self.geometry_crop(self.source_position.page_index());
-                (page.width_points() * crop.width(), page.height_points() * crop.height())
+                (page.width_points * crop.width(), page.height_points * crop.height())
             })
             .unwrap_or((DEFAULT_PAGE_WIDTH_POINTS, DEFAULT_PAGE_HEIGHT_POINTS))
     }
 
     fn resolve_layout(&self) -> ResolvedLayout {
-        resolve_layout(self.zoom_mode, self.available_width, self.page_display_height(), self.reference_page_size(), self.page_gap)
+        resolve_layout(self.zoom_mode, self.viewport.width, self.flow_column_height(), self.reference_page_size(), self.page_gap)
     }
 
     fn page_display_width(&self) -> f32 {
         self.resolve_layout().column_width
     }
 
-    fn page_display_height(&self) -> f32 {
-        (self.available_height - FIT_WIDTH_SURFACE_PADDING * 2.0).max(1.0)
-    }
-
     fn flow_column_height(&self) -> f32 {
-        self.page_display_height()
+        self.viewport.height.max(1.0)
     }
 
     fn rebuild_fit_width_plan(&mut self) {
-        self.pan_x = self.clamp_pan_x(self.pan_x);
-        let Some(info) = &self.info else {
+        self.viewport.pan_x = self.clamp_pan_x(self.viewport.pan_x);
+        let session = self.session.clone();
+        let Some(info) = session.as_ref().map(|session| session.info()) else {
             self.fit_width_plan = FitWidthPlan::default();
             self.viewport_pager = None;
             self.navigation_offsets.take();
             return;
         };
-        let Some(viewport) = FitWidthViewport::new(self.page_display_width(), self.page_display_height()) else {
+        let Some(viewport) = FitWidthViewport::new(self.page_display_width(), self.flow_column_height()) else {
             self.fit_width_plan = FitWidthPlan::default();
             self.viewport_pager = None;
             self.navigation_offsets.take();
             return;
         };
-        let key = (self.page_display_width(), self.page_display_height(), self.visible_page_count(), self.zoom_mode == PdfZoomMode::FitHeight, self.trim_margins, self.geometry_revision);
+        let key = (self.page_display_width(), self.flow_column_height(), self.visible_page_count(), self.zoom_mode == PdfZoomMode::FitHeight, self.trim_margins, self.geometry_revision);
         if self.plan_key == Some(key) {
             return;
         }
@@ -1964,7 +1479,7 @@ impl PdfView {
             .enumerate()
             .filter_map(|(page_index, page)| {
                 let crop = self.geometry_crop(page_index);
-                let (width, height) = (page.width_points() * crop.width(), page.height_points() * crop.height());
+                let (width, height) = (page.width_points * crop.width(), page.height_points * crop.height());
                 FitWidthPage::new(page_index, width, height).map(|page| page.with_source_crop(crop))
             })
             .collect::<Vec<_>>();
@@ -2066,7 +1581,22 @@ impl PdfView {
     }
 
     fn screen_slots(&self, width: f32) -> SmallVec<[(f32, f32); MAX_VISIBLE_PAGE_COUNT]> {
-        page_slots(width, &self.screen_column_widths(), self.right_to_left, self.page_gap).into_iter().map(|(left, width)| (left + self.pan_x, width)).collect()
+        page_slots(width, &self.screen_column_widths(), self.right_to_left, self.page_gap).into_iter().map(|(left, width)| (left + self.viewport.pan_x, width)).collect()
+    }
+
+    /// Page fragments in screen coordinates, shared by hit testing and selection.
+    fn screen_fragments(&self, surface: Bounds<Pixels>) -> impl Iterator<Item = (usize, FitWidthColumn, Bounds<Pixels>)> + '_ {
+        self.screen_slots(f32::from(surface.size.width)).into_iter().enumerate().flat_map(move |(slot, (left, width))| {
+            screen_column_stream(self.flow_base_index(), slot, self.display_column_count().unwrap_or(0)).take(if self.zoom_mode == PdfZoomMode::FitHeight { 1 } else { 2 }).flat_map(move |display| {
+                columns_for_display(self.fit_width_plan.columns(), display).iter().map(move |column| {
+                    let column = self.painting_column(*column);
+                    let inset = if self.zoom_mode == PdfZoomMode::FitHeight { ((width - column.display_width()) * 0.5).max(0.0) } else { 0.0 };
+                    let top = (display - self.flow_base_index() - slot) as f32 * self.flow_column_height() + self.column_offset_within_display(column) - self.flow_remainder();
+                    let bounds = Bounds { origin: surface.origin + point(px(left + inset), px(top)), size: size(px(column.display_width()), px(column.display_height())) };
+                    (slot, column, bounds)
+                })
+            })
+        })
     }
 
     fn render_window_columns(&self) -> &[FitWidthColumn] {
@@ -2200,17 +1730,17 @@ impl PdfView {
     }
 
     fn geometry_crop(&self, page_index: usize) -> NormalizedRect {
-        self.page_geometry.get(&PageGeometryKey { page_index, trim_margins: self.trim_margins }).map_or(NormalizedRect::new(0.0, 0.0, 1.0, 1.0), |geometry| geometry.crop)
+        self.page_geometry.get(&PageGeometryKey { page_index, trim_margins: self.trim_margins }).map_or(NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0), |geometry| geometry.crop)
     }
 
-    fn display_anchor(&self, source: PdfSourcePosition) -> FitWidthAnchor {
+    fn display_anchor(&self, source: FitWidthAnchor) -> FitWidthAnchor {
         let crop = self.geometry_crop(source.page_index());
         FitWidthAnchor::new(source.page_index(), (source.page_y() - crop.top()) / crop.height())
     }
 
-    fn source_anchor(&self, display: FitWidthAnchor) -> PdfSourcePosition {
+    fn source_anchor(&self, display: FitWidthAnchor) -> FitWidthAnchor {
         let crop = self.geometry_crop(display.page_index());
-        PdfSourcePosition::new(display.page_index(), crop.top() + display.page_y() * crop.height())
+        FitWidthAnchor::new(display.page_index(), crop.top() + display.page_y() * crop.height())
     }
 
     fn update_source_position(&mut self) {
@@ -2227,16 +1757,16 @@ impl PdfView {
         if !full_page_position.is_finite() {
             return;
         }
-        self.source_position = PdfSourcePosition::new(self.current_page(), full_page_position);
+        self.source_position = FitWidthAnchor::new(self.current_page(), full_page_position);
         let anchor = self.display_anchor(self.source_position);
         if self.viewport_pager.is_some() && self.viewport_starts_at(anchor) {
             return;
         }
-        let source = FitWidthAnchor::new(self.source_position.page_index(), self.source_position.page_y());
+        let source = self.source_position;
         if let Some(plan) = self.viewport_pager.as_mut().and_then(|pager| pager.restore_start(source).ok().map(|()| pager.window().plan().clone())) {
             self.apply_viewport_plan(plan);
             // Keep positions inside trimmed margins stable across mode changes.
-            self.source_position = PdfSourcePosition::new(self.current_page(), full_page_position);
+            self.source_position = FitWidthAnchor::new(self.current_page(), full_page_position);
         } else {
             self.flow_offset = self.flow_offset_for_page_y(self.current_page(), anchor.page_y()).unwrap_or(0.0).clamp(0.0, self.max_flow_offset());
         }
@@ -2329,11 +1859,6 @@ fn whole_page_offset(offset: f32, viewport_height: f32) -> f32 {
     (offset.max(0.0) / height).round() * height
 }
 
-/// Preserve room for content when a saved gap is large relative to the viewport.
-fn effective_page_gap(columns: usize, available_width: f32, page_gap: f32) -> f32 {
-    if columns <= 1 { 0.0 } else { page_gap.max(0.0).min(((available_width - 100.0) / (columns - 1) as f32).max(0.0)) }
-}
-
 fn page_slots(surface_width: f32, widths: &[f32], right_to_left: bool, page_gap: f32) -> SmallVec<[(f32, f32); MAX_VISIBLE_PAGE_COUNT]> {
     let gap = effective_page_gap(widths.len(), surface_width, page_gap);
     let mut left = ((surface_width - widths.iter().sum::<f32>() - gap * widths.len().saturating_sub(1) as f32) * 0.5).max(0.0);
@@ -2363,12 +1888,11 @@ fn backward_page_snap_offset(current: f32, target: f32, offsets: &[f32]) -> Opti
     offsets.get(offsets.partition_point(|offset| *offset < target - 0.5)).copied().filter(|offset| *offset < current - 0.5).or_else(|| previous_snap_offset(current, offsets))
 }
 
-fn cached_character_index(layout: &PdfPageTextLayout, point: (f32, f32), display_size: (f32, f32)) -> Option<usize> {
+fn cached_character_index(layout: &PageTextGeometry, point: (f32, f32), display_size: (f32, f32)) -> Option<usize> {
     if !point.0.is_finite() || !point.1.is_finite() || !display_size.0.is_finite() || !display_size.1.is_finite() || display_size.0 <= 0.0 || display_size.1 <= 0.0 {
         return None;
     }
     layout
-        .geometry()
         .characters()
         .iter()
         .filter(|character| !character.character().is_control() && !character.character().is_whitespace())
@@ -2387,7 +1911,7 @@ impl DisplayPage {
     fn from_rendered(page: pdf_reader_core::RenderedPdfBgraPage) -> Result<Self, String> {
         let page = page.into_parts();
         let image = RgbaImage::from_raw(page.pixel_width, page.pixel_height, page.pixels).ok_or_else(|| "PDF renderer returned an invalid RGBA buffer".to_owned())?;
-        Ok(Self { ruler_lines: ruler::text_lines(page.text_layout.geometry()), raster: PageImage::from_bgra(image), text_layout: page.text_layout, raster_crop: page.raster_crop, page_crop: page.page_crop })
+        Ok(Self { ruler_lines: ruler::text_lines(&page.text_layout), raster: PageImage::from_bgra(image), text_layout: page.text_layout, raster_crop: page.raster_crop, page_crop: page.page_crop })
     }
 
     fn map_rect(&self, rect: NormalizedRect) -> Option<NormalizedRect> {
@@ -2400,11 +1924,11 @@ fn crop_rect(crop: NormalizedRect, rect: NormalizedRect) -> Option<NormalizedRec
     let top = rect.top().max(crop.top());
     let right = rect.right().min(crop.right());
     let bottom = rect.bottom().min(crop.bottom());
-    (left < right && top < bottom).then(|| NormalizedRect::new((left - crop.left()) / crop.width(), (top - crop.top()) / crop.height(), (right - left) / crop.width(), (bottom - top) / crop.height()))
+    (left < right && top < bottom).then(|| NormalizedRect::clamped((left - crop.left()) / crop.width(), (top - crop.top()) / crop.height(), (right - left) / crop.width(), (bottom - top) / crop.height()))
 }
 
 fn uncrop_rect(crop: NormalizedRect, rect: NormalizedRect) -> NormalizedRect {
-    NormalizedRect::new(crop.left() + rect.left() * crop.width(), crop.top() + rect.top() * crop.height(), rect.width() * crop.width(), rect.height() * crop.height())
+    NormalizedRect::clamped(crop.left() + rect.left() * crop.width(), crop.top() + rect.top() * crop.height(), rect.width() * crop.width(), rect.height() * crop.height())
 }
 
 fn pdf_fallback_pages(cache: &mut DisplayPageCache, key: PageRenderKey) -> Vec<Arc<DisplayPage>> {
@@ -2529,7 +2053,7 @@ impl Element for PdfPageElement {
                         self.record_passage(normalized_bounds(rect, prepaint.column_bounds), window);
                         window.paint_quad(gpui::outline(normalized_bounds(rect, prepaint.column_bounds), rgba(self.interaction_style.active_annotation.packed_rgba()), gpui::BorderStyle::Solid));
                     }
-                    for rect in annotation_paint_rects(rect, annotation.style) {
+                    for rect in annotation_paint_rects(rect, annotation.style.clone()) {
                         window.paint_quad(fill(normalized_bounds(rect, prepaint.column_bounds), rgba(annotation.color)));
                     }
                 }
@@ -2607,17 +2131,17 @@ impl PdfView {
                 .prepare_reading_ruler()
                 .into_iter()
                 .map(|(mut bounds, color)| {
-                    bounds.origin.x -= px(self.pan_x);
+                    bounds.origin.x -= px(self.viewport.pan_x);
                     (bounds, color)
                 })
                 .collect(),
-            page_gap: effective_page_gap(self.visible_columns_count(), self.available_width, self.page_gap),
+            page_gap: effective_page_gap(self.visible_columns_count(), self.viewport.width, self.page_gap),
             column_height: self.flow_column_height(),
             remainder: self.flow_remainder(),
             fit_height,
             right_to_left: self.right_to_left,
             slots,
-            pan_x: self.pan_x,
+            pan_x: self.viewport.pan_x,
         }
     }
 }
@@ -2683,7 +2207,6 @@ impl PdfView {
         if self.pages.is_empty() && self.page_turn.is_none() {
             let message = match self.error.clone() {
                 Some(message) => message,
-                None if self.session.is_none() => text!(reader::opening_pdf).to_string(),
                 None => text!(reader::rendering_pdf_page).to_string(),
             };
             return components::reader_document_message(message, theme)
@@ -2696,7 +2219,7 @@ impl PdfView {
         let view = cx.entity();
         let column_height = self.flow_column_height();
         let incoming = self.flow_snapshot(false);
-        let viewport = size(px(self.available_width), px(column_height));
+        let viewport = size(px(self.viewport.width), px(column_height));
         let turn_frame = self.page_turn.as_mut().and_then(|turn| turn.frame(viewport, incoming.is_ready(), window, cx));
         if turn_frame.is_none() {
             self.page_turn = None;
@@ -2722,7 +2245,7 @@ impl PdfView {
                         let _ = passage_target.update(cx, |view, cx| {
                             if view.published_passage_bounds != bounds {
                                 view.published_passage_bounds = bounds;
-                                cx.emit(PdfViewEvent::PassageBoundsChanged { bounds });
+                                cx.emit(PageEvent::PassageBoundsChanged { bounds });
                             }
                         });
                     });
@@ -2752,7 +2275,7 @@ impl PdfView {
         let key_target = view.clone();
         let pinch_target = view.clone();
         let wheel_target = view;
-        components::reader_pdf_scroll_surface(&self.scroll_handle, theme, window, cx)
+        components::reader_pdf_scroll_surface(&self.scroll_handle, theme)
             .debug_selector(|| "pdf-reader-document".into())
             .track_focus(&self.focus)
             .key_context("PdfReaderDocument")
@@ -2774,7 +2297,7 @@ impl PdfView {
                     }
                 });
                 measured_bounds.set(bounds);
-                measure_target.update(cx, |view, _| view.surface_bounds = bounds);
+                measure_target.update(cx, |view, _| view.viewport.bounds = bounds);
             })
             // Resolve direct lookup before the enclosing context-menu wrapper
             // handles the press during bubbling. A click within the selection keeps it.
@@ -2789,19 +2312,18 @@ impl PdfView {
                         return;
                     }
                     let Some(source_index) = view.selection_anchor_source_index(target) else { return };
-                    view.begin_selection(target.page_index, target.column.page_column_index(), target.page_point, source_index, SelectionGranularity::Word, cx);
-                    view.selection_anchor = None;
-                    view.selection_anchor_source_index = None;
-                    view.selection_active = None;
-                    view.selection_active_page = None;
+                    view.begin_selection(target.page_index, target.page_point, source_index, SelectionGranularity::Word, cx);
+                    view.selection_drag = None;
                     view.tap_start = None;
                     window.prevent_default();
                     // Retarget an existing selection before the menu is built.
                     if had_selection {
                         return;
                     }
-                    let Some(selection) = view.selection_snapshot() else { return };
-                    cx.emit(PdfViewEvent::WordSelected { selection, position: event.position });
+                    if !view.has_text_selection() {
+                        return;
+                    }
+                    cx.emit(PageEvent::WordSelected { position: event.position });
                     cx.stop_propagation();
                 });
             })
@@ -2809,12 +2331,11 @@ impl PdfView {
                 if !components::uses_mobile_reader_controls(window) {
                     return;
                 }
-                let Some(target) = view.interaction_target(event.position, view.surface_bounds) else { return };
+                let Some(target) = view.interaction_target(event.position, view.viewport.bounds) else { return };
                 let Some(source_index) = view.selection_anchor_source_index(target) else { return };
-                view.begin_selection(target.page_index, target.column.page_column_index(), target.page_point, source_index, SelectionGranularity::Word, cx);
+                view.begin_selection(target.page_index, target.page_point, source_index, SelectionGranularity::Word, cx);
                 view.tap_start = None;
-                view.touch_selection_id = Some(event.id);
-                view.touch_selection_offset = Point::default();
+                view.selection_drag.as_mut().unwrap().touch = Some((event.id, Point::default()));
                 view.touch_momentum.cancel();
                 window.prevent_default();
                 cx.stop_propagation();
@@ -2823,20 +2344,20 @@ impl PdfView {
                 if view.touch_selection_handles_visible && event.phase == TouchPhase::Started && components::uses_mobile_reader_controls(window) {
                     view.begin_selection_handle(event, window, cx);
                 }
-                if view.touch_selection_id != Some(event.id) {
+                let Some((id, offset)) = view.selection_drag.as_ref().and_then(|drag| drag.touch) else { return };
+                if id != event.id {
                     return;
                 }
-                let target = view.interaction_target(event.position - view.touch_selection_offset, view.surface_bounds);
+                let target = view.interaction_target(event.position - offset, view.viewport.bounds);
                 match event.phase {
                     TouchPhase::Moved => {
-                        view.drag_selection_to(event.position - view.touch_selection_offset, cx);
+                        view.drag_selection_to(event.position - offset, cx);
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
-                        view.touch_selection_id = None;
                         view.finish_selection_at(target, cx);
                         if event.phase == TouchPhase::Ended {
-                            if let Some(selection) = view.selection_snapshot() {
-                                cx.emit(PdfViewEvent::WordSelected { selection, position: event.position });
+                            if view.has_text_selection() {
+                                cx.emit(PageEvent::WordSelected { position: event.position });
                             }
                         }
                     }
@@ -2859,7 +2380,7 @@ impl PdfView {
                     view.focus.focus(window, cx);
                     window.prevent_default();
                     if let Some(id) = view.annotation_at(target) {
-                        cx.emit(PdfViewEvent::AnnotationActivated { id, position: event.position });
+                        cx.emit(PageEvent::AnnotationActivated { id, position: event.position });
                         cx.stop_propagation();
                         return;
                     }
@@ -2868,7 +2389,7 @@ impl PdfView {
                         _ => SelectionGranularity::Paragraph,
                     };
                     let Some(anchor_source_index) = view.selection_anchor_source_index(target) else { return };
-                    view.begin_selection(target.page_index, target.column.page_column_index(), target.page_point, anchor_source_index, granularity, cx);
+                    view.begin_selection(target.page_index, target.page_point, anchor_source_index, granularity, cx);
                     // A single press starts a drag; double-clicking selects a word.
                     if event.click_count == 1 {
                         view.selection.clear();
@@ -2882,7 +2403,7 @@ impl PdfView {
                     if components::uses_mobile_reader_controls(window) {
                         if let Some((_, started_at)) = view.tap_start.take() {
                             if started_at.elapsed() < Duration::from_millis(600) {
-                                cx.emit(PdfViewEvent::PageTapped);
+                                cx.emit(PageEvent::PageTapped { position: event.position });
                             }
                         }
                         cx.stop_propagation();
@@ -2895,7 +2416,7 @@ impl PdfView {
                             if !moved && event.click_count == 1 {
                                 view.clear_text_selection(cx);
                                 if started_at.elapsed() < Duration::from_millis(600) {
-                                    cx.emit(PdfViewEvent::PageTapped);
+                                    cx.emit(PageEvent::PageTapped { position: event.position });
                                 }
                             }
                         }
@@ -2921,63 +2442,37 @@ impl PdfView {
                 }
             })
             .on_scroll_wheel(move |event, window, cx| {
-                let panning = matches!(wheel_target.read(cx).zoom_mode, PdfZoomMode::Fixed { .. });
-                let (vertical, horizontal) = match event.delta {
-                    ScrollDelta::Pixels(delta) => (f32::from(delta.y), f32::from(delta.x)),
-                    ScrollDelta::Lines(delta) => (delta.y * LINE_SCROLL_HEIGHT, delta.x * LINE_SCROLL_HEIGHT),
-                    ScrollDelta::Pages(delta) => {
-                        let view = wheel_target.read(cx);
-                        let direction = view.flow_scroll_delta(delta);
-                        (direction * view.flow_column_height(), 0.0)
-                    }
-                };
-                if window.is_touch_scroll() {
-                    let from_edge = components::in_bottom_gesture_edge(event.position, window);
-                    wheel_target.update(cx, |view, cx| view.handle_touch_scroll(point(horizontal, vertical), event.touch_phase, from_edge, window, cx));
-                    cx.stop_propagation();
-                    return;
-                }
-                if panning && !matches!(event.delta, ScrollDelta::Pages(_)) {
-                    wheel_target.update(cx, |view, cx| view.pan_document(point(horizontal, vertical), event.touch_phase, cx));
-                    cx.stop_propagation();
-                    return;
-                }
-                let flow_delta = wheel_target.read(cx).flow_scroll_delta(point(horizontal, vertical));
-                if matches!(event.delta, ScrollDelta::Pages(_)) {
-                    wheel_target.update(cx, |view, cx| {
-                        view.touch_swipe.cancel();
-                        if flow_delta < 0.0 {
-                            view.next_page(cx);
-                        } else if flow_delta > 0.0 {
-                            view.previous_page(cx);
-                        } else {
-                            view.swipe_preview.settle();
-                            cx.notify();
+                wheel_target.update(cx, |view, cx| {
+                    let input = view.viewport.gestures.scroll(event, window, view.right_to_left);
+                    match input {
+                        PageScroll::Touch(delta) => {
+                            let from_edge = components::in_bottom_gesture_edge(event.position, window);
+                            view.handle_touch_scroll(delta, event.touch_phase, from_edge, window, cx);
                         }
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if wheel_target.read(cx).zoom_mode == PdfZoomMode::FitHeight {
-                    if matches!(event.delta, ScrollDelta::Pixels(_)) || wheel_target.read(cx).touchpad.is_active() || matches!(event.delta, ScrollDelta::Lines(delta) if delta.x.abs() > delta.y.abs()) {
-                        wheel_target.update(cx, |view, cx| view.handle_touchpad_scroll(event, cx));
-                        cx.stop_propagation();
-                        return;
+                        PageScroll::Turn(forward) => {
+                            view.viewport.gestures.cancel_gesture();
+                            if let Some((forward, _)) = forward {
+                                view.turn_page(forward, cx);
+                            } else {
+                                view.swipe_preview.settle();
+                                cx.notify();
+                            }
+                        }
+                        PageScroll::Trackpad(delta) | PageScroll::Wheel(delta) if matches!(view.zoom_mode, PdfZoomMode::Fixed { .. }) => {
+                            view.pan_document(delta, event.touch_phase, cx);
+                        }
+                        PageScroll::Trackpad(_) if view.zoom_mode == PdfZoomMode::FitHeight => view.handle_touchpad_scroll(event, cx),
+                        PageScroll::Wheel(delta) if view.zoom_mode == PdfZoomMode::FitHeight => view.handle_wheel_scroll(delta, cx),
+                        PageScroll::Trackpad(delta) | PageScroll::Wheel(delta) => {
+                            let delta = flow_scroll_delta(delta, view.right_to_left);
+                            if delta != 0.0 {
+                                view.navigation_revision = view.navigation_revision.wrapping_add(1);
+                                view.animate_flow_scroll(delta, cx);
+                            }
+                        }
                     }
-                    let from_edge = components::in_bottom_gesture_edge(event.position, window);
-                    wheel_target.update(cx, |view, cx| {
-                        view.handle_page_scroll(gpui::point(horizontal, vertical), event.touch_phase, from_edge, window, cx);
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                if flow_delta != 0.0 {
-                    wheel_target.update(cx, |view, cx| {
-                        view.navigation_revision = view.navigation_revision.wrapping_add(1);
-                        view.animate_flow_scroll(flow_delta, cx);
-                    });
-                    cx.stop_propagation();
-                }
+                });
+                cx.stop_propagation();
             })
             .on_pinch(move |event, _, cx| {
                 pinch_target.update(cx, |view, cx| view.handle_pinch(event, cx));
@@ -2992,26 +2487,26 @@ fn normalized_bounds(rect: NormalizedRect, page: Bounds<Pixels>) -> Bounds<Pixel
     Bounds { origin: point(page.origin.x + page.size.width * rect.left(), page.origin.y + page.size.height * rect.top()), size: size(page.size.width * rect.width(), page.size.height * rect.height()) }
 }
 
-fn annotation_paint_rects(rect: NormalizedRect, style: PdfAnnotationStyle) -> SmallVec<[NormalizedRect; 16]> {
+fn annotation_paint_rects(rect: NormalizedRect, style: AnnotationStyle) -> SmallVec<[NormalizedRect; 16]> {
     let mut painted = SmallVec::new();
     match style {
-        PdfAnnotationStyle::Highlight => painted.push(rect),
-        PdfAnnotationStyle::Underline => {
+        AnnotationStyle::Highlight => painted.push(rect),
+        AnnotationStyle::Underline => {
             let height = (rect.height() * 0.12).max(0.0025).min(rect.height());
-            painted.push(NormalizedRect::new(rect.left(), rect.bottom() - height, rect.width(), height));
+            painted.push(NormalizedRect::clamped(rect.left(), rect.bottom() - height, rect.width(), height));
         }
-        PdfAnnotationStyle::Squiggly => {
+        AnnotationStyle::Squiggly => {
             let height = (rect.height() * 0.12).max(0.0025).min(rect.height());
             let segment_count = ((rect.width() / (rect.height() * 0.35).max(0.008)).round() as usize).clamp(4, 24);
             let segment_width = rect.width() / segment_count as f32;
             for index in 0..segment_count {
                 let offset = if index % 2 == 0 { height } else { 0.0 };
-                painted.push(NormalizedRect::new(rect.left() + segment_width * index as f32, rect.bottom() - height - offset, segment_width, height));
+                painted.push(NormalizedRect::clamped(rect.left() + segment_width * index as f32, rect.bottom() - height - offset, segment_width, height));
             }
         }
-        PdfAnnotationStyle::Strikethrough => {
+        AnnotationStyle::Strikethrough => {
             let height = (rect.height() * 0.1).max(0.0025).min(rect.height());
-            painted.push(NormalizedRect::new(rect.left(), rect.top() + (rect.height() - height) * 0.52, rect.width(), height));
+            painted.push(NormalizedRect::clamped(rect.left(), rect.top() + (rect.height() - height) * 0.52, rect.width(), height));
         }
     }
     painted
@@ -3029,15 +2524,17 @@ fn normalized_rect_contains(rect: NormalizedRect, point: (f32, f32)) -> bool {
 mod tests {
     use super::*;
     use gpui::{Entity, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, VisualTestContext};
+    use pdf_reader_core::PdfDocumentSession;
+    use std::io::Cursor;
 
     pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<PdfView>, &mut VisualTestContext) {
         cx.update(gpui_component::init);
         cx.add_window_view(|window, cx| {
             let mut view = PdfView::empty(0, window, cx);
             view.zoom_mode = PdfZoomMode::FitHeight;
-            view.available_width = 1500.0;
-            view.available_height = 800.0;
-            let viewport = FitWidthViewport::new(view.page_display_width(), view.page_display_height()).unwrap();
+            view.viewport.width = 1500.0;
+            view.viewport.height = 800.0;
+            let viewport = FitWidthViewport::new(view.page_display_width(), view.flow_column_height()).unwrap();
             view.fit_width_plan = FitWidthPlan::fit_page((0..5).map(|index| FitWidthPage::new(index, 600.0, if index == 1 { 1600.0 } else { 400.0 }).unwrap()), viewport);
             view
         })
@@ -3093,10 +2590,10 @@ mod tests {
     pub(super) fn install_test_pages(view: &mut PdfView) {
         let page = Arc::new(DisplayPage {
             raster: PageImage::from_bgra(RgbaImage::new(1, 1)),
-            text_layout: Arc::new(PdfPageTextLayout::default()),
+            text_layout: Arc::new(PageTextGeometry::default()),
             ruler_lines: Arc::from([]),
             raster_crop: PixelCrop::full(1, 1),
-            page_crop: NormalizedRect::new(0.0, 0.0, 1.0, 1.0),
+            page_crop: NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0),
         });
         view.pages = (0..5).map(|index| (index, page.clone())).collect();
     }
@@ -3108,9 +2605,9 @@ mod tests {
             cx.new(|cx| {
                 let mut view = PdfView::empty(0, window, cx);
                 view.zoom_mode = PdfZoomMode::FitWidth { columns: 2 };
-                view.available_width = 1200.0;
-                view.available_height = 800.0;
-                let viewport = FitWidthViewport::new(view.page_display_width(), view.page_display_height()).unwrap();
+                view.viewport.width = 1200.0;
+                view.viewport.height = 800.0;
+                let viewport = FitWidthViewport::new(view.page_display_width(), view.flow_column_height()).unwrap();
                 let page = FitWidthPage::new(0, 600.0, 2400.0).unwrap();
                 let pager = FitWidthAnchorPager::new([(page, vec![])], viewport, 2, FitWidthAnchor::new(0, 0.0)).unwrap();
                 view.fit_width_plan = pager.window().plan().clone();
@@ -3127,7 +2624,7 @@ mod tests {
         cx.executor().allow_parking();
         let session = PdfDocumentSession::from_bytes("selection-release", include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/rtl-viewer-preferences.pdf").to_vec()).unwrap();
         let page = Arc::new(DisplayPage::from_rendered(session.render_for_display(PageRenderKey::with_margin_trim(0, 640, false)).await.unwrap()).unwrap());
-        let characters = page.text_layout.geometry().characters();
+        let characters = page.text_layout.characters();
         let first = characters.iter().find(|character| character.character().is_alphanumeric()).unwrap();
         let last = characters.iter().rev().find(|character| character.character().is_alphanumeric()).unwrap();
         let center = |bounds: NormalizedRect| (bounds.left() + bounds.width() / 2.0, bounds.top() + bounds.height() / 2.0);
@@ -3138,14 +2635,12 @@ mod tests {
         let (view, cx) = setup_recurring(cx);
         view.update(cx, |view, cx| {
             view.pages = vec![(0, page)];
-            view.begin_selection(0, 0, start, source_index, SelectionGranularity::Word, cx);
+            view.begin_selection(0, start, source_index, SelectionGranularity::Word, cx);
             assert!(view.selection.first().unwrap().selection.last_source_index() < expected.last_source_index());
-            let target = PdfInteractionTarget { page_index: 0, column: view.fit_width_plan.columns()[0], page_point: end, page_display_size: (600.0, 2400.0) };
+            let target = PdfInteractionTarget { page_index: 0, page_point: end, page_display_size: (600.0, 2400.0) };
             assert!(view.finish_selection_at(Some(target), cx));
             assert_eq!(view.selection.first().map(|page| page.selection.as_ref()), Some(&expected));
-            assert!(view.selection_anchor.is_none());
-            assert!(view.selection_anchor_source_index.is_none());
-            assert!(view.selection_active.is_none());
+            assert!(view.selection_drag.is_none());
             assert!(!view.finish_selection_at(Some(target), cx));
         });
     }
@@ -3156,7 +2651,7 @@ mod tests {
         cx.executor().allow_parking();
         let session = PdfDocumentSession::from_bytes("recurring-visible", include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/rtl-viewer-preferences.pdf").to_vec()).unwrap();
         let page = Arc::new(DisplayPage::from_rendered(session.render_for_display(PageRenderKey::new(0, 640)).await.unwrap()).unwrap());
-        let characters = page.text_layout.geometry().characters();
+        let characters = page.text_layout.characters();
         let count = characters.len();
         let region = characters.iter().find(|character| !character.character().is_whitespace()).unwrap().bounds();
         let (view, cx) = setup_recurring(cx);
@@ -3177,12 +2672,10 @@ mod tests {
     async fn selection_expansion_updates_bounds_and_lookup_ignores_drags(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let session = PdfDocumentSession::from_bytes("selection-bounds", include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/rtl-viewer-preferences.pdf").to_vec()).unwrap();
-        let info = session.info().clone();
         let key = PageRenderKey::with_margin_trim(0, 640, false);
         let page = Arc::new(DisplayPage::from_rendered(session.render_for_display(key).await.unwrap()).unwrap());
         let (source_index, position) = page
             .text_layout
-            .geometry()
             .characters()
             .iter()
             .find_map(|character| {
@@ -3196,11 +2689,12 @@ mod tests {
                 (paragraph.text().len() > word.text().len()).then_some((character.source_index(), position))
             })
             .expect("the fixture must contain a paragraph longer than one word");
+        let session = Arc::new(session);
         let (view, cx) = setup(cx);
         cx.run_until_parked();
         let events = cx.new(|cx| {
             cx.subscribe(&view, |events: &mut Vec<Option<Bounds<Pixels>>>, _, event, _| {
-                if let PdfViewEvent::PassageBoundsChanged { bounds } = event {
+                if let PageEvent::PassageBoundsChanged { bounds } = event {
                     events.push(*bounds);
                 }
             })
@@ -3208,13 +2702,13 @@ mod tests {
             Vec::new()
         });
         view.update(cx, |view, cx| {
-            view.info = Some(info);
+            view.session = Some(session);
             view.trim_margins = false;
             view.pages = vec![(0, page.clone())];
             let key = key.with_paper_color(view.paper_color).with_ink_color(view.ink_color);
             view.display_cache.insert(key, page.clone(), page.raster.byte_len);
             view.rebuild_fit_width_plan();
-            view.begin_selection(0, 0, position, source_index, SelectionGranularity::Word, cx);
+            view.begin_selection(0, position, source_index, SelectionGranularity::Word, cx);
         });
         cx.run_until_parked();
         // Prepaint measures the actual test window; paint once more with the
@@ -3227,9 +2721,9 @@ mod tests {
             assert!(
                 view.select_containing_paragraph(cx),
                 "selection page {:?}, source {:?}, loaded {:?}",
-                view.selection_page,
+                view.selection.first().map(|page| page.page_index),
                 view.selection.first().map(|page| page.selection.first_source_index()),
-                view.pages.iter().map(|(page, display)| (*page, display.text_layout.geometry().characters().len())).collect::<Vec<_>>()
+                view.pages.iter().map(|(page, display)| (*page, display.text_layout.characters().len())).collect::<Vec<_>>()
             );
             assert_eq!(view.passage_bounds(), Some(word_bounds), "geometry is stale until the next paint");
         });
@@ -3246,8 +2740,8 @@ mod tests {
         events.read_with(cx, |events, _| assert_eq!(events.last(), Some(&None)));
         let clicks = cx.new(|cx| {
             cx.subscribe(&view, |clicks: &mut Vec<bool>, _, event, _| match event {
-                PdfViewEvent::WordSelected { .. } => clicks.push(true),
-                PdfViewEvent::PageTapped => clicks.push(false),
+                PageEvent::WordSelected { .. } => clicks.push(true),
+                PageEvent::PageTapped { .. } => clicks.push(false),
                 _ => {}
             })
             .detach();
@@ -3262,43 +2756,43 @@ mod tests {
             });
             cx.simulate_event(MouseMoveEvent { position, ..Default::default() });
             cx.simulate_event(MouseDownEvent { position, button: MouseButton::Left, click_count: count, ..Default::default() });
-            view.read_with(cx, |view, _| assert!(view.selection_anchor.is_some(), "the press must start a selection at {position:?}, pages {}", view.pages.len()));
+            view.read_with(cx, |view, _| assert!(view.selection_drag.is_some(), "the press must start a selection at {position:?}, pages {}", view.pages.len()));
             for position in [position + excursion, position] {
                 cx.simulate_event(MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), ..Default::default() });
             }
             cx.simulate_event(MouseUpEvent { position, button: MouseButton::Left, click_count: count, ..Default::default() });
             clicks.read_with(cx, |clicks, _| assert!(clicks.is_empty(), "a drag returning to its start must neither toggle controls nor open lookup"));
-            view.read_with(cx, |view, _| assert!(view.selection_snapshot().is_some(), "dragging must retain normal text selection"));
+            view.read_with(cx, |view, _| assert!(view.has_text_selection(), "dragging must retain normal text selection"));
         }
         let position = word_bounds.center();
         cx.simulate_event(MouseDownEvent { position, button: MouseButton::Left, click_count: 2, ..Default::default() });
         cx.simulate_event(MouseUpEvent { position, button: MouseButton::Left, click_count: 2, ..Default::default() });
         clicks.read_with(cx, |clicks, _| assert!(clicks.is_empty(), "double-click must select text without opening lookup"));
-        view.read_with(cx, |view, _| assert!(view.selection_snapshot().is_some(), "double-click still selects the word"));
+        view.read_with(cx, |view, _| assert!(view.has_text_selection(), "double-click still selects the word"));
         cx.simulate_event(MouseDownEvent { position, button: MouseButton::Right, click_count: 1, ..Default::default() });
         clicks.read_with(cx, |clicks, _| assert!(clicks.is_empty(), "right-click after double-click must keep the selection menu available"));
-        let selected_word = view.read_with(cx, |view, _| view.selection_snapshot().unwrap().text);
+        let selected_word = view.read_with(cx, |view, _| view.selection_text());
         cx.simulate_event(MouseDownEvent { position, button: MouseButton::Left, click_count: 4, ..Default::default() });
         cx.simulate_event(MouseUpEvent { position, button: MouseButton::Left, click_count: 4, ..Default::default() });
         clicks.read_with(cx, |clicks, _| assert!(clicks.is_empty(), "fourth click expands selection without opening lookup"));
-        view.read_with(cx, |view, _| assert!(view.selection_snapshot().unwrap().text.len() > selected_word.len()));
+        view.read_with(cx, |view, _| assert!(view.selection_text().len() > selected_word.len()));
         view.update(cx, |view, cx| view.clear_text_selection(cx));
         cx.simulate_event(MouseDownEvent { position, button: MouseButton::Right, click_count: 1, ..Default::default() });
         cx.simulate_event(MouseUpEvent { position, button: MouseButton::Right, click_count: 1, ..Default::default() });
         clicks.read_with(cx, |clicks, _| assert_eq!(clicks, &[true], "right-clicking unselected text must open lookup directly"));
         let word = view.read_with(cx, |view, _| {
-            assert!(view.selection_anchor.is_none(), "right-click lookup must not start a selection drag");
-            view.selection_snapshot().unwrap().text
+            assert!(view.selection_drag.is_none(), "right-click lookup must not start a selection drag");
+            view.selection_text()
         });
         let paragraph = view.update(cx, |view, cx| {
             assert!(view.select_containing_paragraph(cx));
-            view.selection_snapshot().unwrap().text
+            view.selection_text()
         });
         assert!(paragraph.len() > word.len());
         cx.simulate_event(MouseDownEvent { position, button: MouseButton::Right, click_count: 1, ..Default::default() });
         cx.simulate_event(MouseUpEvent { position, button: MouseButton::Right, click_count: 1, ..Default::default() });
         clicks.read_with(cx, |clicks, _| assert_eq!(clicks, &[true], "right-clicking selected text must leave the selection menu available"));
-        view.read_with(cx, |view, _| assert_eq!(view.selection_snapshot().unwrap().text, paragraph, "right-clicking must retain an existing selection"));
+        view.read_with(cx, |view, _| assert_eq!(view.selection_text(), paragraph, "right-clicking must retain an existing selection"));
         cx.simulate_event(MouseDownEvent { position: point(px(-10.0), px(-10.0)), button: MouseButton::Right, click_count: 1, ..Default::default() });
         clicks.read_with(cx, |clicks, _| assert_eq!(clicks.len(), 1, "right-clicking outside text must not look up an old selection"));
     }
@@ -3334,7 +2828,7 @@ mod tests {
     fn touchpad_turns_once_per_burst_and_respects_reading_direction(cx: &mut TestAppContext) {
         let (view, cx) = setup(cx);
         view.update(cx, |view, cx| {
-            let scroll = |x, y, touch_phase| ScrollWheelEvent { delta: ScrollDelta::Pixels(point(px(x), px(y))), touch_phase, ..Default::default() };
+            let scroll = |x, y, touch_phase| ScrollWheelEvent { delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))), touch_phase, ..Default::default() };
             install_test_pages(view);
             view.handle_touchpad_scroll(&scroll(-20.0, 0.0, TouchPhase::Started), cx);
             assert_eq!(view.flow_offset, 0.0);
@@ -3349,7 +2843,7 @@ mod tests {
             view.handle_touchpad_scroll(&scroll(0.0, 0.0, TouchPhase::Ended), cx);
             assert_eq!(view.flow_offset, 0.0);
             view.right_to_left = true;
-            assert_eq!(view.flow_scroll_delta(point(60.0, -2.0)), -60.0, "minor vertical drift must not reverse a horizontal RTL gesture");
+            assert_eq!(flow_scroll_delta(point(60.0, -2.0), view.right_to_left), -60.0, "minor vertical drift must not reverse a horizontal RTL gesture");
             install_test_pages(view);
             view.handle_touchpad_scroll(&scroll(60.0, 0.0, TouchPhase::Started), cx);
             view.handle_touchpad_scroll(&scroll(0.0, 0.0, TouchPhase::Ended), cx);
@@ -3371,25 +2865,24 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 install_test_pages(view);
-                // An active swipe also routes through the touch path on desktop.
-                view.touch_swipe.begin(false);
-                view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Started, false, window, cx);
-                view.handle_page_scroll(point(0.0, -160.0), TouchPhase::Moved, false, window, cx);
-                view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Ended, false, window, cx);
+                view.viewport.gestures.swipe.begin(false);
+                view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Started, false, cx);
+                view.handle_page_swipe(point(0.0, -160.0), TouchPhase::Moved, false, cx);
+                view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Ended, false, cx);
                 assert_eq!(view.flow_offset, 800.0);
-                view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Ended, false, window, cx);
+                view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Ended, false, cx);
                 assert_eq!(view.flow_offset, 800.0, "release cannot turn twice");
 
-                view.touch_swipe.begin(false);
-                view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Started, true, window, cx);
-                view.handle_page_scroll(point(0.0, -160.0), TouchPhase::Moved, false, window, cx);
-                view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Ended, false, window, cx);
+                view.viewport.gestures.swipe.begin(false);
+                view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Started, true, cx);
+                view.handle_page_swipe(point(0.0, -160.0), TouchPhase::Moved, false, cx);
+                view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Ended, false, cx);
                 assert_eq!(view.flow_offset, 800.0);
 
-                view.touch_swipe.begin(false);
-                view.handle_page_scroll(point(0.0, -160.0), TouchPhase::Started, false, window, cx);
-                view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Cancelled, false, window, cx);
-                view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Ended, false, window, cx);
+                view.viewport.gestures.swipe.begin(false);
+                view.handle_page_swipe(point(0.0, -160.0), TouchPhase::Started, false, cx);
+                view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Cancelled, false, cx);
+                view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Ended, false, cx);
                 assert_eq!(view.flow_offset, 800.0);
             });
         });
@@ -3403,7 +2896,7 @@ mod tests {
                 install_test_pages(view);
                 let image = view.pages[0].1.raster.image.clone();
                 view.swipe_preview.drag(point(0.0, -120.0), window);
-                view.next_page(cx);
+                view.turn_page(true, cx);
                 assert_eq!(view.flow_offset, 800.0);
                 if !PageTurn::<PdfFlowSnapshot>::enabled(cx) {
                     assert!(view.page_turn.is_none());
@@ -3415,7 +2908,7 @@ mod tests {
                 let outgoing = turn.outgoing.slots[0].streams[0][0].page.as_ref().unwrap();
                 assert!(Arc::ptr_eq(&outgoing.page.raster.image, &image), "keep the existing raster rather than copying it");
                 assert!(!Rc::ptr_eq(&outgoing.passage_bounds, &view.passage_bounds), "outgoing paint is passive");
-                let viewport = size(px(view.available_width), px(800.0));
+                let viewport = size(px(view.viewport.width), px(800.0));
                 let frame = turn.frame(viewport, false, window, cx).unwrap();
                 assert!(!frame.ready);
                 assert_eq!(frame.outgoing, point(px(0.0), px(-120.0)));
@@ -3430,16 +2923,16 @@ mod tests {
         let (view, visual) = setup(cx);
         view.update(visual, |view, cx| {
             install_test_pages(view);
-            view.previous_page(cx);
+            view.turn_page(false, cx);
             assert!(view.page_turn.is_none());
             assert_eq!(view.flow_offset, 0.0);
             for expected in [800.0, 1600.0, 2400.0] {
                 install_test_pages(view);
-                view.next_page(cx);
+                view.turn_page(true, cx);
                 assert_eq!(view.flow_offset, expected);
             }
             install_test_pages(view);
-            view.previous_page(cx);
+            view.turn_page(false, cx);
             assert_eq!(view.flow_offset, 1600.0);
         });
     }
@@ -3451,16 +2944,16 @@ mod tests {
             assert_eq!(view.flow_column_height(), 800.0);
             let column = view.fit_width_plan.columns()[0];
             assert_eq!(view.flow_offset_for_column(column, 0.7), 0.0);
-            view.next_item(cx);
+            view.step_item(true, cx);
             assert_eq!(view.flow_offset, 800.0);
             assert_eq!(view.flow_remainder(), 0.0);
             assert_eq!(view.visible_page_range(), Some((1, 2)));
-            view.previous_item(cx);
+            view.step_item(false, cx);
             assert_eq!(view.flow_offset, 0.0);
-            view.previous_page(cx);
+            view.turn_page(false, cx);
             assert_eq!(view.flow_offset, 0.0);
             for _ in 0..8 {
-                view.next_page(cx);
+                view.turn_page(true, cx);
             }
             assert_eq!(view.visible_page_range(), Some((3, 4)));
             assert_eq!(view.flow_remainder(), 0.0);
@@ -3472,12 +2965,12 @@ mod tests {
         let (view, cx) = setup(cx);
         view.update(cx, |view, _| {
             view.page_gap = 32.0;
-            let slots = page_slots(view.available_width, &view.screen_column_widths(), false, view.page_gap);
+            let slots = page_slots(view.viewport.width, &view.screen_column_widths(), false, view.page_gap);
             let gap = slots[0].0;
             assert!(gap > 0.0);
             assert!((slots[1].0 - (slots[0].0 + slots[0].1) - view.page_gap).abs() < 0.001);
-            assert!((view.available_width - (slots[1].0 + slots[1].1) - gap).abs() < 0.001);
-            let surface = Bounds { origin: point(px(30.0), px(40.0)), size: size(px(view.available_width), px(view.available_height)) };
+            assert!((view.viewport.width - (slots[1].0 + slots[1].1) - gap).abs() < 0.001);
+            let surface = Bounds { origin: point(px(30.0), px(40.0)), size: size(px(view.viewport.width), px(view.viewport.height)) };
             for (index, &(left, width)) in slots.iter().enumerate() {
                 let position = point(surface.origin.x + px(left + width * 0.5), surface.origin.y + px(400.0));
                 let target = view.interaction_target(position, surface).unwrap();
@@ -3503,14 +2996,14 @@ mod tests {
             let widths = view.screen_column_widths();
             assert!(widths.len() >= 2);
             assert_ne!(widths[0], widths[1], "include mixed page widths");
-            let ltr = page_slots(view.available_width, &widths, false, view.page_gap);
+            let ltr = page_slots(view.viewport.width, &widths, false, view.page_gap);
             view.right_to_left = true;
-            let rtl = page_slots(view.available_width, &widths, view.right_to_left(), view.page_gap);
+            let rtl = page_slots(view.viewport.width, &widths, view.right_to_left(), view.page_gap);
             assert!(rtl[0].0 > rtl[1].0);
             assert!(view.flow_snapshot(false).right_to_left);
-            let surface = Bounds { origin: point(px(30.0), px(40.0)), size: size(px(view.available_width), px(view.available_height)) };
+            let surface = Bounds { origin: point(px(30.0), px(40.0)), size: size(px(view.viewport.width), px(view.viewport.height)) };
             for (index, &(left, width)) in rtl.iter().enumerate() {
-                assert!((left - (view.available_width - ltr[index].0 - width)).abs() < 0.001);
+                assert!((left - (view.viewport.width - ltr[index].0 - width)).abs() < 0.001);
                 let target = view.interaction_target(point(surface.origin.x + px(left + width * 0.5), surface.origin.y + px(400.0)), surface).unwrap();
                 assert_eq!(target.page_index, index);
                 assert!((target.page_point.0 - 0.5).abs() < 0.001);
@@ -3525,33 +3018,29 @@ mod tests {
     }
 
     #[gpui::test]
-    fn rtl_horizontal_controls_and_swipes_reverse_while_vertical_navigation_advances(cx: &mut TestAppContext) {
+    fn rtl_swipes_reverse_while_vertical_navigation_advances(cx: &mut TestAppContext) {
         let (view, cx) = setup(cx);
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.right_to_left = true;
-                view.horizontal_page(false, cx);
-                assert_eq!(view.flow_offset, 800.0, "left advances in RTL");
-                view.horizontal_page(true, cx);
-                assert_eq!(view.flow_offset, 0.0);
-                view.next_page(cx);
+                view.turn_page(true, cx);
                 assert_eq!(view.flow_offset, 800.0, "semantic next remains forward");
-                view.previous_page(cx);
+                view.turn_page(false, cx);
                 for (travel, expected) in [(point(180.0, 0.0), 800.0), (point(-180.0, 0.0), 0.0), (point(0.0, -180.0), 800.0), (point(0.0, 180.0), 0.0)] {
                     install_test_pages(view);
-                    view.touch_swipe.begin(false);
-                    view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Started, false, window, cx);
-                    view.handle_page_scroll(travel, TouchPhase::Moved, false, window, cx);
-                    view.handle_page_scroll(point(0.0, 0.0), TouchPhase::Ended, false, window, cx);
+                    view.viewport.gestures.swipe.begin(false);
+                    view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Started, false, cx);
+                    view.handle_page_swipe(travel, TouchPhase::Moved, false, cx);
+                    view.handle_page_swipe(point(0.0, 0.0), TouchPhase::Ended, false, cx);
                     assert_eq!(view.flow_offset, expected);
-                    let viewport = size(px(view.available_width), px(view.flow_column_height()));
+                    let viewport = size(px(view.viewport.width), px(view.flow_column_height()));
                     let frame = view.page_turn.as_mut().unwrap().frame(viewport, false, window, cx).unwrap();
                     assert_eq!(frame.outgoing, point(px(travel.x), px(travel.y)), "animation follows the finger in either direction");
                 }
-                view.handle_page_scroll(point(180.0, 0.0), TouchPhase::Moved, false, window, cx);
+                view.handle_wheel_scroll(point(180.0, 0.0), cx);
                 view.finish_fit_height_scroll(cx);
                 assert_eq!(view.flow_offset, 800.0, "horizontal wheel follows RTL too");
-                view.handle_page_scroll(point(0.0, -180.0), TouchPhase::Moved, false, window, cx);
+                view.handle_wheel_scroll(point(0.0, -180.0), cx);
                 view.finish_fit_height_scroll(cx);
                 assert_eq!(view.flow_offset, 1600.0, "vertical wheel remains forward");
             })
@@ -3559,14 +3048,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_wheel_burst_turns_one_page_and_fit_height_ignores_zoom_shortcuts(cx: &mut TestAppContext) {
+    fn a_wheel_burst_turns_one_page(cx: &mut TestAppContext) {
         let (view, cx) = setup(cx);
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
-                view.change_zoom(0.1, cx);
-                assert_eq!(view.zoom_mode, PdfZoomMode::FitHeight);
                 for _ in 0..5 {
-                    view.handle_page_scroll(gpui::point(0.0, -40.0), TouchPhase::Moved, false, window, cx);
+                    view.handle_wheel_scroll(gpui::point(0.0, -40.0), cx);
                 }
                 assert_eq!(view.flow_offset, 0.0);
             })
@@ -3578,7 +3065,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 assert_eq!(view.flow_offset, 800.0);
                 assert_eq!(view.flow_remainder(), 0.0);
-                view.handle_page_scroll(gpui::point(0.0, 40.0), TouchPhase::Moved, false, window, cx);
+                view.handle_wheel_scroll(gpui::point(0.0, 40.0), cx);
             })
         });
         cx.run_until_parked();
@@ -3591,7 +3078,7 @@ mod tests {
         let (view, cx) = setup(cx);
         view.update(cx, |view, _| {
             view.zoom_mode = PdfZoomMode::FitWidth { columns: 2 };
-            view.available_width = 1200.0;
+            view.viewport.width = 1200.0;
             let viewport = FitWidthViewport::new(600.0, 800.0).unwrap();
             let page = FitWidthPage::new(0, 600.0, 2400.0).unwrap();
             let bands = vec![(0.32, 0.35), (0.42, 0.45), (0.65, 0.68), (0.75, 0.78)];
@@ -3613,7 +3100,7 @@ mod tests {
             assert!(before.iter().all(|(page, region)| *page == 0 && region.bottom() < 0.9));
             assert_eq!(view.annotation_text_layers().count(), 1, "cached neighbouring pages are excluded");
             assert!(!view.update_annotation_regions(), "unchanged paint must reuse matching results");
-            view.next_page(cx);
+            view.turn_page(true, cx);
             assert_ne!(view.annotation_regions, before, "turning within a PDF page changes visible text");
             assert!(view.annotation_regions.iter().all(|(page, _)| *page == 0));
         });
@@ -3623,7 +3110,7 @@ mod tests {
     fn restored_fit_width_position_repacks_columns_without_a_scroll(cx: &mut TestAppContext) {
         let (view, cx) = setup_fit_width(cx);
         view.update(cx, |view, cx| {
-            view.restore_position(PdfSourcePosition::new(0, 0.1), cx);
+            view.set_source_position(FitWidthAnchor::new(view.current_page(), 0.1), cx);
             assert_eq!(view.flow_offset, 0.0);
             assert_eq!(view.flow_remainder(), 0.0);
             assert_eq!(view.fit_width_plan.columns()[0].page_rect().top(), 0.1);
@@ -3635,7 +3122,7 @@ mod tests {
             let position = view.current_page_position();
             let plan = view.fit_width_plan.clone();
             // Cropping coordinates can round slightly on their round trip.
-            view.restore_position(PdfSourcePosition::new(0, position + f32::EPSILON * 0.25), cx);
+            view.set_source_position(FitWidthAnchor::new(view.current_page(), position + f32::EPSILON * 0.25), cx);
             assert_eq!(view.fit_width_plan, plan);
             assert!((view.current_page_position() - position).abs() < 0.00001);
             assert_eq!(view.flow_offset, 0.0);
@@ -3649,7 +3136,7 @@ mod tests {
             let offsets = view.atomic_flow_offsets();
             let target = next_snap_offset(view.flow_offset, &offsets).unwrap();
             let anchor = view.flow_anchor_at(target).unwrap();
-            view.next_item(cx);
+            view.step_item(true, cx);
             if let Some(animation) = &mut view.scroll_animation {
                 animation.started_at = Instant::now() - SMOOTH_SCROLL_DURATION / 2;
                 assert!(view.advance_scroll_animation(cx));
@@ -3670,13 +3157,9 @@ mod tests {
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
                 install_test_pages(view);
-                let viewport = size(px(view.available_width), px(view.flow_column_height()));
+                let viewport = size(px(view.viewport.width), px(view.flow_column_height()));
                 for forward in [true, false] {
-                    if forward {
-                        view.next_page(cx)
-                    } else {
-                        view.previous_page(cx)
-                    }
+                    view.turn_page(forward, cx);
                     if !PageTurn::<PdfFlowSnapshot>::enabled(cx) {
                         assert!(view.page_turn.is_none());
                         continue;
@@ -3732,18 +3215,18 @@ mod tests {
     fn scrolling_line_keys_and_page_keys_share_one_position(cx: &mut TestAppContext) {
         let (view, cx) = setup_fit_width(cx);
         view.update(cx, |view, cx| {
-            view.next_item(cx);
+            view.step_item(true, cx);
             view.finish_scroll_animation(cx);
             let next = view.source_position;
             assert!(next.page_y() > 0.0);
-            view.previous_item(cx);
+            view.step_item(false, cx);
             view.finish_scroll_animation(cx);
-            assert_eq!(view.source_position, PdfSourcePosition::new(0, 0.0));
+            assert_eq!(view.source_position, FitWidthAnchor::new(0, 0.0));
             view.sync_flow_scroll_target(-127.0, cx);
             let scrolled = view.source_position;
             assert!((scrolled.page_y() * 2400.0 - 127.0).abs() < 0.01);
-            view.next_page(cx);
-            view.previous_page(cx);
+            view.turn_page(true, cx);
+            view.turn_page(false, cx);
             assert_eq!(view.source_position, scrolled);
         });
     }
@@ -3752,9 +3235,9 @@ mod tests {
     fn position_events_include_scrolls_inside_the_same_pdf_page(cx: &mut TestAppContext) {
         let (view, cx) = setup_fit_width(cx);
         let events = cx.new(|cx| {
-            cx.subscribe(&view, |positions: &mut Vec<PdfSourcePosition>, _, event, _| {
-                if let PdfViewEvent::PositionChanged { position, .. } = event {
-                    positions.push(*position);
+            cx.subscribe(&view, |positions: &mut Vec<usize>, _, event, _| {
+                if let PageEvent::PositionChanged { page, .. } = event {
+                    positions.push(*page);
                 }
             })
             .detach();
@@ -3766,9 +3249,7 @@ mod tests {
         });
         events.read_with(cx, |positions, _| {
             assert_eq!(positions.len(), 2);
-            assert_eq!(positions[0].page_index(), positions[1].page_index());
-            assert!((positions[0].page_y() * 2400.0 - 16.0).abs() < 0.001);
-            assert!((positions[1].page_y() * 2400.0 - 32.0).abs() < 0.001);
+            assert_eq!(positions[0], positions[1]);
         });
     }
 
@@ -3778,17 +3259,18 @@ mod tests {
         cx.executor().allow_parking();
         let session = PdfDocumentSession::from_bytes("position-transitions", include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/cover-annotations.pdf").to_vec()).unwrap();
         let info = session.info().clone();
-        let width = info.page(0).unwrap().width_points();
+        let width = info.page(0).unwrap().width_points;
         let key = PageRenderKey::new(0, 640).with_tile(0);
         let raster = session.render_for_display(key).await.unwrap();
+        let session = Arc::new(session);
         let (view, cx) = setup(cx);
         view.update(cx, |view, cx| {
-            view.info = Some(info);
+            view.session = Some(session);
             view.trim_margins = false;
             view.zoom_mode = PdfZoomMode::Fixed { zoom: 1.0 };
-            view.available_width = width * 2.0;
-            view.available_height = 200.0;
-            view.source_position = PdfSourcePosition::new(0, 0.2);
+            view.viewport.width = width * 2.0;
+            view.viewport.height = 200.0;
+            view.source_position = FitWidthAnchor::new(0, 0.2);
             view.rebuild_fit_width_plan();
             assert_eq!(view.visible_page_count(), 2);
             let original = view.source_position;
@@ -3799,7 +3281,7 @@ mod tests {
 
             // Analysis may complete after a resize. Its crop changes the local
             // layout, while the source anchor remains in original PDF space.
-            view.page_geometry.insert(PageGeometryKey { page_index: 0, trim_margins: false }, PdfPageGeometry { crop: NormalizedRect::new(0.1, 0.1, 0.8, 0.8), break_avoidance: Arc::from([]) });
+            view.page_geometry.insert(PageGeometryKey { page_index: 0, trim_margins: false }, PdfPageGeometry { crop: NormalizedRect::clamped(0.1, 0.1, 0.8, 0.8), break_avoidance: Arc::from([]) });
             view.geometry_revision += 1;
             view.rebuild_fit_width_plan();
             assert_eq!(view.source_position, original);
@@ -3831,14 +3313,15 @@ mod tests {
         let fixture = String::from_utf8(include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/rtl-viewer-preferences.pdf").to_vec()).unwrap();
         for (name, expected) in [("/R2L", true), ("/L2R", false), ("/Foo", false)] {
             let bytes = fixture.replace("/R2L", name).into_bytes();
+            let preparation = PdfPreparation::from_reader("document-direction".into(), Cursor::new(bytes), None).await.unwrap();
             let (holder, visual) = cx.add_window_view(|window, cx| {
                 // Metadata loading is independent of painting a full viewport.
                 DirectionLoadTest(cx.new(|cx| {
-                    let mut view = PdfView::from_bytes("document-direction".into(), bytes, 0, window, cx);
+                    let mut view = PdfView::from_preparation(preparation, 0, window, cx);
                     view.set_available_size(64.0, 64.0, cx);
                     view.set_trim_margins(false, cx);
-                    assert!(!view.right_to_left());
-                    view.set_full_page_position(0.3, cx);
+                    assert_eq!(view.right_to_left(), expected);
+                    view.set_source_position(FitWidthAnchor::new(view.current_page(), 0.3), cx);
                     view
                 }))
             });
@@ -3863,10 +3346,11 @@ mod tests {
         cx.executor().allow_parking();
         cx.update(gpui_component::init);
         let bytes = include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/cover-annotations.pdf").to_vec();
+        let preparation = PdfPreparation::from_reader("async-position".into(), Cursor::new(bytes.clone()), None).await.unwrap();
         let (view, cx) = cx.add_window_view(|window, cx| {
-            let mut view = PdfView::from_bytes("async-position".into(), bytes.clone(), 0, window, cx);
+            let mut view = PdfView::from_preparation(preparation, 0, window, cx);
             view.set_available_size(900.0, 500.0, cx);
-            view.set_full_page_position(0.3, cx);
+            view.set_source_position(FitWidthAnchor::new(view.current_page(), 0.3), cx);
             view
         });
         cx.condition(&view, |view, _| {
@@ -3886,12 +3370,13 @@ mod tests {
         })
         .await;
         let saved = view.read_with(cx, |view, _| view.source_position);
+        let preparation = PdfPreparation::from_reader("restored-position".into(), Cursor::new(bytes), None).await.unwrap();
         let restored = cx.update(|window, cx| {
             cx.new(|cx| {
-                let mut view = PdfView::from_bytes("restored-position".into(), bytes, saved.page_index(), window, cx);
+                let mut view = PdfView::from_preparation(preparation, saved.page_index(), window, cx);
                 view.set_available_size(1200.0, 600.0, cx);
                 view.set_zoom_mode(PdfZoomMode::FitWidth { columns: 2 }, cx);
-                view.set_full_page_position(saved.page_y(), cx);
+                view.set_source_position(FitWidthAnchor::new(view.current_page(), saved.page_y()), cx);
                 view
             })
         });
@@ -3909,17 +3394,17 @@ mod tests {
         // PDFium runs on its own OS thread, outside GPUI's test scheduler.
         cx.executor().allow_parking();
         let session = PdfDocumentSession::from_bytes("fit-width-regression", include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/cover-annotations.pdf").to_vec()).unwrap();
-        let info = session.info().clone();
         let key = PageRenderKey::with_margin_trim(0, 640, false);
         let page = DisplayPage::from_rendered(session.render_for_display(key).await.unwrap()).unwrap();
         let page = Arc::new(page);
+        let session = Arc::new(session);
         cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut view = PdfView::empty(0, window, cx);
-            view.info = Some(info);
+            view.session = Some(session);
             view.zoom_mode = PdfZoomMode::FitHeight;
-            view.available_width = 1200.0;
-            view.available_height = 400.0;
+            view.viewport.width = 1200.0;
+            view.viewport.height = 400.0;
             view.trim_margins = false;
             view.page_geometry.insert(PageGeometryKey { page_index: 0, trim_margins: false }, PdfPageGeometry { crop: page.page_crop, break_avoidance: Arc::from([(0.42, 0.46), (0.62, 0.66), (0.72, 0.76)]) });
             view.pages = vec![(0, page.clone())];
@@ -3932,24 +3417,24 @@ mod tests {
             view.set_available_size(1200.0, 400.0, cx);
             view.set_zoom_mode(PdfZoomMode::FitWidth { columns: 2 }, cx);
             assert_eq!(view.flow_offset, 0.0);
-            view.set_full_page_position(0.2, cx);
+            view.set_source_position(FitWidthAnchor::new(view.current_page(), 0.2), cx);
             assert_eq!(view.flow_offset, 0.0);
             assert!((view.fit_width_plan.columns()[0].page_rect().top() - 0.2).abs() < 0.001);
             assert!(
-                view.fit_width_plan.columns()[0].display_height() < view.page_display_height(),
+                view.fit_width_plan.columns()[0].display_height() < view.flow_column_height(),
                 "column {:?}, viewport {:?}, bands {:?}, keys {:?}",
                 view.fit_width_plan.columns()[0],
-                (view.available_width, view.available_height),
+                (view.viewport.width, view.viewport.height),
                 view.page_geometry.values().collect::<Vec<_>>(),
                 view.visible_render_keys()
             );
 
             let revision = view.navigation_revision;
-            view.follow_reading_fragment(0, vec![NormalizedRect::new(0.1, 0.3, 0.4, 0.02)], cx);
+            view.follow_reading_fragment(0, vec![NormalizedRect::clamped(0.1, 0.3, 0.4, 0.02)], cx);
             assert_eq!(view.navigation_revision, revision);
             assert_eq!(view.flow_offset, 0.0);
             assert!((view.fit_width_plan.columns()[0].page_rect().top() - 0.3).abs() < 0.001);
-            assert!(view.fit_width_plan.columns()[0].display_height() < view.page_display_height());
+            assert!(view.fit_width_plan.columns()[0].display_height() < view.flow_column_height());
             assert_eq!(view.fit_width_plan, view.viewport_pager.as_ref().unwrap().window().plan().clone());
         });
     }

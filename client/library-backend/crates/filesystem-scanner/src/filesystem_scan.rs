@@ -6,10 +6,8 @@
 pub use crate::discovery::is_audiobook_folder;
 use crate::discovery::{audiobook_member, audiobook_tracks, next_book_entry};
 use crate::ingestion::fingerprint as book_fingerprint;
-use crate::ingestion::{READER_EPUB_METADATA_VERSION, READER_PDF_METADATA_VERSION, ingest_audiobook_folder};
-#[cfg(not(target_arch = "wasm32"))]
-use client_platform_runtime::filesystem as fs;
-use futures_util::StreamExt;
+use crate::ingestion::ingest_audiobook_folder;
+use futures_util::future::join_all;
 use library_files::asset_store::import_in_progress;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -18,11 +16,10 @@ use std::sync::Arc;
 
 use book_model::BookFormat;
 use cpu_contract::CpuHost;
-use library_database::{FilesystemScan, InspectedFilesystemScan, ScanDirectoryObservation, ScanFileObservation, ScanKnownBook, ScanSnapshot, ScannedBook};
-use sync_common::{DirId, ROOT_DIR_ID};
+use library_database::{CreatedDirectory, FilesystemScan, InspectedFilesystemScan, ScanFileObservation, ScanKnownBook, ScanSnapshot};
+use library_model::{DirId, ROOT_DIR_ID};
 
 pub const PUBLISH_BATCH_SIZE: usize = 32;
-const MAX_CONCURRENT_INSPECTIONS: usize = 2;
 
 /// Placement lookup for the immutable book inventory captured at scan startup.
 /// Batch publication updates the snapshot's write guards, not its book inventory.
@@ -78,10 +75,6 @@ fn excluded_audiobook_member(folder: &Path, excluded_paths: &[String]) -> bool {
     })
 }
 
-fn folder_fingerprint(folder: &Path, tracks: &[audiobook_archive::Track]) -> std::io::Result<u64> {
-    library_files::filesystem::audiobook_fingerprint(folder, tracks)
-}
-
 // Database paths use forward slashes on every platform. Join native components
 // rather than replacing characters that could be part of a Unix filename.
 fn portable_relative_path(path: &Path) -> Option<String> {
@@ -91,7 +84,15 @@ fn portable_relative_path(path: &Path) -> Option<String> {
 /// Walk `root` and return directory/file observations. Marker creation is
 /// physical filesystem work; all inventory decisions are deferred to the caller.
 pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> FilesystemScan {
+    discover_paths(root, snapshot, &[])
+}
+
+/// Discover only selected library-relative paths and their directory ancestors.
+/// Empty selection performs a complete scan. Explicit selection may reimport
+/// tombstoned bytes, while automatic discovery continues to respect Trash.
+pub fn discover_paths(root: impl Into<PathBuf>, snapshot: &ScanSnapshot, paths: &[PathBuf]) -> FilesystemScan {
     let root = root.into();
+    let importing = !paths.is_empty();
     let known = snapshot.directories.iter().map(|directory| (directory.id, directory)).collect::<HashMap<_, _>>();
     let tombstoned = snapshot.tombstoned_files.iter().map(|(directory, name)| (*directory, name.as_str())).collect::<HashSet<_>>();
     let mut result = FilesystemScan { readable: true, ..FilesystemScan::default() };
@@ -108,12 +109,6 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
                 continue;
             }
         };
-        if import_in_progress(entry.path()) {
-            // Android's compatibility copy may already have its final name.
-            // Retry this scan without inspecting or retiring partial files.
-            result.readable = false;
-            continue;
-        }
         let relative = match entry.path().strip_prefix(&root) {
             Ok(path) => path,
             Err(_) => {
@@ -124,6 +119,18 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
                 continue;
             }
         };
+        if importing && !paths.iter().any(|path| relative.starts_with(path) || path.starts_with(relative)) {
+            if entry.is_dir() {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+        if import_in_progress(entry.path()) {
+            // Android's compatibility copy may already have its final name.
+            // Retry this scan without inspecting or retiring partial files.
+            result.readable = false;
+            continue;
+        }
         if excluded(snapshot, relative) {
             if entry.is_dir() {
                 walk.skip_current_dir();
@@ -147,7 +154,7 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
         // Soft removal retains the bytes on disk. Respect the saved placement
         // tombstone so a later scan cannot import the book back out of Trash.
         // Skip audiobook folders before walking their tracks as well.
-        if entry.file_name().to_str().is_some_and(|name| tombstoned.contains(&(parent_id, name))) {
+        if !importing && entry.file_name().to_str().is_some_and(|name| tombstoned.contains(&(parent_id, name))) {
             if entry.is_dir() {
                 walk.skip_current_dir();
             }
@@ -160,20 +167,33 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
                 continue;
             };
             let marker = entry.path().join(".biblos_uuid");
-            if library_files::filesystem::read_to_string(&marker).ok().and_then(|marker| DirId::parse_str(marker.trim()).ok()).is_some_and(|id| known.get(&id).is_some_and(|known| known.deleted)) {
+            let marker_contents = library_files::filesystem::read_to_string(&marker);
+            if !importing && marker_contents.as_ref().ok().and_then(|marker| DirId::parse_str(marker.trim()).ok()).is_some_and(|id| known.get(&id).is_some_and(|known| known.deleted)) {
                 walk.skip_current_dir();
                 continue;
             }
-            match audiobook_tracks(entry.path(), &root, |path| excluded(snapshot, path)) {
+            let mut inventory = match walk.directory_inventory(entry.path()) {
+                Ok(inventory) => inventory,
+                Err(error) => {
+                    log::warn!("scanner could not list folder {}: {error}", entry.path().display());
+                    result.readable = false;
+                    walk.skip_current_dir();
+                    continue;
+                }
+            };
+            let selected = !importing || paths.iter().any(|path| relative.starts_with(path));
+            match if selected { audiobook_tracks(&mut inventory, &root, |path| excluded(snapshot, path)) } else { Ok(None) } {
                 Ok(Some(_)) if excluded_audiobook_member(relative, &snapshot.excluded_paths) => {
+                    walk.reuse_inventory(inventory);
                     walk.skip_current_dir();
                     continue;
                 }
                 Ok(Some(tracks)) => {
-                    match folder_fingerprint(entry.path(), &tracks) {
-                        Ok(fingerprint) => result.files.push(ScanFileObservation { directory: parent_id, name, path: relative_path, fingerprint }),
+                    match library_files::filesystem::audiobook_inventory_fingerprint(&mut inventory, &tracks).and_then(|fingerprint| Ok((fingerprint, inventory.physical_size_bytes()?))) {
+                        Ok((fingerprint, size)) => result.files.push(ScanFileObservation { directory_entry: true, physical_size_bytes: Some(size), directory: parent_id, name, path: relative_path, fingerprint }),
                         Err(_) => result.readable = false,
                     }
+                    walk.reuse_inventory(inventory);
                     walk.skip_current_dir();
                     continue;
                 }
@@ -181,11 +201,13 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
                 Err(error) => {
                     log::warn!("scanner could not inspect audiobook folder {}: {error}", entry.path().display());
                     result.readable = false;
+                    walk.reuse_inventory(inventory);
                     walk.skip_current_dir();
                     continue;
                 }
             }
-            let mut id = match library_files::filesystem::read_to_string(&marker) {
+            walk.reuse_inventory(inventory);
+            let mut id = match marker_contents {
                 Ok(marker) => match DirId::parse_str(marker.trim()) {
                     Ok(id) => id,
                     Err(_) => {
@@ -209,11 +231,17 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
                     continue;
                 }
             };
-            if known.get(&id).is_some_and(|known| known.deleted) {
-                // A tombstoned directory is not a valid import destination.
-                // Do not inspect its descendants as books in that directory.
-                walk.skip_current_dir();
-                continue;
+            if known.get(&id).is_some_and(|known| known.deleted || (importing && known.path.as_deref().is_none_or(|path| path.trim_matches('/') != relative_path.trim_matches('/')))) {
+                if !importing {
+                    walk.skip_current_dir();
+                    continue;
+                }
+                id = DirId::new_v4();
+                if library_files::filesystem::write(&marker, id.to_string()).is_err() {
+                    result.readable = false;
+                    walk.skip_current_dir();
+                    continue;
+                }
             }
             if !seen.insert(id) {
                 id = DirId::new_v4();
@@ -224,7 +252,7 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
                 }
                 seen.insert(id);
             }
-            result.directories.push(ScanDirectoryObservation { id, parent_id, name, path: relative_path });
+            result.directories.push(CreatedDirectory { id, parent_id, name, relative_path });
             parents.push(id);
         } else {
             let Some(name) = entry.file_name().to_str() else {
@@ -232,7 +260,7 @@ pub fn discover(root: impl Into<PathBuf>, snapshot: &ScanSnapshot) -> Filesystem
                 continue;
             };
             match book_fingerprint(entry.path()) {
-                Ok(fingerprint) => result.files.push(ScanFileObservation { directory: parent_id, name: name.to_owned(), path: relative_path, fingerprint }),
+                Ok(fingerprint) => result.files.push(ScanFileObservation { directory_entry: false, physical_size_bytes: entry.length(), directory: parent_id, name: name.to_owned(), path: relative_path, fingerprint }),
                 Err(_) => result.readable = false,
             }
         }
@@ -256,25 +284,27 @@ pub async fn inspect(root: impl Into<PathBuf>, scan: &FilesystemScan, snapshot: 
 
 /// Inspect a borrowed batch using the lookup shared by the complete scan.
 pub async fn inspect_files(root: impl Into<PathBuf>, files: &[ScanFileObservation], readable: bool, snapshot: &ScanSnapshot, known: &ScanBookIndex, host: &Arc<dyn CpuHost>) -> InspectedFilesystemScan {
+    inspect_files_with_failures(root, files, readable, snapshot, known, host).await.0
+}
+
+/// The same inspection pass with per-path failures for explicit imports.
+pub async fn inspect_files_with_failures(
+    root: impl Into<PathBuf>, files: &[ScanFileObservation], readable: bool, snapshot: &ScanSnapshot, known: &ScanBookIndex, host: &Arc<dyn CpuHost>,
+) -> (InspectedFilesystemScan, Vec<(String, std::io::Error)>) {
     let root = root.into();
+    let mut failures = Vec::new();
     let mut result = InspectedFilesystemScan { readable, ..InspectedFilesystemScan::default() };
     let candidates: Vec<_> = files
         .iter()
         .filter(|file| {
             // Keep all observations for mark-seen, but only read and parse books
             // whose placement is new or whose bytes may have changed. Verified
-            // audiobooks can reuse complete synced playback facts. Reader-library
-            // PDFs retain their supplied metadata and defer reader data to opening.
-            // Other legacy records without an inspection must be populated once.
-            let format = if fs::is_dir(&root.join(&file.path)) { Some(BookFormat::Mp3Folder) } else { BookFormat::from_file_name(&file.name) };
+            // audiobooks can reuse complete synced playback facts. Legacy records
+            // without a current inspection must be populated once.
+            let format = if file.directory_entry { Some(BookFormat::Mp3Folder) } else { BookFormat::from_file_name(&file.name) };
             let version = format.map(book_inspection::inspection_version);
             !known.get(snapshot, file.directory, &file.name).is_some_and(|book| {
-                book.fingerprint == file.fingerprint
-                    && version.is_some()
-                    && (book.inspection_version == version
-                        || (format == Some(BookFormat::Pdf) && book.inspection_version == Some(READER_PDF_METADATA_VERSION))
-                        || (format == Some(BookFormat::Epub) && book.inspection_version == Some(READER_EPUB_METADATA_VERSION))
-                        || (book.inspection_version.is_none() && book.cached_audiobook_format.is_some() && book.cached_audiobook_format == format))
+                book.fingerprint == file.fingerprint && version.is_some() && (book.inspection_version == version || (book.inspection_version.is_none() && book.cached_audiobook_format.is_some() && book.cached_audiobook_format == format))
             })
         })
         .collect();
@@ -291,74 +321,61 @@ pub async fn inspect_files(root: impl Into<PathBuf>, files: &[ScanFileObservatio
                         if import_in_progress(&path) {
                             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "book publication is still being prepared"));
                         }
-                        let ingested = if fs::is_dir(&path) {
+                        let ingested = if file.directory_entry {
                             if excluded_audiobook_member(path.strip_prefix(&root).unwrap_or(&path), &snapshot.excluded_paths) {
                                 return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "audiobook contains a temporarily excluded file"));
                             }
                             ingest_audiobook_folder(path.clone(), file.name.clone()).await?
                         } else {
-                            crate::ingestion::ingest_file_with_pdf_reader(path.clone(), file.name.clone(), &*host, cached_pdf.as_deref().cloned()).await?
+                            crate::ingestion::ingest_file(path.clone(), file.name.clone(), &*host, cached_pdf.as_deref().cloned()).await?
                         };
-                        let crate::ingestion::IngestedFile { source_identity, audiobook_content_hash, byte_checksum, book_id, size_bytes, fingerprint, format, inspection } = ingested;
-                        let extension = format.canonical_extension().to_owned();
-                        Ok(ScannedBook {
-                            source_identity,
-                            audiobook_content_hash,
-                            byte_checksum,
-                            directory: file.directory,
-                            name: file.name.clone(),
-                            path: file.path.clone(),
-                            fingerprint,
-                            book_id,
-                            size_bytes,
-                            extension,
-                            inspection,
-                            inspection_version: book_inspection::inspection_version(format),
-                        })
+                        let physical_size_bytes = if file.directory_entry { file.physical_size_bytes } else { Some(ingested.size_bytes) };
+                        Ok(ingested.at_placement(file.directory, file.name.clone(), file.path.clone(), physical_size_bytes))
                     })
                     .await
                     {
                         Ok(book) => return Ok(book),
                         Err(error) if attempt == 2 || !retryable(&error) => {
                             log::warn!("scanner skipped {} after {} inspection attempts: {error}", path.display(), attempt + 1);
-                            return Err((file.path.clone(), error.to_string()));
+                            return Err((file.path.clone(), error));
                         }
-                        Err(_) => client_platform_runtime::executor::sleep(std::time::Duration::from_millis(100)).await.map_err(|error| (file.path.clone(), error.to_string()))?,
+                        Err(_) => client_platform_runtime::executor::sleep(std::time::Duration::from_millis(100)).await.map_err(|error| (file.path.clone(), std::io::Error::other(error)))?,
                     }
                 }
                 unreachable!("inspection attempts return a result")
             }
         })
         .collect();
-    let mut inspections = futures_util::stream::iter(inspections).buffered(MAX_CONCURRENT_INSPECTIONS);
-    while let Some(inspection) = inspections.next().await {
+    // Inspect the batch concurrently and retain discovery order for publication.
+    for inspection in join_all(inspections).await {
         match inspection {
             Ok(book) => result.books.push(book),
             Err((path, error)) => {
                 log::warn!("could not inspect {path}: {error}");
                 result.readable = false;
+                failures.push((path, error));
             }
         }
     }
-    result
+    (result, failures)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sync_common::BookId;
+    use content_address::BookId;
 
     /// Inspection dispatch is unreachable here: fixtures exercise selection and
     /// failure plumbing with the book file absent, so hashing fails first.
     struct FailingHost;
     impl cpu_contract::CpuHost for FailingHost {
-        fn book(&self, _task: cpu_contract::BookTask, _reader: cpu_contract::BoxedCpuReader) -> client_platform_runtime::executor::BoxedBackendFuture<'_, Result<cpu_contract::CpuResponse, client_protocol::BackendError>> {
+        fn book(&self, _task: cpu_contract::BookTask, _reader: cpu_contract::BoxedCpuReader) -> client_platform_runtime::executor::BoxedBackendFuture<'_, Result<cpu_contract::CpuResponse, cpu_contract::CpuError>> {
             Box::pin(async { Err("no CPU host in scanner tests".into()) })
         }
-        fn request(&self, _request: cpu_contract::CpuRequest) -> client_platform_runtime::executor::BoxedBackendFuture<'_, Result<cpu_contract::CpuResponse, client_protocol::BackendError>> {
+        fn request(&self, _request: cpu_contract::CpuRequest) -> client_platform_runtime::executor::BoxedBackendFuture<'_, Result<cpu_contract::CpuResponse, cpu_contract::CpuError>> {
             Box::pin(async { Err("no CPU host in scanner tests".into()) })
         }
-        fn generate_thumbnail(&self, _extension: String, _reader: cpu_contract::BoxedCpuReader) -> client_platform_runtime::executor::BoxedBackendFuture<'_, Result<Option<cpu_contract::ThumbnailBytes>, client_protocol::BackendError>> {
+        fn generate_thumbnail(&self, _extension: String, _reader: cpu_contract::BoxedCpuReader) -> client_platform_runtime::executor::BoxedBackendFuture<'_, Result<Option<cpu_contract::ThumbnailBytes>, cpu_contract::CpuError>> {
             Box::pin(async { Err("no CPU host in scanner tests".into()) })
         }
     }
@@ -389,29 +406,29 @@ mod tests {
                 let mut snapshot = db.scan_snapshot(book_inspection::inspection_version(book_model::BookFormat::Pdf)).unwrap();
                 let discovery = discover(root.path(), &snapshot);
                 let fingerprint = discovery.files[0].fingerprint;
-                let hash = BookId::from(blake3::hash(b"book"));
-                let book = ScannedBook {
+                let hash = BookId::from_initial_content((blake3::hash(b"book")).into());
+                let book = library_database::ImportCommit {
                     source_identity: None,
                     audiobook_content_hash: None,
                     byte_checksum: None,
-                    directory: ROOT_DIR_ID,
-                    name: name.into(),
-                    path: name.into(),
-                    fingerprint,
+                    parent_id: ROOT_DIR_ID,
+                    format,
+                    published: library_model::PublishedStagedBook { physical_size_bytes: None, name: name.into(), relative_path: name.into(), fingerprint: Some(fingerprint), published: true },
+                    request_thumbnail: true,
+                    restore_paths: Vec::new(),
                     book_id: hash,
                     size_bytes: 4,
-                    extension: format.canonical_extension().into(),
-                    inspection: InspectedBook {
+                    inspection: Some(InspectedBook {
                         metadata: BookRecord { metadata: BookDetails { title: "Story".into(), subtitle: None, contributors: vec![], book: Default::default() }, description: String::new() },
                         toc: vec![],
                         audiobook: None,
                         pdf: None,
-                    },
+                    }),
                     inspection_version: book_inspection::inspection_version(format),
                 };
                 let inspected = InspectedFilesystemScan { readable: true, books: vec![book] };
                 assert_eq!(db.apply_filesystem_scan_batch(&mut snapshot, &discovery, inspected, true, None).unwrap(), ScanApplyResult::Applied);
-                let hash = db.resolve_scanned_content(hash.content_hash().unwrap(), None).unwrap();
+                let hash = db.resolve_scanned_content(content_address::ContentHash::from(blake3::hash(b"book")), None).unwrap();
                 if remove_last_placement {
                     assert!(db.remove_book_placement(&hash, &ROOT_DIR_ID).unwrap());
                 } else {
@@ -474,7 +491,7 @@ mod tests {
         let mut files = found.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
         files.sort_unstable();
         assert_eq!(files, ["Shelf/Nested/book.epub", "Shelf/Story"]);
-        let mut directories = found.directories.iter().map(|directory| directory.path.as_str()).collect::<Vec<_>>();
+        let mut directories = found.directories.iter().map(|directory| directory.relative_path.as_str()).collect::<Vec<_>>();
         directories.sort_unstable();
         assert_eq!(directories, ["Shelf", "Shelf/Nested"]);
         for path in files.into_iter().chain(directories) {
@@ -500,7 +517,7 @@ mod tests {
         let found = discover(root.path(), &snapshot);
         assert!(found.readable);
         assert_eq!(found.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["Books/Nested/book.epub"]);
-        assert!(found.directories.iter().all(|directory| !directory.path.starts_with('.')));
+        assert!(found.directories.iter().all(|directory| !directory.relative_path.starts_with('.')));
     }
 
     #[test]
@@ -545,7 +562,7 @@ mod tests {
         let found = discover(root.path(), &snapshot);
         assert!(found.readable);
         assert_eq!(found.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["Author/Series/Book"]);
-        assert!(found.directories.iter().any(|directory| directory.path == "Author"));
+        assert!(found.directories.iter().any(|directory| directory.relative_path == "Author"));
     }
 
     #[test]
@@ -668,7 +685,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("book.epub");
         std::fs::write(&path, b"not an epub").unwrap();
-        let error = crate::ingestion::ingest_file(path, "book.epub".into(), &*host()).await.err().unwrap();
+        let error = crate::ingestion::ingest_file(path, "book.epub".into(), &*host(), None).await.err().unwrap();
         assert!(!retryable(&error));
 
         {
@@ -686,7 +703,11 @@ mod tests {
     async fn fingerprints_skip_unchanged_files_but_not_changed_or_uninspected_files() {
         let root = tempfile::tempdir().unwrap();
         // Deliberately absent: a matching fingerprint must skip opening it.
-        let scan = FilesystemScan { files: vec![ScanFileObservation { directory: ROOT_DIR_ID, name: "book.epub".into(), path: "book.epub".into(), fingerprint: 42 }], readable: true, ..Default::default() };
+        let scan = FilesystemScan {
+            files: vec![ScanFileObservation { directory_entry: false, physical_size_bytes: None, directory: ROOT_DIR_ID, name: "book.epub".into(), path: "book.epub".into(), fingerprint: 42 }],
+            readable: true,
+            ..Default::default()
+        };
         let mut snapshot = ScanSnapshot {
             placements: Vec::new(),
             work_revision: 0,
@@ -696,7 +717,7 @@ mod tests {
             tombstoned_files: vec![],
 
             books: vec![library_database::ScanKnownBook {
-                book_id: BookId::new(&"a".repeat(64)),
+                book_id: BookId::from_bytes([0xaa; 32]),
                 directory: ROOT_DIR_ID,
                 name: "book.epub".into(),
                 fingerprint: 42,
@@ -710,8 +731,6 @@ mod tests {
         assert!(unchanged.books.is_empty());
         assert_eq!(scan.files.len(), 1, "unchanged files remain available for mark-seen");
 
-        snapshot.books[0].inspection_version = Some(READER_EPUB_METADATA_VERSION);
-        assert!(inspect(root.path(), &scan, &snapshot, &host()).await.readable, "reader EPUB metadata admits this unchanged placement");
         snapshot.books[0].fingerprint = 41;
         assert!(!inspect(root.path(), &scan, &snapshot, &host()).await.readable);
         snapshot.books[0].fingerprint = 42;
@@ -720,48 +739,8 @@ mod tests {
         snapshot.books[0].inspection_version = Some(book_inspection::inspection_version(BookFormat::Epub) - 1);
         assert!(!inspect(root.path(), &scan, &snapshot, &host()).await.readable);
         snapshot.books[0].inspection_version = Some(book_inspection::inspection_version(BookFormat::Epub));
-        snapshot.books[0].inspection_version = Some(READER_PDF_METADATA_VERSION);
-        assert!(!inspect(root.path(), &scan, &snapshot, &host()).await.readable, "a PDF marker cannot admit an EPUB");
-        snapshot.books[0].inspection_version = Some(READER_EPUB_METADATA_VERSION);
         snapshot.books[0].name = "old-name.epub".into();
         assert!(!inspect(root.path(), &scan, &snapshot, &host()).await.readable, "new placements require inspection");
-    }
-
-    #[tokio::test]
-    async fn reader_pdf_metadata_skips_only_unchanged_pdf_placements() {
-        let root = tempfile::tempdir().unwrap();
-        let mut scan = FilesystemScan { files: vec![ScanFileObservation { directory: ROOT_DIR_ID, name: "book.pdf".into(), path: "book.pdf".into(), fingerprint: 42 }], readable: true, ..Default::default() };
-        let mut snapshot = ScanSnapshot {
-            placements: vec![],
-            work_revision: 0,
-            scan_id: 1,
-            excluded_paths: vec![],
-            directories: vec![],
-            tombstoned_files: vec![],
-            books: vec![library_database::ScanKnownBook {
-                book_id: BookId::new(&"a".repeat(64)),
-                directory: ROOT_DIR_ID,
-                name: "book.pdf".into(),
-                fingerprint: 42,
-                inspection_version: Some(READER_PDF_METADATA_VERSION),
-                cached_audiobook_format: None,
-                cached_pdf: None,
-            }],
-        };
-        // No file exists: any attempted inspection makes the scan unreadable.
-        let unchanged = inspect(root.path(), &scan, &snapshot, &host()).await;
-        assert!(unchanged.readable);
-        assert!(unchanged.books.is_empty());
-        snapshot.books[0].fingerprint = 41;
-        assert!(!inspect(root.path(), &scan, &snapshot, &host()).await.readable);
-        snapshot.books[0].fingerprint = 42;
-        snapshot.books[0].inspection_version = None;
-        assert!(!inspect(root.path(), &scan, &snapshot, &host()).await.readable);
-        snapshot.books[0].inspection_version = Some(READER_PDF_METADATA_VERSION);
-        snapshot.books[0].name = "book.epub".into();
-        scan.files[0].name = "book.epub".into();
-        scan.files[0].path = "book.epub".into();
-        assert!(!inspect(root.path(), &scan, &snapshot, &host()).await.readable, "the PDF admission marker cannot bypass EPUB inspection");
     }
 
     #[tokio::test]
@@ -770,7 +749,8 @@ mod tests {
         // Empty on purpose: opening these files for inspection must fail. The
         // verified fingerprint and complete synced metadata avoid that work.
         std::fs::create_dir(root.path().join("Audio")).unwrap();
-        let scan = FilesystemScan { files: vec![ScanFileObservation { directory: ROOT_DIR_ID, name: "Audio".into(), path: "Audio".into(), fingerprint: 42 }], readable: true, ..Default::default() };
+        let scan =
+            FilesystemScan { files: vec![ScanFileObservation { directory_entry: true, physical_size_bytes: None, directory: ROOT_DIR_ID, name: "Audio".into(), path: "Audio".into(), fingerprint: 42 }], readable: true, ..Default::default() };
         let mut snapshot = ScanSnapshot {
             work_revision: 0,
             scan_id: 1,
@@ -779,7 +759,7 @@ mod tests {
             placements: vec![],
             tombstoned_files: vec![],
             books: vec![library_database::ScanKnownBook {
-                book_id: BookId::new(&"a".repeat(64)),
+                book_id: BookId::from_bytes([0xaa; 32]),
                 directory: ROOT_DIR_ID,
                 name: "Audio".into(),
                 fingerprint: 42,

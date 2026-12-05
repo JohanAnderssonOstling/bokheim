@@ -1,33 +1,31 @@
 //! Shared async access and lifetime observation for one library.
 
-use super::workers::{observe_account, process_events, publish_activity, run_workers};
+use super::import::queue::ImportQueue;
 use super::{LibraryOpenOptions, LibraryResources};
-use crate::executor::{BackendExecutor, BackendTask};
-use crate::{BackendError, LibraryId};
-use client_platform_runtime::executor::BoxedBackendFuture;
+use crate::{LibraryError, LibraryId, executor};
 use client_platform_runtime::task_scope::until_cancelled;
 use library_database::DatabaseClient;
-use library_placement::LibraryState;
+use library_files::AssetStore;
+use library_model::BookFileActivity;
 use std::future::Future;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use std::sync::{Arc, Mutex, atomic::Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::sync::OwnedRwLockReadGuard;
+use tokio::sync::RwLockReadGuard;
 
 /// Keep a file operation admitted until it finishes. Shared access does not
 /// serialize ordinary actions; only root replacement takes exclusive access.
-pub(super) struct StorageSnapshot {
-    state: LibraryState,
+pub(super) struct StorageSnapshot<'a> {
+    assets: &'a AssetStore,
     #[cfg(not(target_arch = "wasm32"))]
-    _access: OwnedRwLockReadGuard<()>,
+    _access: RwLockReadGuard<'a, ()>,
 }
 
-impl Deref for StorageSnapshot {
-    type Target = LibraryState;
+impl Deref for StorageSnapshot<'_> {
+    type Target = AssetStore;
 
     fn deref(&self) -> &Self::Target {
-        &self.state
+        self.assets
     }
 }
 
@@ -37,24 +35,20 @@ pub struct LibraryHandle {
     pub(super) host: Option<Arc<dyn Send + Sync>>,
 }
 
-/// Caller-owned lifetime. Workers retain only `resources`, so dropping the last
-/// handle stops them without a cycle through their own task handle.
+/// Caller-owned lifetime. Application operations retain resources independently;
+/// closing the final handle cancels them through the library closure signal.
 pub(super) struct LibraryOwner {
     pub resources: Arc<LibraryResources>,
-    pub executor: BackendExecutor,
-    pub stopped: watch::Sender<bool>,
-    pub workers: Mutex<Option<BackendTask<()>>>,
+    pub imports: Mutex<ImportQueue>,
+    pub background: Mutex<Option<executor::BackendTask<()>>>,
 }
 
 impl LibraryOwner {
     fn close(&self) {
-        self.stopped.send_replace(true);
-        self.resources.event_state.lock().expect("library events").close();
-        self.workers.lock().expect("library workers").take();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(mut pause) = self.resources.root_pause.try_lock() {
-            pause.take();
-        }
+        self.resources.events.close();
+        self.background.lock().expect("library background task").take();
+        #[cfg(all(feature = "watcher", not(target_arch = "wasm32")))]
+        self.resources.watcher.lock().expect("library folder watcher").take();
         #[cfg(target_arch = "wasm32")]
         self.resources.books.lock().expect("library book leases").clear();
     }
@@ -67,36 +61,14 @@ impl Drop for LibraryOwner {
 }
 
 impl LibraryHandle {
-    pub async fn open(options: LibraryOpenOptions, executor: &BackendExecutor) -> Result<Self, BackendError> {
-        let resources = LibraryResources::open(options, executor).await?;
-        Ok(Self::from_resources(resources, executor.clone()))
+    pub async fn open(options: LibraryOpenOptions) -> Result<Self, LibraryError> {
+        let resources = LibraryResources::open(options).await?;
+        Ok(Self::from_resources(resources))
     }
 
-    pub(super) fn from_resources(resources: LibraryResources, executor: BackendExecutor) -> Self {
+    pub(super) fn from_resources(resources: LibraryResources) -> Self {
         let resources = Arc::new(resources);
-        let stopped = watch::channel(false).0;
-        let handle = Self { owner: Arc::new(LibraryOwner { resources, executor, stopped, workers: Mutex::new(None) }), host: None };
-        handle.start_workers();
-        handle
-    }
-
-    pub(super) fn start_workers(&self) {
-        let mut workers = self.owner.workers.lock().expect("library workers");
-        if self.is_closed() {
-            return;
-        }
-        let resources = self.owner.resources.clone();
-        let task = self.owner.executor.spawn(async move {
-            resources.events.sync.request_remote_refresh();
-            resources.events.wake_assets();
-            resources.events.files.wake();
-            let observers = observe_account(resources.account.clone(), resources.events.clone());
-            let workers = run_workers(&resources, observers);
-            let events: BoxedBackendFuture<'_, ()> = Box::pin(process_events(&resources));
-            let activity: BoxedBackendFuture<'_, ()> = Box::pin(publish_activity(&resources));
-            futures_util::join!(workers, events, activity);
-        });
-        workers.replace(task);
+        Self { owner: Arc::new(LibraryOwner { resources, imports: Mutex::new(ImportQueue::default()), background: Mutex::new(None) }), host: None }
     }
 
     /// Attach the application lifetime to a client copy. The service retains
@@ -106,17 +78,16 @@ impl LibraryHandle {
         handle
     }
 
-    /// Wait while the root is paused, then retain shared file access for this
-    /// operation. Shutdown also wakes callers waiting for recovery.
-    pub(super) async fn storage(&self) -> Result<StorageSnapshot, BackendError> {
+    /// Retain file access until this operation finishes. Closure rejects new
+    /// work and wakes callers waiting for access while a folder change drains it.
+    pub(super) async fn storage(&self) -> Result<StorageSnapshot<'_>, LibraryError> {
         until_cancelled(
             async {
-                // Root replacement drains file access before locking state.
+                // Folder changes close the handle before draining admitted file work.
                 #[cfg(not(target_arch = "wasm32"))]
-                let access = self.owner.resources.file_access.clone().read_owned().await;
-                let state = self.owner.resources.state.read().await;
+                let access = self.owner.resources.file_access.read().await;
                 StorageSnapshot {
-                    state: state.clone(),
+                    assets: &self.owner.resources.storage,
                     #[cfg(not(target_arch = "wasm32"))]
                     _access: access,
                 }
@@ -124,7 +95,7 @@ impl LibraryHandle {
             self.closed(),
         )
         .await
-        .ok_or_else(|| BackendError::message("library is no longer running"))
+        .ok_or_else(|| LibraryError::from("library is no longer running"))
     }
 
     /// Database calls own their scheduling and connection access.
@@ -134,21 +105,38 @@ impl LibraryHandle {
 
     /// Provide the native I/O runtime context for asynchronous work.
     /// Callers explicitly choose any root-change guards or activity reporting.
-    pub(super) async fn run_io<T>(&self, operation: impl Future<Output = Result<T, BackendError>>) -> Result<T, BackendError> {
-        self.owner.executor.with_io_context(operation).await
+    pub(super) async fn run_io<T, E>(&self, operation: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+        executor::with_io_context(operation).await
     }
 
     pub fn is_closed(&self) -> bool {
-        *self.owner.stopped.borrow()
+        self.owner.resources.events.is_closed()
     }
 
     pub async fn closed(&self) {
-        let mut stopped = self.owner.stopped.subscribe();
-        let _ = stopped.wait_for(|closed| *closed).await;
+        self.owner.resources.events.closed().await;
     }
 
     pub fn id(&self) -> &LibraryId {
         &self.owner.resources.id
+    }
+
+    /// Read current scan activity immediately, without dispatching work.
+    pub fn scanning(&self) -> bool {
+        self.owner.resources.scanning.load(Ordering::Acquire)
+    }
+
+    /// Read current file-operation activity without waiting for a subscription event.
+    pub fn book_file_activity(&self) -> BookFileActivity {
+        self.owner.resources.events.activity()
+    }
+
+    /// Queue a filesystem scan without delaying navigation or duplicating an active scan.
+    #[cfg(all(feature = "scanner", not(target_arch = "wasm32")))]
+    pub fn request_filesystem_scan(&self) {
+        if !self.is_closed() && !self.scanning() {
+            self.owner.resources.requests.scan();
+        }
     }
 
     pub fn shutdown(&self) {

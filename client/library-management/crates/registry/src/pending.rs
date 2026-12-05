@@ -1,7 +1,7 @@
 //! Typed access to durable account writes. Their storage format stays private.
 use super::{LibraryEntry, LocalRegistry, RegistryResult};
-use rusqlite::{params, OptionalExtension};
-use sync_common::{api::libraries::CloudStorageChange, LibraryId};
+use account_contract::{CloudStorageChange, LibraryId};
+use rusqlite::{OptionalExtension, params};
 
 #[derive(Clone)]
 pub struct PendingCloudStorage {

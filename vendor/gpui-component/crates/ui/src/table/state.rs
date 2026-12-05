@@ -3,7 +3,7 @@ use std::{ops::Range, rc::Rc, time::Duration};
 use crate::{
     ActiveTheme, ElementExt, Icon, IconName, StyleSized as _, StyledExt, VirtualListScrollHandle,
     actions::{
-        Cancel, SelectDown, SelectFirst, SelectLast, SelectNextColumn, SelectPageDown,
+        Cancel, SelectDown, SelectNextColumn, SelectPageDown,
         SelectPageUp, SelectPrevColumn, SelectUp,
     },
     h_flex,
@@ -15,7 +15,7 @@ use gpui::{
     AppContext, Axis, Bounds, ClickEvent, Context, Div, DragMoveEvent, EventEmitter, FocusHandle,
     Focusable, InteractiveElement, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent,
     ParentElement, Pixels, Point, Render, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Task, UniformListScrollHandle, Window, div,
+    StatefulInteractiveElement as _, Styled, Task, TextAlign, UniformListScrollHandle, Window, div,
     prelude::FluentBuilder, px, uniform_list,
 };
 
@@ -288,6 +288,12 @@ where
 
         this.prepare_col_groups(cx);
         this
+    }
+
+    /// Use the containing view's focus handle for the table's keyboard bindings.
+    pub fn with_focus_handle(mut self, focus_handle: FocusHandle) -> Self {
+        self.focus_handle = focus_handle;
+        self
     }
 
     /// Returns a reference to the delegate.
@@ -746,7 +752,7 @@ where
         cx.propagate();
     }
 
-    pub(super) fn action_select_prev(
+    pub fn action_select_prev(
         &mut self,
         _: &SelectUp,
         _: &mut Window,
@@ -788,7 +794,7 @@ where
         self.set_selected_row(selected_row, cx);
     }
 
-    pub(super) fn action_select_next(
+    pub fn action_select_next(
         &mut self,
         _: &SelectDown,
         _: &mut Window,
@@ -833,56 +839,29 @@ where
         self.set_selected_row(selected_row, cx);
     }
 
-    pub(super) fn action_select_first_column(
-        &mut self,
-        _: &SelectFirst,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Cell selection mode: move to first cell in current row
-        if self.selection_mode.is_cell() {
-            if let Some((row_ix, _)) = self.selected_cell {
-                self.set_selected_cell(row_ix, 0, cx);
-            } else {
-                // No cell selected, select first cell of first row
-                self.set_selected_cell(0, 0, cx);
+    pub(super) fn select_edge(&mut self, last: bool, cx: &mut Context<Self>) {
+        let edge = |count: usize| if last { count.saturating_sub(1) } else { 0 };
+        match self.selection_mode {
+            SelectionMode::Row => {
+                let count = self.delegate.rows_count(cx);
+                if count > 0 {
+                    self.set_selected_row(edge(count), cx);
+                }
             }
-            return;
+            SelectionMode::Column => self.set_selected_col(edge(self.delegate.columns_count(cx)), cx),
+            SelectionMode::Cell => self.set_selected_cell(self.selected_cell.map_or(0, |(row, _)| row), edge(self.delegate.columns_count(cx)), cx),
         }
-
-        // Column selection mode
-        self.set_selected_col(0, cx);
     }
 
-    pub(super) fn action_select_last_column(
-        &mut self,
-        _: &SelectLast,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let columns_count = self.delegate.columns_count(cx);
-
-        // Cell selection mode: move to last cell in current row
-        if self.selection_mode.is_cell() {
-            if let Some((row_ix, _)) = self.selected_cell {
-                self.set_selected_cell(row_ix, columns_count.saturating_sub(1), cx);
-            } else {
-                // No cell selected, select last cell of first row
-                self.set_selected_cell(0, columns_count.saturating_sub(1), cx);
-            }
-            return;
-        }
-
-        // Column selection mode
-        self.set_selected_col(columns_count.saturating_sub(1), cx);
-    }
-
-    pub(super) fn action_select_page_up(
+    pub fn action_select_page_up(
         &mut self,
         _: &SelectPageUp,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.delegate.rows_count(cx) == 0 {
+            return;
+        }
         let step = self.page_item_count();
 
         // Cell selection mode: move up by page within the same column
@@ -903,7 +882,7 @@ where
         self.set_selected_row(target, cx);
     }
 
-    pub(super) fn action_select_page_down(
+    pub fn action_select_page_down(
         &mut self,
         _: &SelectPageDown,
         _: &mut Window,
@@ -942,6 +921,10 @@ where
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.selection_mode.is_cell() && !self.col_selectable {
+            cx.propagate();
+            return;
+        }
         let columns_count = self.delegate.columns_count(cx);
 
         // Cell selection mode: move left within the same row
@@ -980,6 +963,10 @@ where
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.selection_mode.is_cell() && !self.col_selectable {
+            cx.propagate();
+            return;
+        }
         let columns_count = self.delegate.columns_count(cx);
 
         // Cell selection mode: move right within the same row
@@ -1219,6 +1206,12 @@ where
             .h_full()
             .flex()
             .items_center()
+            .text_align(col_group.column.align)
+            .map(|cell| match col_group.column.align {
+                TextAlign::Left => cell.justify_start(),
+                TextAlign::Center => cell.justify_center(),
+                TextAlign::Right => cell.justify_end(),
+            })
             .flex_shrink_0()
             .overflow_hidden()
             .whitespace_nowrap()
@@ -1388,7 +1381,7 @@ where
         col_group: &ColGroup,
         _: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<Stateful<Div>> {
         if !self.sortable {
             return None;
         }
@@ -1406,6 +1399,8 @@ where
         Some(
             div()
                 .id(("icon-sort", col_ix))
+                .flex_none()
+                .cursor_pointer()
                 .p(px(2.))
                 .rounded(cx.theme().radius / 2.)
                 .map(|this| match is_on {
@@ -1436,29 +1431,43 @@ where
         let movable = self.col_movable && col_group.column.movable;
         let paddings = col_group.column.paddings;
         let name = col_group.column.name.clone();
+        let align = col_group.column.align;
+        let clickable = if self.col_selectable {
+            col_group.column.selectable
+        } else {
+            self.sortable && col_group.column.sort.is_some()
+        };
+        let sort_icon = self.render_sort_icon(col_ix, col_group, window, cx);
+        let label = div()
+            .flex_1()
+            .min_w_0()
+            .text_align(align)
+            .child(self.delegate.render_th(col_ix, window, cx));
+        let heading = h_flex()
+            .size_full()
+            .items_center()
+            .when_some(paddings, |this, paddings| {
+                let offset_pr = self.options.size.table_cell_padding().right - paddings.right;
+                this.pr(offset_pr.max(px(0.)))
+            });
+        // Put the sort icon before right-aligned labels so their trailing
+        // edge lines up with the values below, including when sorting changes.
+        let heading = if align == TextAlign::Right {
+            heading.children(sort_icon).child(label)
+        } else {
+            heading.child(label).children(sort_icon)
+        };
 
         h_flex()
             .h_full()
             .child(
                 self.render_cell(None, col_ix, window, cx)
                     .id(("col-header", col_ix))
+                    .when(clickable, |cell| cell.cursor_pointer())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.on_col_head_click(col_ix, window, cx);
                     }))
-                    .child(
-                        h_flex()
-                            .size_full()
-                            .justify_between()
-                            .items_center()
-                            .child(self.delegate.render_th(col_ix, window, cx))
-                            .when_some(paddings, |this, paddings| {
-                                // Leave right space for the sort icon, if this column have custom padding
-                                let offset_pr =
-                                    self.options.size.table_cell_padding().right - paddings.right;
-                                this.pr(offset_pr.max(px(0.)))
-                            })
-                            .children(self.render_sort_icon(col_ix, &col_group, window, cx)),
-                    )
+                    .child(heading)
                     .when(movable, |this| {
                         this.on_drag(
                             DragColumn {

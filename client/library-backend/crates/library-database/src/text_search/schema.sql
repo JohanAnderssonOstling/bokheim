@@ -5,7 +5,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS book_text USING fts5(
 CREATE TABLE IF NOT EXISTS book_text_state(
     row_id INTEGER PRIMARY KEY REFERENCES book(row_id) ON DELETE CASCADE,
     revision TEXT NOT NULL,
-    checkpoints TEXT NOT NULL
+    checkpoints BLOB NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS book_text_revision(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL DEFAULT 0) STRICT;
 INSERT OR IGNORE INTO book_text_revision(singleton) VALUES(1);

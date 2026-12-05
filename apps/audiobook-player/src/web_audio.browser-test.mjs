@@ -47,7 +47,7 @@ try {
         window.saves = [];
         const original = navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);
         navigator.mediaSession.setActionHandler = (action, handler) => {actions[action] = handler; original(action, handler);};
-        window.player = new BrowserAudio(data, new Uint8Array(), {title: 'Browser audiobook test', artist: 'Bokheim'}, 40, (...args) => saves.push(args), grant,
+        window.player = new BrowserAudio(data, new Uint8Array(), {title: 'Browser audiobook test', artist: 'Bokheim'}, 40, (...args) => saves.push(args), null, grant,
             async () => ({...grant, url: '/api/playback/renewed'}));
         document.querySelector('#play').onclick = () => player.play();
     }, direct);
@@ -85,7 +85,7 @@ try {
         await page.evaluate(async () => {
             const {BrowserAudio} = await import('/module.js');
             const grant = {url: '/api/playback/reload', expires_in_seconds: 900, content_hash: 'fixture'};
-            window.player = new BrowserAudio(grant.url, new Uint8Array(), {}, 0, () => {}, grant, async () => grant);
+            window.player = new BrowserAudio(grant.url, new Uint8Array(), {}, 0, () => {}, null, grant, async () => grant);
         });
         const beforeReload = revocations;
         await page.reload();

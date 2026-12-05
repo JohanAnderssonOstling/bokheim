@@ -2,7 +2,7 @@
 
 use crate::query_methods::{first_column, optional_text_column, parse_uuid_column, query_last, query_rows};
 use crate::shared_sql::SharedSql;
-use crate::sync::{SyncStateSql, read_pull_cursor};
+use crate::sync::{SyncStateSql, read_pull_cursor, write_pull_cursor};
 use crate::{Database, DatabaseError};
 use sync_common::StateKey;
 
@@ -18,6 +18,14 @@ impl Database {
     /// Reads the server history and both pull checkpoints together.
     pub fn sync_pull_cursor(&self) -> Result<SyncCursor, DatabaseError> {
         read_pull_cursor(&self.connection)
+    }
+
+    /// Checkpoint an incoming exchange only after its required file changes finish.
+    pub fn sync_complete_pull(&self, cursor: &SyncCursor, completed_at: u64) -> Result<(), DatabaseError> {
+        self.write(|tx| {
+            write_pull_cursor(tx, cursor)?;
+            self.set_last_successful_sync_at(completed_at)
+        })
     }
 
     /// Whether a rejected cursor still needs recovery.
@@ -45,91 +53,30 @@ impl Database {
         Ok(first_column::<Option<String>>(|read| self.connection.shared_owner_server_library_created(read))?.flatten())
     }
 
-    pub fn set_server_library_created(&self, identity: &str) -> Result<(), DatabaseError> {
+    /// Confirm registration, returning whether the saved identity changed.
+    pub fn set_server_library_created(&self, identity: &str) -> Result<bool, DatabaseError> {
         use crate::OwnerSql;
-        self.connection.owner_set_server_library_created(identity)?;
-        Ok(())
+        Ok(self.connection.owner_set_server_library_created(identity)? != 0)
     }
 
-    /// Read only the next bounded set of register identities. Local changes
-    /// made behind this cursor already create durable outbox work through
-    /// normal triggers.
-    pub fn sync_inventory_page(&self, after: Option<&StateAddress>) -> Result<Vec<StateAddress>, DatabaseError> {
+    /// Requeue one bounded page of canonical state after a rejected cursor.
+    /// Existing outbox identities survive replay; only an empty final page
+    /// clears the durable recovery marker.
+    pub fn sync_recover_state_page(&self, after: Option<&StateAddress>) -> Result<(Option<StateAddress>, usize), DatabaseError> {
         let start = StateKey::Text(String::new());
         let (kind, key, subkey) = after.map(|cell| (cell.kind.as_str(), &cell.entity_key, cell.entity_subkey.as_str())).unwrap_or(("", &start, ""));
-        Ok(query_rows(|read| self.connection.sync_state_inventory_page(kind, key, subkey, read), |row| Ok(StateAddress { kind: row.get(0)?, entity_key: row.get(1)?, entity_subkey: row.get(2)? }))?)
-    }
-
-    /// Recreates durable outbox entries for the given state cells, in one
-    /// transaction. Cells already queued are skipped
-    /// without re-encoding; cells with no current value are skipped.
-    pub fn sync_enqueue_missing_state_cells(&self, cells: &[StateAddress]) -> Result<usize, DatabaseError> {
-        if cells.is_empty() {
-            return Ok(0);
-        }
-        self.with_write_transaction(|tx| {
-            let mut inserted = 0;
-            for cell in cells {
-                inserted += usize::from(crate::sync::apply::registers::recover(tx, cell)?);
-            }
-            Ok(crate::transactions::WriteOutcome::Commit(inserted))
-        })
-    }
-
-    /// Recovery commits one page at a time while retaining its durable
-    /// marker. After interruption, restarting from the first page is safe
-    /// because enqueue preserves existing outbox identities. Only an empty
-    /// final page clears the marker.
-    pub fn sync_recover_state_page(&self, after: Option<&StateAddress>) -> Result<(Option<StateAddress>, usize), DatabaseError> {
-        let cells = self.sync_inventory_page(after)?;
+        let mut cells = query_rows(|read| self.connection.sync_state_inventory_page(kind, key, subkey, read), |row| Ok(StateAddress { kind: row.get(0)?, entity_key: row.get(1)?, entity_subkey: row.get(2)? }))?;
         if cells.is_empty() {
             self.connection.sync_clear_cursor_recovery()?;
             return Ok((None, 0));
         }
-        let inserted = self.sync_enqueue_missing_state_cells(&cells)?;
-        Ok((cells.last().cloned(), inserted))
+        let inserted = self.write(|tx| {
+            let mut inserted = 0;
+            for cell in &cells {
+                inserted += usize::from(crate::sync::apply::registers::recover(tx, cell)?);
+            }
+            Ok(inserted)
+        })?;
+        Ok((cells.pop(), inserted))
     }
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn sync_pull_cursor() -> SyncCursor;
-    arguments () = ();
-    execute database, arguments => database.sync_pull_cursor();
-
-    fn sync_cursor_recovery_pending() -> bool;
-    arguments () = ();
-    execute database, arguments => database.sync_cursor_recovery_pending();
-
-    fn sync_begin_cursor_recovery() -> ();
-    arguments () = ();
-    execute database, arguments => database.sync_begin_cursor_recovery();
-
-    fn replica_id() -> Option<ReplicaId>;
-    arguments () = ();
-    execute database, arguments => database.replica_id();
-
-    fn set_last_successful_sync_at(value: u64) -> ();
-    arguments (u64,) = (value,);
-    execute database, arguments => database.set_last_successful_sync_at(arguments.0);
-
-    fn server_library_created() -> Option<String>;
-    arguments () = ();
-    execute database, arguments => database.server_library_created();
-
-    fn set_server_library_created(identity: &str) -> ();
-    arguments (String,) = (identity.to_owned(),);
-    execute database, arguments => database.set_server_library_created(&arguments.0);
-
-    fn sync_inventory_page(after: Option<&StateAddress>) -> Vec<StateAddress>;
-    arguments (Option<StateAddress>,) = (after.cloned(),);
-    execute database, arguments => database.sync_inventory_page(arguments.0.as_ref());
-
-    fn sync_enqueue_missing_state_cells(cells: &[StateAddress]) -> usize;
-    arguments (Vec<StateAddress>,) = (cells.to_vec(),);
-    execute database, arguments => database.sync_enqueue_missing_state_cells(&arguments.0);
-
-    fn sync_recover_state_page(after: Option<&StateAddress>) -> (Option<StateAddress>, usize);
-    arguments (Option<StateAddress>,) = (after.cloned(),);
-    execute database, arguments => database.sync_recover_state_page(arguments.0.as_ref());
 }

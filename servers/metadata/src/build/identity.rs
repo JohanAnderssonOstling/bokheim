@@ -2,8 +2,8 @@ use crate::Isbn13;
 use crate::build::batch::{WorkEvidenceCache, load_work_codes_cached};
 use crate::build::import::core::author_match_keys;
 use crate::{
-    BTreeMap, BTreeSet, BULK_EVIDENCE_IDS_PER_QUERY, Classification, ClassificationScheme, ClassificationSource, Connection, EditionIdentityMatch, EditionTitleMatch, HashMap, LCC_SCHEME, MetadataError, classification_similarity_keys,
-    error, sql_placeholders,
+    classification_similarity_keys, error, sql_placeholders, BTreeMap, BTreeSet, Classification, ClassificationScheme, Connection, EditionIdentityMatch, EditionTitleMatch, EvidenceScope, HashMap, MetadataError, BULK_EVIDENCE_IDS_PER_QUERY,
+    LCC_SCHEME,
 };
 use rusqlite::params_from_iter;
 
@@ -16,7 +16,7 @@ struct EditionCandidate {
     book_year: Option<i32>,
 }
 
-fn load_edition_authors(connection: &Connection, edition_ids: &BTreeSet<i64>) -> Result<HashMap<i64, Vec<String>>, MetadataError> {
+pub(crate) fn load_edition_authors(connection: &Connection, edition_ids: &BTreeSet<i64>) -> Result<HashMap<i64, Vec<String>>, MetadataError> {
     load_names_by_ids(connection, edition_ids, "edition_author", "edition_id")
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn load_names_by_ids(connection: &Connection, ids: &BTreeSet<i64>, re
     Ok(names)
 }
 
-fn load_edition_publishers(connection: &Connection, edition_ids: &BTreeSet<i64>) -> Result<HashMap<i64, Vec<(String, String)>>, MetadataError> {
+pub(crate) fn load_edition_publishers(connection: &Connection, edition_ids: &BTreeSet<i64>) -> Result<HashMap<i64, Vec<(String, String)>>, MetadataError> {
     let mut publishers = HashMap::<i64, Vec<(String, String)>>::new();
     for chunk in edition_ids.iter().copied().collect::<Vec<_>>().chunks(BULK_EVIDENCE_IDS_PER_QUERY) {
         let sql = format!("SELECT edition_id,name,normalized_name FROM edition_publisher WHERE edition_id IN ({}) ORDER BY edition_id,position", sql_placeholders(chunk.len()));
@@ -55,7 +55,7 @@ fn load_edition_publishers(connection: &Connection, edition_ids: &BTreeSet<i64>)
     Ok(publishers)
 }
 
-fn load_edition_isbns(connection: &Connection, edition_ids: &BTreeSet<i64>) -> Result<HashMap<i64, Isbn13>, MetadataError> {
+pub(crate) fn load_edition_isbns(connection: &Connection, edition_ids: &BTreeSet<i64>) -> Result<HashMap<i64, Isbn13>, MetadataError> {
     let mut isbns = HashMap::<i64, Isbn13>::new();
     for chunk in edition_ids.iter().copied().collect::<Vec<_>>().chunks(BULK_EVIDENCE_IDS_PER_QUERY) {
         let sql = format!("SELECT edition_id,isbn13 FROM edition_isbn WHERE edition_id IN ({}) ORDER BY edition_id,isbn13", sql_placeholders(chunk.len()));
@@ -96,21 +96,21 @@ fn resolve_edition_classifications(
     if has_author_keys && metadata_contract::matching::matching_author_count(authors, authors) == 0 {
         return Ok(None);
     }
-    let mut classifications = BTreeMap::<(ClassificationScheme, String), ClassificationSource>::new();
+    let mut classifications = BTreeMap::<(ClassificationScheme, String), EvidenceScope>::new();
     for (scheme, notation) in edition_classifications.get(&candidate.edition_id).into_iter().flatten() {
-        classifications.insert((*scheme, notation.clone()), ClassificationSource::ExactEdition);
+        classifications.insert((*scheme, notation.clone()), EvidenceScope::ExactEdition);
     }
     if let Some(work_id) = candidate.work_id {
         let exact_schemes = classifications.keys().map(|(scheme, _)| *scheme).collect::<BTreeSet<_>>();
         for (scheme, notation) in work_classifications.get(&work_id).into_iter().flatten() {
             if !exact_schemes.contains(scheme) {
-                classifications.entry((*scheme, notation.clone())).or_insert(ClassificationSource::Work);
+                classifications.entry((*scheme, notation.clone())).or_insert(EvidenceScope::Work);
             }
         }
     }
     if classifications.is_empty() && has_title_author_codes {
         for (scheme, notation) in load_title_author_classifications(connection, authors, candidate)? {
-            classifications.insert((scheme, notation), ClassificationSource::ExactEdition);
+            classifications.insert((scheme, notation), EvidenceScope::ExactEdition);
         }
     }
     let classifications = metadata_contract::filter_classification_outliers(classifications.into_iter().map(|((scheme, notation), source)| Classification { evidence: Vec::new(), scheme, notation, source }), classification_similarity_keys);
@@ -336,8 +336,8 @@ fn select_candidate_editions(source: &Connection, output: &Connection, selected:
         }
         return Ok(());
     }
-    let path = source.path().ok_or_else(|| MetadataError("candidate selection requires a file-backed source".into()))?;
-    let mut uri = reqwest::Url::from_file_path(std::fs::canonicalize(path).map_err(error)?).map_err(|_| MetadataError("invalid source path".into()))?;
+    let path = source.path().ok_or_else(|| MetadataError::from("candidate selection requires a file-backed source"))?;
+    let mut uri = reqwest::Url::from_file_path(std::fs::canonicalize(path).map_err(error)?).map_err(|_| MetadataError::from("invalid source path"))?;
     uri.set_query(Some("mode=ro"));
     output.execute("ATTACH DATABASE ?1 AS candidate_source", [uri.as_str()]).map_err(error)?;
     let result = if has_title_author_codes {

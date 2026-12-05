@@ -24,7 +24,7 @@ pub struct Host {
     installation: Installation,
     release: Option<Release>,
     view: UpdateView,
-    taxonomy: Option<linux_update_host::TaxonomyHost>,
+    taxonomy: Option<native_update_host::TaxonomyHost>,
 }
 
 impl Host {
@@ -43,7 +43,7 @@ impl Host {
     }
 
     pub fn release_version(&self) -> Option<&Version> {
-        self.application_has_priority().then(|| self.release.as_ref().map(|release| &release.version)).flatten()
+        self.release.as_ref().filter(|_| self.application_has_priority()).map(|release| &release.version)
     }
 
     fn application_has_priority(&self) -> bool {
@@ -53,16 +53,15 @@ impl Host {
     /// Publish intermediate progress; the returned view is the completed action.
     pub fn work(&mut self, action: Option<UpdateAction>, mut publish: impl FnMut(UpdateView) -> Result<(), UpdateError>) -> Result<UpdateView, UpdateError> {
         match action {
+            // Preserve a prepared application or taxonomy update at startup.
+            None if matches!(self.view(), UpdateView::Ready { .. }) => {}
             None | Some(UpdateAction::Check) => {
                 publish(UpdateView::Checking)?;
                 let application = self.installation.check();
                 let taxonomy = self.taxonomy.as_mut().map(|host| host.check_for_updates());
                 self.release = match application {
                     Ok(release) => release,
-                    Err(error) if self.taxonomy.as_ref().is_some_and(|host| host.taxonomy_view() != UpdateView::Hidden) => {
-                        let _ = error;
-                        None
-                    }
+                    Err(_) if self.taxonomy.as_ref().is_some_and(|host| host.taxonomy_view() != UpdateView::Hidden) => None,
                     Err(error) => return Err(error.into()),
                 };
                 if self.release.is_none() {
@@ -112,7 +111,7 @@ impl Host {
                     return Err(UpdateError::RestartRequired);
                 }
                 let path = std::env::var_os("BOKHEIM_KOBO_EXIT_ACTION_FILE").ok_or(UpdateError::LauncherUnavailable)?;
-                std::fs::write(path, "update").map_err(|error| UpdateError::Failed(OperationError::operation(error)))?;
+                std::fs::write(path, "update").map_err(OperationError::operation)?;
                 self.view = UpdateView::Activating;
             }
             _ => {}

@@ -1,10 +1,12 @@
 //! Apple's installed on-device voices, rendered to buffers for our existing audio queue.
-use crate::SpeechError;
 use super::{Audio, DeviceVoice, pcm::MAX_AUDIO_BYTES};
+use crate::SpeechError;
 use block2::RcBlock;
 use objc2::rc::autoreleasepool;
 use objc2_avf_audio::{AVAudioBuffer, AVAudioPCMBuffer, AVSpeechBoundary, AVSpeechSynthesisVoice, AVSpeechSynthesizer, AVSpeechUtterance, AVSpeechUtteranceDefaultSpeechRate};
 use objc2_foundation::{NSDate, NSRunLoop, NSString};
+use std::mem::take;
+use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -91,7 +93,7 @@ impl Capture {
     }
 }
 
-pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -> bool, mut emit: impl FnMut(Audio) -> bool) -> Result<(), SpeechError> {
+pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -> bool) -> Result<Audio, SpeechError> {
     autoreleasepool(|_| unsafe {
         if !voices()?.iter().any(|voice| voice.id == id) {
             return Err("The selected installed local voice is unavailable. Choose another local voice.".into());
@@ -108,8 +110,9 @@ pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -
             if capture.done || capture.error.is_some() {
                 return;
             }
-            let result = catch_unwind(AssertUnwindSafe(|| buffer.as_ref().downcast_ref::<AVAudioPCMBuffer>().ok_or_else(|| SpeechError::from("The local voice returned unsupported audio buffers.")).and_then(|buffer| capture.append(buffer))))
-                .unwrap_or_else(|_| Err("The local voice audio callback was interrupted.".into()));
+            let result =
+                catch_unwind(AssertUnwindSafe(|| buffer.as_ref().downcast_ref::<AVAudioPCMBuffer>().ok_or_else(|| SpeechError::from("The local voice returned unsupported audio buffers.")).and_then(|buffer| capture.append(buffer))))
+                    .unwrap_or_else(|_| Err("The local voice audio callback was interrupted.".into()));
             if let Err(error) = result {
                 capture.error = Some(error);
             }
@@ -137,6 +140,6 @@ pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -
         if capture.samples.is_empty() {
             return Err("The selected local voice returned no audio. Check that its voice data is installed.".into());
         }
-        if emit(Audio { samples: std::mem::take(&mut capture.samples), sample_rate: capture.rate, last: true }) { Ok(()) } else { Err("Cancelled".into()) }
+        Ok(Audio { samples: Arc::new(take(&mut capture.samples)), rate: NonZeroU32::new(capture.rate).expect("captured sample rate was validated"), last: true })
     })
 }

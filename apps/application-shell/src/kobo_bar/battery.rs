@@ -1,3 +1,4 @@
+use ui_components::content_button;
 use ui_text::text;
 
 use gpui::{App, Context, Div, Entity, Render, Window, div, prelude::*, px, rems};
@@ -128,11 +129,8 @@ fn indicator(status: Option<&BatteryStatus>, failed: bool, cx: &App) -> Div {
 pub(super) fn popover(panel: &Entity<BatteryPanel>, cx: &App) -> Popover {
     let state = panel.read(cx);
     let label = state.status.as_ref().map(|status| format!("{}%", status.percent)).unwrap_or_else(|| "—".into());
-    let trigger = ui_components::base_button("kobo-battery-button").tooltip(format!(text!(device::battery_state), label = label)).ghost().no_fill().border_0().size(rems(super::DEVICE_BAR_SIZE_REM)).px_0().child(indicator(
-        state.status.as_ref(),
-        state.error.is_some(),
-        cx,
-    ));
+    let trigger =
+        content_button("kobo-battery-button").tooltip(format!(text!(device::battery_state), label = label)).border_0().size(rems(super::DEVICE_BAR_SIZE_REM)).px_0().child(indicator(state.status.as_ref(), state.error.is_some(), cx));
     let refresh = panel.clone();
     Popover::new("kobo-battery-popup")
         .anchor(gpui::Anchor::TopRight)

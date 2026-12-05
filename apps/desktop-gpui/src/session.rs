@@ -8,7 +8,9 @@ use gpui::{App, Bounds, Context, Pixels, Task, point, px, size};
 use reader_ui::ReaderPreferences;
 use serde::{Deserialize, Serialize};
 
-use crate::blocking_worker::BlockingWorker;
+use client_platform_runtime::executor::dispatch_storage;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const SESSION_VERSION: u32 = 2;
 
@@ -113,12 +115,13 @@ pub struct SessionPersistence {
     deadline: Option<Instant>,
     worker_running: bool,
     save_task: Option<Task<()>>,
-    blocking_worker: BlockingWorker,
+    writes: Arc<Mutex<()>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl SessionPersistence {
-    pub fn new(session: UiSession, path: PathBuf, blocking_worker: BlockingWorker) -> Self {
-        Self { session, path, deadline: None, worker_running: false, save_task: None, blocking_worker }
+    pub fn new(session: UiSession, path: PathBuf) -> Self {
+        Self { session, path, deadline: None, worker_running: false, save_task: None, writes: Arc::default(), revision: Arc::default() }
     }
 
     pub fn schedule(&mut self, cx: &mut Context<Self>) {
@@ -167,16 +170,28 @@ impl SessionPersistence {
     fn write_snapshot(&self) -> async_channel::Receiver<()> {
         let session = self.session.clone();
         let path = self.path.clone();
-        self.blocking_worker.dispatch(move || session.save(&path))
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let current = self.revision.clone();
+        let writes = self.writes.clone();
+        let (sent, result) = async_channel::bounded(1);
+        if let Err(error) = dispatch_storage(move || {
+            let _write = writes.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision == current.load(Ordering::Acquire) {
+                session.save(&path);
+            }
+            let _ = sent.try_send(());
+        }) {
+            log::error!("could not save session: {error}");
+        }
+        result
     }
 
     /// Navigation changes are queued immediately so recovery does not depend on quitting.
-    pub fn save_now(&self, cx: &mut App) {
+    pub fn save_now(&self, cx: &mut App) -> Task<()> {
         let save = self.write_snapshot();
         cx.spawn(async move |_| {
             let _ = save.recv().await;
         })
-        .detach();
     }
 
     pub fn flush(&mut self) {
@@ -198,7 +213,7 @@ mod tests {
             "library_id": "00000000-0000-0000-0000-000000000002",
             "route": {"Library": "Folders"},
             "pages": [{"path": [[{"Folder": "00000000-0000-0000-0000-000000000003"}, "Fiction"]], "detail": "07".repeat(32)}],
-            "reader": {"locator": {"library_id": "00000000-0000-0000-0000-000000000002", "content_hash": "07".repeat(32)}, "title": "Book"}
+            "reader": {"locator": {"library_id": "00000000-0000-0000-0000-000000000002", "book_id": "07".repeat(32)}, "title": "Book"}
         }))
         .unwrap()
     }
@@ -223,22 +238,20 @@ mod tests {
         cx.executor().allow_parking();
         let directory = tempfile::tempdir().unwrap();
         let path = session_path(directory.path());
-        let scheduler = cx.new(|_| SessionPersistence::new(UiSession::default(), path.clone(), BlockingWorker::new()));
-        scheduler.update(cx, |owner, cx| {
+        let scheduler = cx.new(|_| SessionPersistence::new(UiSession::default(), path.clone()));
+        let save = scheduler.update(cx, |owner, cx| {
             owner.session.navigation = saved_navigation();
-            owner.save_now(cx);
+            owner.save_now(cx)
         });
-        let worker = scheduler.read_with(cx, |owner, _| owner.blocking_worker.clone());
-        // A barrier on the same ordered worker waits for the disk write, without a quit or flush.
-        worker.dispatch(|| ()).recv().await.unwrap();
+        save.await;
         assert_eq!(UiSession::load(&path).navigation, scheduler.read_with(cx, |owner, _| owner.session.navigation.clone()));
 
-        scheduler.update(cx, |owner, cx| {
+        let save = scheduler.update(cx, |owner, cx| {
             owner.session.navigation.reader = None;
             owner.session.navigation.route = Route::Global(GlobalRoute::Settings);
-            owner.save_now(cx);
+            owner.save_now(cx)
         });
-        worker.dispatch(|| ()).recv().await.unwrap();
+        save.await;
         let restored = UiSession::load(&path).navigation;
         assert!(restored.reader.is_none());
         assert_eq!(restored.route, Route::Global(GlobalRoute::Settings));
@@ -250,8 +263,7 @@ mod tests {
         cx.executor().allow_parking();
         let directory = tempfile::tempdir().unwrap();
         let path = session_path(directory.path());
-        let owner = cx.new(|_| SessionPersistence::new(UiSession::default(), path.clone(), BlockingWorker::new()));
-        let worker = owner.read_with(cx, |owner, _| owner.blocking_worker.clone());
+        let owner = cx.new(|_| SessionPersistence::new(UiSession::default(), path.clone()));
         owner.update(cx, |owner, cx| {
             owner.session.reader_preferences.toc_width = 300.0;
             owner.schedule(cx);
@@ -264,20 +276,19 @@ mod tests {
         });
         cx.background_executor.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        worker.dispatch(|| ()).recv().await.unwrap();
         assert!(!path.exists(), "a later edit extends the quiet period");
-        owner.update(cx, |owner, cx| {
+        let save = owner.update(cx, |owner, cx| {
             owner.session.navigation = saved_navigation();
-            owner.save_now(cx);
+            owner.save_now(cx)
         });
-        worker.dispatch(|| ()).recv().await.unwrap();
+        save.await;
         let immediate = UiSession::load(&path);
         assert_eq!(immediate.navigation, saved_navigation());
         assert_eq!(immediate.reader_preferences.toc_width, 400.0);
         owner.update(cx, |owner, _| owner.session.reader_preferences.toc_width = 500.0);
         cx.background_executor.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
-        worker.dispatch(|| ()).recv().await.unwrap();
+        owner.update(cx, |owner, _| owner.save_task.take()).unwrap().await;
         let delayed = UiSession::load(&path);
         assert_eq!(delayed.navigation, immediate.navigation);
         assert_eq!(delayed.reader_preferences.toc_width, 500.0);

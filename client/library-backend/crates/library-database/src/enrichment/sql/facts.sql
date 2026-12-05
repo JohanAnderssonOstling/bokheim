@@ -24,37 +24,33 @@ ORDER BY candidate_index, filename_rank;
 -- name: facts_candidates?
 -- param: now: i64
 -- param: after: Option<&BookId>
+-- param: scope: Option<&str>
 SELECT b.content_hash, b.format, record.body
 FROM book b
 JOIN sync_state_version record ON record.state_key=b.content_hash AND record.state_kind='book_add' AND record.state_subkey='' AND record.body IS NOT NULL
 JOIN book_transfer transfer ON transfer.content_hash=b.content_hash
 WHERE b.deleted_at IS NULL AND transfer.enrichment_retry_at <= :now AND b.content_hash>COALESCE(:after,x'')
+  AND (:scope IS NULL OR b.content_hash IN (SELECT unhex(value) FROM json_each(:scope)))
 ORDER BY b.content_hash LIMIT 256;
-
--- name: facts_next_retry ->
-SELECT MIN(transfer.enrichment_retry_at) FROM book_transfer transfer JOIN book b USING(content_hash) WHERE b.deleted_at IS NULL;
 
 -- name: facts_cover_candidates?
 -- param: after: Option<&BookId>
+-- param: scope: Option<&str>
 SELECT b.content_hash
 FROM book b
 JOIN book_transfer t ON t.content_hash = b.content_hash
 WHERE t.cover_checked=0 AND t.cover_state='no_cover' AND b.deleted_at IS NULL
   AND b.content_hash>COALESCE(:after,x'')
+  AND (:scope IS NULL OR b.content_hash IN (SELECT unhex(value) FROM json_each(:scope)))
   AND EXISTS(SELECT 1 FROM sync_state_version s WHERE s.state_key=b.content_hash AND s.state_subkey='' AND s.state_kind='book_add' AND s.body IS NOT NULL)
 ORDER BY b.content_hash LIMIT 256;
-
--- name: facts_mark_cover_checked!
--- param: content_hash: &BookId
-INSERT INTO book_transfer(content_hash,cover_checked) SELECT content_hash,1 FROM book WHERE content_hash=:content_hash
-ON CONFLICT(content_hash) DO UPDATE SET cover_checked=1;
 
 -- name: facts_cover_input ->
 -- param: hash: &BookId
 SELECT record.body,transfer.cover_state FROM book b
 JOIN book_transfer transfer ON transfer.content_hash=b.content_hash
 LEFT JOIN sync_state_version record ON record.state_key=b.content_hash AND record.state_kind='book_add' AND record.state_subkey=''
-WHERE b.content_hash=:hash AND b.deleted_at IS NULL;
+WHERE b.content_hash=:hash AND b.deleted_at IS NULL AND transfer.cover_checked=0 AND transfer.cover_state='no_cover';
 
 -- name: facts_mark_cover_checked_if_current!
 -- param: hash: &BookId

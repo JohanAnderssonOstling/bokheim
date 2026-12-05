@@ -22,6 +22,3 @@ ORDER BY replica_seq;
 -- param: winning_version: &SqlParam<'_>
 -- param: replica_seq: &SqlParam<'_>
 UPDATE sync_outbox SET body=:body,changed_at=:changed_at,winning_version=:winning_version WHERE replica_seq=:replica_seq;
-
--- name: outbox_reading_positions ?
-SELECT state_key FROM sync_outbox WHERE state_kind='reading_position';

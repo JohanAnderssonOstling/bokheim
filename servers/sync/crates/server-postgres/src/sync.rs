@@ -1,11 +1,11 @@
 use crate::{PostgresDatabase, assets, sync_store};
-use sqlx::{PgPool, Postgres, Transaction};
+use account_contract::LibraryDefinition;
+use sqlx::{Error as SqlxError, PgPool, Postgres, Transaction};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use sync_common::ConflictRank;
-use sync_common::api::libraries::{LibraryNameRequest, LibrarySummary};
-use sync_common::{PullStateQuery, PullStateResponse, PushMutationsResponse, SyncExchangeRequest, SyncExchangeResponse};
+use sync_common::{PullStateResponse, PushMutationsResponse, SyncExchangeRequest, SyncExchangeResponse};
 use tokio::sync::Notify;
 
 #[derive(Debug, thiserror::Error)]
@@ -30,9 +30,15 @@ pub enum SyncError {
     Internal(String),
 }
 
+impl From<SqlxError> for SyncError {
+    fn from(error: SqlxError) -> Self {
+        internal(error)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryNameOutcome {
-    pub library: LibrarySummary,
+    pub library: LibraryDefinition,
     pub changed: bool,
 }
 
@@ -61,16 +67,8 @@ pub(crate) fn internal(error: impl std::fmt::Display) -> SyncError {
     SyncError::Internal(error.to_string())
 }
 
-fn fetch_error(error: sync_store::FetchChangesError) -> SyncError {
-    match error {
-        sync_store::FetchChangesError::CursorAhead => SyncError::CursorAhead,
-        sync_store::FetchChangesError::HistoryMismatch => SyncError::HistoryMismatch,
-        other => internal(other),
-    }
-}
-
 impl PostgresSyncRepository {
-    pub async fn list_libraries(&self, user_id: &str) -> Result<Vec<LibrarySummary>, SyncError> {
+    pub async fn list_libraries(&self, user_id: &str) -> Result<Vec<LibraryDefinition>, SyncError> {
         sync_store::list_libraries(&self.pool, user_id).await.map_err(internal)
     }
 
@@ -79,20 +77,20 @@ impl PostgresSyncRepository {
         ids.into_iter().map(|id| sync_common::LibraryId::parse_str(&id).map_err(internal)).collect()
     }
 
-    pub async fn create_library(&self, user_id: &str, request: &LibraryNameRequest) -> Result<Option<LibraryNameOutcome>, SyncError> {
+    pub async fn create_library(&self, user_id: &str, request: &LibraryDefinition) -> Result<Option<LibraryNameOutcome>, SyncError> {
         let name = request.library_name.trim();
         if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
             return Err(SyncError::InvalidLibraryName);
         }
-        sync_store::create_library(&self.pool, user_id, &LibraryNameRequest { library_name: name.to_owned(), ..request.clone() }).await.map_err(internal)
+        sync_store::create_library(&self.pool, user_id, &LibraryDefinition { library_name: name.to_owned(), ..request.clone() }).await.map_err(internal)
     }
 
-    pub async fn rename_library(&self, user_id: &str, request: &LibraryNameRequest) -> Result<Option<LibraryNameOutcome>, SyncError> {
+    pub async fn rename_library(&self, user_id: &str, request: &LibraryDefinition) -> Result<Option<LibraryNameOutcome>, SyncError> {
         let name = request.library_name.trim();
         if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
             return Err(SyncError::InvalidLibraryName);
         }
-        sync_store::rename_library(&self.pool, user_id, &LibraryNameRequest { library_name: name.to_owned(), ..request.clone() }).await.map_err(internal)
+        sync_store::rename_library(&self.pool, user_id, &LibraryDefinition { library_name: name.to_owned(), ..request.clone() }).await.map_err(internal)
     }
 
     /// Deletes library state and requests cleanup of unused physical assets.
@@ -134,8 +132,8 @@ impl PostgresSyncRepository {
         Ok(true)
     }
 
-    pub(crate) async fn load_changes(&self, user_id: &str, query: &PullStateQuery) -> Result<PullStateResponse, SyncError> {
-        match sync_store::fetch_changes(&self.pool, user_id, &query.library_id, &query.replica_id, query.cursor).await.map_err(fetch_error)? {
+    async fn load_changes(&self, user_id: &str, request: &SyncExchangeRequest) -> Result<PullStateResponse, SyncError> {
+        match sync_store::fetch_changes(&self.pool, user_id, &request.library_id, &request.replica_id, request.cursor).await? {
             sync_store::FetchChangesResult::Page(page) => Ok(pull_response(page)),
             sync_store::FetchChangesResult::Unauthorized => Err(SyncError::LibraryOwnershipConflict),
         }
@@ -150,8 +148,7 @@ impl PostgresSyncRepository {
             return Err(SyncError::AmbiguousMutationIdentity);
         }
         if request.mutations.is_empty() {
-            let query = PullStateQuery { library_id: request.library_id.clone(), replica_id: request.replica_id.clone(), cursor: request.cursor };
-            return Ok(SyncExchangeResponse { push: PushMutationsResponse { rejected: Vec::new() }, pull: self.load_changes(user_id, &query).await? });
+            return Ok(SyncExchangeResponse { push: PushMutationsResponse { rejected: Vec::new() }, pull: self.load_changes(user_id, request).await? });
         }
 
         let phase_started = Instant::now();
@@ -164,13 +161,13 @@ impl PostgresSyncRepository {
         }
         tracing::debug!(target: "sync_performance", phase = "library_lock_and_authorize", elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
         let phase_started = Instant::now();
-        sync_store::validate_owned_cursor(&mut transaction, &request.library_id, request.cursor).await.map_err(fetch_error)?;
+        sync_store::validate_owned_cursor(&mut transaction, &request.library_id, request.cursor).await?;
         tracing::debug!(target: "sync_performance", phase = "validate_cursor", elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
         let phase_started = Instant::now();
         let inserted = sync_store::insert_changes(&mut transaction, user_id, &request.library_id, &request.replica_id, &request.mutations).await.map_err(internal)?;
         tracing::debug!(target: "sync_performance", phase = "insert_changes", elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
         let phase_started = Instant::now();
-        let page = sync_store::fetch_owned_changes(&mut transaction, &request.library_id, request.cursor).await.map_err(fetch_error)?;
+        let page = sync_store::fetch_owned_changes(&mut transaction, &request.library_id, request.cursor).await?;
         tracing::debug!(target: "sync_performance", phase = "fetch_page", elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
         let phase_started = Instant::now();
         transaction.commit().await.map_err(internal)?;

@@ -333,8 +333,9 @@ pub struct PopupMenu {
     // This will update on render
     submenu_anchor: (Anchor, Pixels),
 
-    /// Paint priority for this menu layer. The top-level menu starts at 1 and
-    /// each nested submenu increments it, so deeper levels are always drawn on
+    /// Paint priority for this menu layer. The top-level menu starts above its
+    /// owning dialog (or at 1 without a dialog), and each submenu increments it,
+    /// so deeper levels are always drawn on
     /// top of shallower ones. This fixes background content (e.g. the
     /// underlying list) bleeding through multi-level submenus, which happens
     /// when nested `anchored` popovers share the same paint order.
@@ -350,11 +351,14 @@ pub struct PopupMenu {
 }
 
 impl PopupMenu {
+    pub(crate) fn paint_priority(&self) -> usize { self.priority }
+
     pub(crate) fn is_open(&self) -> bool { self.open }
 
     pub(crate) fn deactivate(&mut self) { self.open = false; }
 
-    pub(crate) fn cancel_from_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Cancel the menu through its normal dismissal and focus restoration flow.
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(&Cancel, window, cx);
     }
 
@@ -389,7 +393,18 @@ impl PopupMenu {
         cx: &mut App,
         f: impl FnOnce(Self, &mut Window, &mut Context<PopupMenu>) -> Self,
     ) -> Entity<Self> {
-        cx.new(|cx| f(Self::new(cx), window, cx))
+        let previous_focus = window.focused(cx);
+        let priority = crate::Root::menu_layer_priority(window, cx);
+        cx.new(|cx| {
+            let mut menu = Self::new(cx);
+            menu.priority = priority;
+            let mut menu = f(menu, window, cx);
+            // Explicit action contexts retain their existing restoration target.
+            if menu.previous_focus_handle.is_none() && menu.action_context.is_none() {
+                menu.set_previous_focus(previous_focus, cx);
+            }
+            menu
+        })
     }
 
     /// Set the focus handle of Entity to handle actions.

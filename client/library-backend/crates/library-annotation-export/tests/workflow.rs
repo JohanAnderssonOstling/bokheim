@@ -1,11 +1,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 use book_inspection::{InspectedBook, PdfSourceIdentity};
-use book_model::{Annotation, AnnotationAnchor, AnnotationStyle, BookDetails, BookFormat, BookRecord, BookTocEntry, PdfAnnotationAnchor, PdfAnnotationRect};
+use book_model::{BookLocation, Annotation, AnnotationAnchor, AnnotationStyle, BookDetails, BookFormat, BookRecord, BookTocEntry, PdfAnnotationAnchor, NormalizedRect};
 use content_address::{BookId, ContentHash, hash_file};
 use library_annotation_export::{export, library_destination};
 use library_database::{DatabaseClient, ImportCommit};
 use library_files::AssetStore;
-use library_model::*;
+use library_model::{LibraryId, ROOT_DIR_ID, *};
 use lopdf::{Document, Object, decode_text_string, dictionary};
 use md5::{Digest, Md5};
 use std::{
@@ -13,7 +13,6 @@ use std::{
     io::{Cursor, Write},
     path::PathBuf,
 };
-use sync_common::{LibraryId, ROOT_DIR_ID};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 struct Fixture {
@@ -48,15 +47,14 @@ impl Fixture {
         document.save(root.join("Original.pdf")).unwrap();
         let canonical = hash_file(&mut File::open(root.join("Original.pdf")).unwrap()).unwrap();
         let size = fs::metadata(root.join("Original.pdf")).unwrap().len();
-        let book = BookId::for_local_content(canonical);
+        let book = BookId::from_initial_content(canonical);
         let db = DatabaseClient::open(temp.path().join("metadata.sqlite")).unwrap();
-        db.initialize_library_for(library).await.unwrap();
-        db.commit_import(ImportCommit {
+        db.run(move |database| database.initialize_library()).await.unwrap();
+        let owned_import = ImportCommit {
             source_identity: None,
             byte_checksum: Some(canonical),
             audiobook_content_hash: None,
             parent_id: ROOT_DIR_ID,
-            file_name: "Original.pdf".into(),
             format: BookFormat::Pdf,
             book_id: book,
             size_bytes: size,
@@ -65,37 +63,41 @@ impl Fixture {
                 metadata: BookRecord { metadata: BookDetails { title: "A Book".into(), ..Default::default() }, description: String::new().await },
                 pdf: None,
                 audiobook: None,
-                toc: vec![BookTocEntry { title: "Part I".into(), target: "pdf-page:0".into(), children: vec![BookTocEntry { title: "Chapter One".into(), target: "pdf-page:0".into(), children: vec![] }] }],
+                toc: vec![BookTocEntry { title: "Part I".into(), target: BookLocation::Page(0), children: vec![BookTocEntry { title: "Chapter One".into(), target: BookLocation::Page(0), children: vec![] }] }],
             }),
-            published: PublishedStagedBook { name: "Original.pdf".into(), relative_path: "/Original.pdf".into(), published: true, fingerprint: Some(1) },
+            published: PublishedStagedBook { physical_size_bytes: None, name: "Original.pdf".into(), relative_path: "/Original.pdf".into(), published: true, fingerprint: Some(1) },
             request_thumbnail: false,
             restore_paths: vec![],
-        })
-        .await
-        .unwrap();
+        };
+        db.run(move |database| database.commit_import(owned_import, None, None)).await.unwrap();
         let note = Annotation {
+            kind: book_model::AnnotationKind::Passage,
+            source: book_model::AnnotationSource::User,
+            recurrence: None,
             id: "test-note".into(),
             book_id: book,
-            anchor: AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(0, vec![PdfAnnotationRect::new(0.1, 0.2, 0.3, 0.1)], None).await),
+            anchor: AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(0, vec![NormalizedRect::new(0.1, 0.2, 0.3, 0.1)]).await),
             exact_text: "Quoted text\n\nSecond line".into(),
             style: AnnotationStyle::Highlight,
             color: 0xf6c945,
             note: "My note: åäö".into(),
             created_at: 1,
             toc_ordinal: Some(1),
-            progress: Some(10.0),
+            progress: Some(book_model::ReadProgress::new(10.0).unwrap()),
             modified_at: 2,
             deleted: false,
         };
-        db.upsert_annotation(&note).await.unwrap();
+        let owned_value = note.clone();
+        db.run(move |database| database.upsert_annotation(&owned_value)).await.unwrap();
         if uploaded {
-            db.confirm_uploaded_content_with_pdf(book, canonical, Some(size), None).await.unwrap();
+            let owned_size_bytes = Some(size);
+            db.run(move |database| database.confirm_uploaded_content_with_pdf(book, canonical, owned_size_bytes, None)).await.unwrap();
         }
-        let assets = AssetStore::open(root.to_str().unwrap()).unwrap();
+        let assets = AssetStore::open(root.to_str().unwrap(), &root.join(".bokheim/private-assets")).unwrap();
         Self { _temp: temp, root, destination, db, assets, book, canonical, library, note }
     }
     fn options(&self, formats: Vec<AnnotationExportFormat>) -> AnnotationExportOptions {
-        AnnotationExportOptions { destination: self.destination.clone(), formats, install_readers: false, conflict: AnnotationExportConflict::KeepBoth, overrides: vec![] }
+        AnnotationExportOptions { destination: self.destination.clone(), formats, install_readers: false }
     }
     fn outbox(&self) -> i64 {
         rusqlite::Connection::open(self._temp.path().join("metadata.sqlite")).unwrap().query_row("SELECT count(*) FROM sync_outbox", [], |row| row.get(0)).unwrap()
@@ -114,9 +116,25 @@ async fn pdf_and_markdown_are_local_preserve_identity_and_describe_the_resulting
     assert!(report.results.iter().all(|r| matches!(r.outcome, AnnotationExportOutcome::Written)), "{report:?}");
     let changed = hash_file(&mut File::open(f.root.join("Original.pdf")).unwrap()).unwrap();
     assert_ne!(changed, f.canonical);
-    assert_eq!(f.db.canonical_content_hash(f.book).await.unwrap(), Some(f.canonical));
-    assert_eq!(f.db.book_for_local_content(changed).await.unwrap(), Some(f.book));
-    assert_eq!(f.db.annotations(f.book).await.unwrap(), vec![f.note.clone()]);
+    assert_eq!(
+        f.db.run({
+            let book = f.book;
+            move |database| database.canonical_content_hash(book)
+        })
+        .await
+        .unwrap(),
+        Some(f.canonical)
+    );
+    assert_eq!(f.db.run(move |database| database.book_for_local_content(changed)).await.unwrap(), Some(f.book));
+    assert_eq!(
+        f.db.run({
+            let book_id = f.book;
+            move |database| database.annotations(book_id)
+        })
+        .await
+        .unwrap(),
+        vec![f.note.clone()]
+    );
     assert_eq!(f.outbox(), outbox, "exports must not author synchronized state");
     let text = fs::read_to_string(f.destination.join("A Book.md")).unwrap();
     assert!(text.starts_with("---\ntitle: \"A Book\""));
@@ -141,7 +159,8 @@ async fn pdf_and_markdown_are_local_preserve_identity_and_describe_the_resulting
     assert!(matches!(repeat.results[0].outcome, AnnotationExportOutcome::Written));
     let pdf = Document::load(f.root.join("Original.pdf")).unwrap();
     assert_eq!(pdf.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().len(), 2);
-    f.db.delete_annotation(&f.note.id, 3).await.unwrap();
+    let owned_id = f.note.id.to_owned();
+    f.db.run(move |database| database.delete_annotation(&owned_id, 3)).await.unwrap();
     f.run(vec![AnnotationExportFormat::Pdf]).await;
     let pdf = Document::load(f.root.join("Original.pdf")).unwrap();
     assert_eq!(pdf.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().len(), 1, "deleted Bokheim marks are removed, external marks retained");
@@ -152,15 +171,33 @@ async fn a_pre_upload_pdf_revision_is_queued_as_first_canonical_content() {
     let f = Fixture::new(false).await;
     let outbox = f.outbox();
     f.run(vec![AnnotationExportFormat::Pdf]).await;
-    let changed = f.db.local_content_hash(f.book, ROOT_DIR_ID).await.unwrap().unwrap();
+    let owned_book = f.book;
+    let changed = f.db.run(move |database| database.local_content_hash(owned_book, ROOT_DIR_ID)).await.unwrap().unwrap();
     assert_ne!(changed, f.canonical);
-    assert_eq!(f.db.canonical_content_hash(f.book).await.unwrap(), None);
+    assert_eq!(
+        f.db.run({
+            let book = f.book;
+            move |database| database.canonical_content_hash(book)
+        })
+        .await
+        .unwrap(),
+        None
+    );
     let connection = rusqlite::Connection::open(f._temp.path().join("metadata.sqlite")).unwrap();
     let queued: ContentHash = connection.query_row("SELECT upload_checksum FROM book_transfer WHERE content_hash=?1", [f.book], |row| row.get(0)).unwrap();
     assert_eq!(queued, changed);
     assert_eq!(f.outbox(), outbox);
-    f.db.confirm_uploaded_content_with_pdf(f.book, changed, None, None).await.unwrap();
-    assert_eq!(f.db.canonical_content_hash(f.book).await.unwrap(), Some(changed));
+    let owned_book = f.book;
+    f.db.run(move |database| database.confirm_uploaded_content_with_pdf(owned_book, changed, None, None)).await.unwrap();
+    assert_eq!(
+        f.db.run({
+            let book = f.book;
+            move |database| database.canonical_content_hash(book)
+        })
+        .await
+        .unwrap(),
+        Some(changed)
+    );
 }
 
 #[tokio::test]
@@ -168,9 +205,10 @@ async fn failures_preserve_originals_and_other_outputs_can_finish() {
     let f = Fixture::new(true).await;
     let original = fs::read(f.root.join("Original.pdf")).unwrap();
     let mut invalid = f.note.clone();
-    invalid.anchor = AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(30, vec![PdfAnnotationRect::new(0.1, 0.2, 0.3, 0.1)], None).await);
+    invalid.anchor = AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(30, vec![NormalizedRect::new(0.1, 0.2, 0.3, 0.1)]).await);
     invalid.modified_at = 3;
-    f.db.upsert_annotation(&invalid).await.unwrap();
+    let owned_value = invalid.clone();
+    f.db.run(move |database| database.upsert_annotation(&owned_value)).await.unwrap();
     let report = f.run(vec![AnnotationExportFormat::Pdf, AnnotationExportFormat::Markdown]).await;
     assert!(matches!(report.results[0].outcome, AnnotationExportOutcome::Failed(_)));
     assert!(matches!(report.results[1].outcome, AnnotationExportOutcome::Written));
@@ -178,20 +216,14 @@ async fn failures_preserve_originals_and_other_outputs_can_finish() {
 }
 
 #[tokio::test]
-async fn output_conflicts_are_explicit_and_exports_cannot_enter_the_library() {
+async fn outputs_are_replaced_and_exports_cannot_enter_the_library() {
     let f = Fixture::new(true).await;
     f.run(vec![AnnotationExportFormat::Markdown]).await;
     fs::write(f.destination.join("A Book.md"), "user work").unwrap();
     f.run(vec![AnnotationExportFormat::Markdown]).await;
-    assert_eq!(fs::read_to_string(f.destination.join("A Book.md")).unwrap(), "user work");
-    assert!(f.destination.join("A Book (2).md").exists());
-    let mut options = f.options(vec![AnnotationExportFormat::Markdown]);
-    options.conflict = AnnotationExportConflict::Skip;
-    let report = export(&f.db, &f.assets, f.library, options.clone()).await.unwrap();
-    assert!(matches!(report.results[0].outcome, AnnotationExportOutcome::Skipped));
-    options.conflict = AnnotationExportConflict::Replace;
-    export(&f.db, &f.assets, f.library, options.clone()).await.unwrap();
     assert!(fs::read_to_string(f.destination.join("A Book.md")).unwrap().starts_with("---"));
+    assert!(!f.destination.join("A Book (2).md").exists());
+    let mut options = f.options(vec![AnnotationExportFormat::Markdown]);
     options.destination = f.root.join("exports");
     assert!(export(&f.db, &f.assets, f.library, options).await.is_err());
     assert!(!f.root.join("exports").exists());
@@ -229,24 +261,22 @@ async fn assert_foliate_export(bytes: &[u8], identifier: &str) {
     let f = Fixture::new(true).await;
     fs::write(f.root.join("Book.epub"), bytes).unwrap();
     let checksum = ContentHash::from(blake3::hash(bytes));
-    let book = BookId::for_local_content(checksum);
-    f.db.commit_import(ImportCommit {
+    let book = BookId::from_initial_content(checksum);
+    let owned_import = ImportCommit {
         source_identity: None,
         byte_checksum: Some(checksum),
         audiobook_content_hash: None,
         parent_id: ROOT_DIR_ID,
-        file_name: "Book.epub".into(),
         format: BookFormat::Epub,
         book_id: book,
         size_bytes: bytes.len() as u64,
         inspection_version: 1,
         inspection: Some(InspectedBook { metadata: BookRecord { metadata: BookDetails { title: "EPUB Book".into(), ..Default::default() }, description: String::new().await }, pdf: None, audiobook: None, toc: vec![] }),
-        published: PublishedStagedBook { name: "Book.epub".into(), relative_path: "/Book.epub".into(), published: true, fingerprint: Some(1) },
+        published: PublishedStagedBook { physical_size_bytes: None, name: "Book.epub".into(), relative_path: "/Book.epub".into(), published: true, fingerprint: Some(1) },
         request_thumbnail: false,
         restore_paths: vec![],
-    })
-    .await
-    .unwrap();
+    };
+    f.db.run(move |database| database.commit_import(owned_import, None, None)).await.unwrap();
     let publication = book_content::Book::open_reader(book_content::BookFormat::Epub, File::open(f.root.join("Book.epub")).unwrap()).unwrap();
     let reading = publication.prepare_reading().await.unwrap();
     let base = reading.publication_cfi_bases().unwrap()[0].clone().unwrap();
@@ -254,7 +284,8 @@ async fn assert_foliate_export(bytes: &[u8], identifier: &str) {
     note.book_id = book;
     note.id = "epub-note".into();
     note.anchor = AnnotationAnchor::epub_publication_cfi(format!("epubcfi({base}!/4/2,/1:0,/1:1)"));
-    f.db.upsert_annotation(&note).await.unwrap();
+    let owned_value = note.clone();
+    f.db.run(move |database| database.upsert_annotation(&owned_value)).await.unwrap();
     let outbox = f.outbox();
     let report = f.run(vec![AnnotationExportFormat::Foliate, AnnotationExportFormat::Readest]).await;
     assert_eq!(report.results.len(), 2);
@@ -268,28 +299,28 @@ async fn assert_foliate_export(bytes: &[u8], identifier: &str) {
     assert_eq!(data["annotations"][0]["cfi"], format!("epubcfi({base}!/4/2,/1:0,/1:1)"));
     assert_eq!(data["annotations"][0]["id"], note.id);
     assert_eq!(data["annotations"][0]["note"], note.note);
-    assert_eq!(f.db.annotations(book).await.unwrap(), vec![note], "export conversion must not migrate/synchronize reader state");
+    assert_eq!(f.db.run(move |database| database.annotations(book)).await.unwrap(), vec![note], "export conversion must not migrate/synchronize reader state");
     assert_eq!(f.outbox(), outbox);
     assert_eq!(fs::read(f.root.join("Book.epub")).unwrap(), bytes);
 
     // Once locations use full publication CFIs, Readest needs no local book or
     // device-specific hash. Legacy conversions above only touched the export.
-    let mut full = f.db.annotations(book).await.unwrap().remove(0);
+    let mut full = f.db.run(move |database| database.annotations(book)).await.unwrap().remove(0);
     full.anchor = AnnotationAnchor::epub_publication_cfi(format!("epubcfi({base}!/4/2,/1:0,/1:1)"));
     full.style = AnnotationStyle::Strikethrough;
     full.modified_at += 1;
-    f.db.upsert_annotation(&full).await.unwrap();
+    let owned_value = full.clone();
+    f.db.run(move |database| database.upsert_annotation(&owned_value)).await.unwrap();
     fs::rename(&f.root, f._temp.path().join("unmounted-library")).unwrap();
     let outbox = f.outbox();
-    let mut options = f.options(vec![AnnotationExportFormat::Readest]);
-    options.conflict = AnnotationExportConflict::Replace;
+    let options = f.options(vec![AnnotationExportFormat::Readest]);
     let report = export(&f.db, &f.assets, f.library, options).await.unwrap();
     assert!(matches!(report.results[0].outcome, AnnotationExportOutcome::Written), "{report:?}");
     assert_eq!(report.results[0].destination.path, readest_path);
     let data: serde_json::Value = serde_json::from_slice(&fs::read(&readest_path).unwrap()).unwrap();
     assert_eq!(data["annotations"][0]["style"], "underline");
     assert_eq!(f.outbox(), outbox);
-    assert_eq!(f.db.annotations(book).await.unwrap(), vec![full]);
+    assert_eq!(f.db.run(move |database| database.annotations(book)).await.unwrap(), vec![full]);
     assert!(!f.destination.join("EPUB Book (2).readest.json").exists());
 }
 
@@ -311,7 +342,7 @@ async fn writing_a_recovered_pdf_preserves_its_unconfirmed_original_hash_hint() 
     let mut input = Vec::new().await;
     document.save_to(&mut input).unwrap();
     let mut output = Vec::new().await;
-    book_inspection::prepare_pdf_annotation_export(std::io::Cursor::new(input), f.book, &[]).unwrap().write(&mut output, PdfSourceIdentity { book_id: f.book, canonical_hash: None }, &[f.note.clone()]).unwrap();
+    book_inspection::write_pdf_annotations(std::io::Cursor::new(input), &mut output, PdfSourceIdentity { book_id: f.book, canonical_hash: None }, &[f.note.clone()]).unwrap();
     let document = Document::load_mem(&output).unwrap();
     assert_eq!(book_inspection::pdf_source_identity::from_document(&document).unwrap().canonical_hash, Some(f.canonical));
 }
@@ -320,35 +351,33 @@ async fn add_epub(f: &Fixture) -> (BookId, Annotation) {
     let bytes = include_bytes!("../../../tests/fixtures/cloud-cover.epub");
     fs::write(f.root.join("Book.epub"), bytes).unwrap();
     let checksum = ContentHash::from(blake3::hash(bytes));
-    let book = BookId::for_local_content(checksum);
-    f.db.commit_import(ImportCommit {
+    let book = BookId::from_initial_content(checksum);
+    let owned_import = ImportCommit {
         source_identity: None,
         byte_checksum: Some(checksum),
         audiobook_content_hash: None,
         parent_id: ROOT_DIR_ID,
-        file_name: "Book.epub".into(),
         format: BookFormat::Epub,
         book_id: book,
         size_bytes: bytes.len() as u64,
         inspection_version: 1,
         inspection: Some(InspectedBook { metadata: BookRecord { metadata: BookDetails { title: "EPUB Book".into(), ..Default::default() }, description: String::new().await }, pdf: None, audiobook: None, toc: vec![] }),
-        published: PublishedStagedBook { name: "Book.epub".into(), relative_path: "/Book.epub".into(), published: true, fingerprint: Some(1) },
+        published: PublishedStagedBook { physical_size_bytes: None, name: "Book.epub".into(), relative_path: "/Book.epub".into(), published: true, fingerprint: Some(1) },
         request_thumbnail: false,
         restore_paths: vec![],
-    })
-    .await
-    .unwrap();
+    };
+    f.db.run(move |database| database.commit_import(owned_import, None, None)).await.unwrap();
     let mut note = f.note.clone();
     note.id = "epub-note".into();
     note.book_id = book;
     note.anchor = AnnotationAnchor::epub_publication_cfi("epubcfi(/6/2!/4/2,/1:0,/1:1)");
-    f.db.upsert_annotation(&note).await.unwrap();
+    let owned_value = note.clone();
+    f.db.run(move |database| database.upsert_annotation(&owned_value)).await.unwrap();
     (book, note)
 }
 
 async fn replace(f: &Fixture, formats: Vec<AnnotationExportFormat>) -> AnnotationExportReport {
-    let mut options = f.options(formats);
-    options.conflict = AnnotationExportConflict::Replace;
+    let options = f.options(formats);
     export(&f.db, &f.assets, f.library, options).await.unwrap()
 }
 
@@ -376,12 +405,12 @@ async fn external_annotations_stay_in_their_destinations_and_known_exports_are_u
         "color":"#abcdef","style":"underline","text":"Foreign Readest quote","note":"Foreign Readest note", "createdAt":100, "updatedAt":200
     }));
     fs::write(&readest_path, serde_json::to_vec(&readest).unwrap()).unwrap();
-    let watermark = f.db.sync_outbox_watermark().await.unwrap();
+    let watermark = f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap();
     let report = replace(&f, formats.clone()).await;
     assert!(report.results.iter().all(|result| matches!(result.outcome, AnnotationExportOutcome::Written)), "{report:?}");
-    let annotations = f.db.annotations(book).await.unwrap();
+    let annotations = f.db.run(move |database| database.annotations(book)).await.unwrap();
     assert_eq!(annotations, vec![original.clone()]);
-    assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
+    assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
     let markdown = fs::read_to_string(f.destination.join("EPUB Book.md")).unwrap();
     assert!(markdown.contains(&original.note));
     assert!(!markdown.contains("Foreign Foliate quote"));
@@ -406,18 +435,19 @@ async fn external_annotations_stay_in_their_destinations_and_known_exports_are_u
     assert!(report.results.iter().any(|result| result.destination.format == AnnotationExportFormat::Foliate && matches!(result.outcome, AnnotationExportOutcome::Failed(_))), "{report:?}");
     assert_eq!(fs::read(&foliate_path).unwrap(), stripped_bytes);
     fs::write(&foliate_path, serde_json::to_vec(&data).unwrap()).unwrap();
-    let annotations = f.db.annotations(book).await.unwrap();
+    let annotations = f.db.run(move |database| database.annotations(book)).await.unwrap();
     assert_eq!(annotations.iter().find(|annotation| annotation.id == original.id).unwrap(), &original);
-    let watermark = f.db.sync_outbox_watermark().await.unwrap();
+    let watermark = f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap();
     replace(&f, formats.clone()).await;
-    assert_eq!(f.db.annotations(book).await.unwrap(), annotations);
-    assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark, "repeat exports must not author changes");
+    assert_eq!(f.db.run(move |database| database.annotations(book)).await.unwrap(), annotations);
+    assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark, "repeat exports must not author changes");
     for annotation in &annotations {
-        f.db.delete_annotation(&annotation.id, 9999).await.unwrap();
+        let owned_id = annotation.id.to_owned();
+        f.db.run(move |database| database.delete_annotation(&owned_id, 9999)).await.unwrap();
     }
     let report = replace(&f, formats).await;
     assert!(report.results.iter().all(|result| matches!(result.outcome, AnnotationExportOutcome::Written)), "{report:?}");
-    assert!(f.db.annotations(book).await.unwrap().is_empty(), "stale file copies cannot restore deletions");
+    assert!(f.db.run(move |database| database.annotations(book)).await.unwrap().is_empty(), "stale file copies cannot restore deletions");
     let data: serde_json::Value = serde_json::from_slice(&fs::read(&foliate_path).unwrap()).unwrap();
     assert_eq!(data["annotations"].as_array().unwrap().len(), 1);
     assert_eq!(data["annotations"][0]["note"], "Foreign Foliate note");
@@ -435,14 +465,15 @@ async fn bokheim_wins_reader_edit_conflicts_and_invalid_files_are_preserved() {
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
         note.note = "Bokheim edit".into();
         note.modified_at += 1;
-        f.db.upsert_annotation(&note).await.unwrap();
-        let watermark = f.db.sync_outbox_watermark().await.unwrap();
+        let owned_value = note.clone();
+        f.db.run(move |database| database.upsert_annotation(&owned_value)).await.unwrap();
+        let watermark = f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap();
         let report = replace(&f, vec![format]).await;
         assert!(matches!(report.results[0].outcome, AnnotationExportOutcome::Written), "{report:?}");
         let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(written["annotations"][0]["note"], "Bokheim edit");
-        assert_eq!(f.db.annotations(book).await.unwrap(), vec![note]);
-        assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
+        assert_eq!(f.db.run(move |database| database.annotations(book)).await.unwrap(), vec![note]);
+        assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
         for invalid in [b"invalid JSON".to_vec(), {
             data["_bokheim_book_id"] = serde_json::to_value(f.book).unwrap();
             serde_json::to_vec(&data).unwrap()
@@ -451,7 +482,7 @@ async fn bokheim_wins_reader_edit_conflicts_and_invalid_files_are_preserved() {
             let report = replace(&f, vec![format]).await;
             assert!(matches!(report.results[0].outcome, AnnotationExportOutcome::Failed(_)), "{report:?}");
             assert_eq!(fs::read(&path).unwrap(), invalid);
-            assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
+            assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
         }
     }
 }
@@ -475,12 +506,12 @@ async fn foliate_records_without_ownership_are_preserved_without_importing() {
     }));
     fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
     assert!(!f.db.path().with_extension("annotation-export-baselines").exists());
-    let watermark = f.db.sync_outbox_watermark().await.unwrap();
+    let watermark = f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap();
     let report = replace(&f, vec![AnnotationExportFormat::Foliate]).await;
     assert!(matches!(report.results[0].outcome, AnnotationExportOutcome::Written), "{report:?}");
-    let notes = f.db.annotations(book).await.unwrap();
+    let notes = f.db.run(move |database| database.annotations(book)).await.unwrap();
     assert_eq!(notes, vec![note.clone()]);
-    assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
+    assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
     let written: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let kept = written["annotations"].as_array().unwrap().iter().find(|record| written["_bokheim_annotation_ids"][record["value"].as_str().unwrap()] == note.id).unwrap();
     assert_eq!(kept["note"], note.note);
@@ -520,12 +551,12 @@ async fn old_json_exports_keep_identities_but_discard_merge_history() {
         discovery["note"] = "Newly found reader note".into();
         data["annotations"].as_array_mut().unwrap().push(discovery.clone());
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
-        let watermark = f.db.sync_outbox_watermark().await.unwrap();
+        let watermark = f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap();
         let report = replace(&f, vec![format]).await;
         assert!(report.results.iter().all(|result| matches!(result.outcome, AnnotationExportOutcome::Written)), "{report:?}");
-        let notes = f.db.annotations(book).await.unwrap();
+        let notes = f.db.run(move |database| database.annotations(book)).await.unwrap();
         assert_eq!(notes, vec![original.clone()]);
-        assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
+        assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
         let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(written["annotations"][0].get("_bokheim").is_none());
         assert!(written["annotations"].as_array().unwrap().contains(&discovery));
@@ -536,10 +567,10 @@ async fn old_json_exports_keep_identities_but_discard_merge_history() {
         } else {
             assert!(written["annotations"].as_array().unwrap().iter().all(|note| note["custom"] == "keep reader-specific data"));
         }
-        let watermark = f.db.sync_outbox_watermark().await.unwrap();
+        let watermark = f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap();
         replace(&f, vec![format]).await;
-        assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
-        assert_eq!(f.db.annotations(book).await.unwrap(), notes);
+        assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
+        assert_eq!(f.db.run(move |database| database.annotations(book)).await.unwrap(), notes);
     }
 }
 
@@ -547,13 +578,29 @@ async fn old_json_exports_keep_identities_but_discard_merge_history() {
 async fn pdf_exports_preserve_undiscovered_foreign_marks_without_syncing_them() {
     let f = Fixture::new(true).await;
     let path = f.root.join("Original.pdf");
-    let watermark = f.db.sync_outbox_watermark().await.unwrap();
+    let watermark = f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap();
     let report = replace(&f, vec![AnnotationExportFormat::Pdf, AnnotationExportFormat::Markdown]).await;
     assert!(report.results.iter().all(|result| matches!(result.outcome, AnnotationExportOutcome::Written)), "{report:?}");
-    assert_eq!(f.db.annotations(f.book).await.unwrap(), vec![f.note.clone()]);
-    assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
+    assert_eq!(
+        f.db.run({
+            let book_id = f.book;
+            move |database| database.annotations(book_id)
+        })
+        .await
+        .unwrap(),
+        vec![f.note.clone()]
+    );
+    assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
     assert!(!fs::read_to_string(f.destination.join("A Book.md")).unwrap().contains("Keep me"));
-    assert_eq!(f.db.canonical_content_hash(f.book).await.unwrap(), Some(f.canonical));
+    assert_eq!(
+        f.db.run({
+            let book = f.book;
+            move |database| database.canonical_content_hash(book)
+        })
+        .await
+        .unwrap(),
+        Some(f.canonical)
+    );
     let mut pdf = Document::load(&path).unwrap();
     let foreign = pdf.objects.iter().find_map(|(id, value)| value.as_dict().ok().filter(|mark| mark.get(b"NM").and_then(Object::as_str).ok() == Some(b"some-other-reader")).map(|_| *id)).unwrap();
     assert_eq!(decode_text_string(pdf.get_dictionary(foreign).unwrap().get(b"Contents").unwrap()).unwrap(), "Keep me");
@@ -561,8 +608,16 @@ async fn pdf_exports_preserve_undiscovered_foreign_marks_without_syncing_them() 
     pdf.save(&path).unwrap();
     let report = replace(&f, vec![AnnotationExportFormat::Pdf]).await;
     assert!(matches!(report.results[0].outcome, AnnotationExportOutcome::Written), "{report:?}");
-    assert_eq!(f.db.annotations(f.book).await.unwrap(), vec![f.note.clone()]);
-    assert_eq!(f.db.sync_outbox_watermark().await.unwrap(), watermark);
+    assert_eq!(
+        f.db.run({
+            let book_id = f.book;
+            move |database| database.annotations(book_id)
+        })
+        .await
+        .unwrap(),
+        vec![f.note.clone()]
+    );
+    assert_eq!(f.db.run(move |database| database.sync_outbox_watermark()).await.unwrap(), watermark);
     let pdf = Document::load(&path).unwrap();
     assert_eq!(decode_text_string(pdf.get_dictionary(foreign).unwrap().get(b"Contents").unwrap()).unwrap(), "External edit");
 }
@@ -601,9 +656,8 @@ async fn pdf_exports_preserve_unviewed_highlights_without_extracting_page_text()
     document.trailer.set("Root", catalog);
     let mut bytes = Vec::new().await;
     document.save_to(&mut bytes).unwrap();
-    let prepared = book_inspection::prepare_pdf_annotation_export(Cursor::new(bytes).await, book, &[]).unwrap();
     let mut exported = Vec::new().await;
-    prepared.write(&mut exported, PdfSourceIdentity { book_id: book, canonical_hash: None }, &[]).unwrap();
+    book_inspection::write_pdf_annotations(Cursor::new(bytes).await, &mut exported, PdfSourceIdentity { book_id: book, canonical_hash: None }, &[]).unwrap();
     let document = Document::load_mem(&exported).unwrap();
     let annotation = document.get_dictionary(mark).unwrap();
     assert_eq!(annotation.get(b"Subtype").unwrap().as_name().unwrap(), b"Highlight");

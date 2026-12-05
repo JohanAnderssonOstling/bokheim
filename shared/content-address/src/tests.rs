@@ -128,10 +128,6 @@ fn raw_hash_roundtrips_without_changing_json() {
     let stored = wire::encode(&hash).unwrap();
     assert_eq!(stored.len(), wire::encode(&()).unwrap().len() + 1 + 32);
     assert_eq!(wire::decode::<ContentHash>(&stored, 1024).unwrap(), hash);
-    let transported = protobuf_wire::encode(&vec![Some(hash)]).unwrap();
-    assert!(transported.windows(32).any(|window| window == bytes));
-    assert!(!transported.windows(64).any(|window| window == hash.to_hex().as_bytes()));
-    assert_eq!(protobuf_wire::decode::<Vec<Option<ContentHash>>>(&transported, 1024).unwrap(), vec![Some(hash)]);
 }
 
 #[test]

@@ -1,7 +1,6 @@
 use ::wire::typed as wire;
 use account_contract::{
-    AccountSnapshotResponse, AuthResponse, EmailRequest, EmailVerificationRequest, LoginRequest, OtherSessionsRevocationResponse, PublicRegistrationRequest, RefreshRequest, ResetPasswordRequest, SessionRevocationResponse, SessionSummary,
-    StorageUsageResponse,
+    AccountSnapshotResponse, AuthResponse, EmailRequest, EmailVerificationRequest, OtherSessionsRevocationResponse, PasswordCredentials, RefreshRequest, ResetPasswordRequest, SessionRevocation, SessionSummary, StorageUsage,
 };
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -72,7 +71,7 @@ async fn public_registration_verification_and_reset_are_end_to_end_safe() {
     let email = format!("public-{unique}@example.com");
     let original_password = "correct-horse-public-password";
 
-    let registration = PublicRegistrationRequest { email: email.clone(), password: original_password.to_owned() };
+    let registration = PasswordCredentials { email: email.clone(), password: original_password.to_owned() };
     let registered = post(&app, "/api/auth/register", &registration, None).await;
     assert_eq!(registered.status(), StatusCode::ACCEPTED);
     let stored_ciphertext: String = sqlx::query_scalar("SELECT token_ciphertext FROM account_email_outbox WHERE recipient=$1 AND message_kind='verify_email'").bind(&email).fetch_one(database.pool()).await.unwrap();
@@ -106,7 +105,7 @@ async fn public_registration_verification_and_reset_are_end_to_end_safe() {
     // not create another pending account or leak an email.
     let verification_request = EmailVerificationRequest { email: email.clone(), pin: verification.token, password: original_password.to_owned() };
     let verified = auth_response(post(&app, "/api/auth/verify-email", &verification_request, None).await).await;
-    assert_eq!(verified.email, email);
+    assert_eq!(verified.user.email, email);
     assert_eq!(post(&app, "/api/auth/verify-email", &verification_request, None).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(post(&app, "/api/auth/register", &registration, None).await.status(), StatusCode::ACCEPTED);
     assert!(accounts.claim_email("registration-test").await.unwrap().is_none());
@@ -115,7 +114,7 @@ async fn public_registration_verification_and_reset_are_end_to_end_safe() {
     // A six-digit PIN has intentionally low entropy, so attempts are also
     // persistently bounded by normalized email address, independent of IP.
     let locked_email = format!("pin-limit-{unique}@example.com");
-    let locked_registration = PublicRegistrationRequest { email: locked_email.clone(), password: original_password.to_owned() };
+    let locked_registration = PasswordCredentials { email: locked_email.clone(), password: original_password.to_owned() };
     assert_eq!(post(&app, "/api/auth/register", &locked_registration, None).await.status(), StatusCode::ACCEPTED);
     let locked_verification = accounts.claim_email("registration-test").await.unwrap().unwrap();
     let wrong_pin = if locked_verification.token == "000000" { "000001" } else { "000000" };
@@ -143,8 +142,8 @@ async fn public_registration_verification_and_reset_are_end_to_end_safe() {
     let old_session = app.clone().oneshot(Request::builder().uri("/api/auth/me").header(header::AUTHORIZATION, format!("Bearer {}", verified.token)).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(old_session.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(post(&app, "/api/auth/refresh", &RefreshRequest { refresh_token: verified.refresh_token.clone() }, None).await.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(post(&app, "/api/auth/login", &LoginRequest { email: email.clone(), password: original_password.to_owned() }, None).await.status(), StatusCode::UNAUTHORIZED);
-    let valid_login = LoginRequest { email: email.clone(), password: new_password.to_owned() };
+    assert_eq!(post(&app, "/api/auth/login", &PasswordCredentials { email: email.clone(), password: original_password.to_owned() }, None).await.status(), StatusCode::UNAUTHORIZED);
+    let valid_login = PasswordCredentials { email: email.clone(), password: new_password.to_owned() };
 
     let current = auth_response(post(&app, "/api/auth/login", &valid_login, None).await).await;
     let other = auth_response(post(&app, "/api/auth/login", &valid_login, None).await).await;
@@ -155,7 +154,7 @@ async fn public_registration_verification_and_reset_are_end_to_end_safe() {
     let other_session = sessions.iter().find(|session| !session.current).unwrap();
     assert_eq!(app.clone().oneshot(accepted(Request::get("/api/auth/me")).header(header::AUTHORIZATION, format!("Bearer {}", other.token)).body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::OK);
 
-    let revoked: SessionRevocationResponse = response_body(
+    let revoked: SessionRevocation = response_body(
         app.clone().oneshot(accepted(Request::delete(format!("/api/auth/sessions/{}", other_session.session_id))).header(header::AUTHORIZATION, format!("Bearer {}", current.token)).body(Body::empty()).unwrap()).await.unwrap(),
     )
     .await;
@@ -171,7 +170,7 @@ async fn public_registration_verification_and_reset_are_end_to_end_safe() {
     assert_eq!(app.clone().oneshot(Request::get("/api/auth/me").header(header::AUTHORIZATION, format!("Bearer {}", third.token)).body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     assert_eq!(app.clone().oneshot(accepted(Request::get("/api/auth/me")).header(header::AUTHORIZATION, format!("Bearer {}", current.token)).body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::OK);
 
-    let signed_out: SessionRevocationResponse = response_body(
+    let signed_out: SessionRevocation = response_body(
         app.clone().oneshot(accepted(Request::delete(format!("/api/auth/sessions/{}", current_session.session_id))).header(header::AUTHORIZATION, format!("Bearer {}", current.token)).body(Body::empty()).unwrap()).await.unwrap(),
     )
     .await;
@@ -189,7 +188,7 @@ async fn public_registration_verification_and_reset_are_end_to_end_safe() {
     assert_eq!(server_postgres::configure_user_storage_quota(&database, &configured.user_id, quota).await.unwrap(), quota);
     let snapshot: AccountSnapshotResponse =
         response_body(app.clone().oneshot(accepted(Request::get("/api/account/snapshot")).header(header::AUTHORIZATION, format!("Bearer {}", configured_session.token)).body(Body::empty()).unwrap()).await.unwrap()).await;
-    assert_eq!(snapshot.storage, StorageUsageResponse { used_bytes: 0, reserved_bytes: 0, quota_bytes: quota as u64 });
+    assert_eq!(snapshot.storage, StorageUsage { used_bytes: 0, reserved_bytes: 0, quota_bytes: quota as u64 });
     assert!(snapshot.libraries.is_empty());
     assert!(snapshot.deleted_library_ids.is_empty());
     // An account holding nothing reports no library shares at all rather than a

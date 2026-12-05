@@ -29,22 +29,19 @@ directories or depends on build-script writes outside `OUT_DIR`. Linux, Windows,
 macOS, Android and Kobo use this same staging command. Plain Cargo builds only
 generate the resource inside `OUT_DIR`; debug executables can use that location.
 
-## Persistent dependency caches
+## Build storage
 
-Downloaded crates use the shared Cargo home (`~/.cargo`, or `CARGO_HOME`). Local
-Linux release, Android, Kobo and web tooling keeps compiled dependencies outside
-source checkouts, under `~/.cache/bokheim/builds/<platform>` on Linux. Direct Cargo
-commands use Cargo's normal target directory unless `CARGO_TARGET_DIR` is set. Set
-`BOKHEIM_BUILD_CACHE` to choose another local cache root, or `CARGO_TARGET_DIR` to
-override a particular build. Keep these directories when removing old release
-checkouts. Never use SSHFS for a build cache. Cargo checks compiler, target,
-features and flags before reusing artifacts; different targets need their own
-compiled dependencies.
+Downloaded crates use the shared Cargo home (`~/.cargo`, or `CARGO_HOME`). All
+compiled dependencies and executables belong in the source checkout's `target/`
+directory. Packaging tools use that same directory; they do not create a build
+cache under `~/.cache`. Never use SSHFS for build storage. Cargo checks compiler,
+target, features and flags before reusing artifacts; different compilation
+targets use their normal subdirectories within `target/`.
 Android release builds default to ThinLTO and 16 code-generation units, matching
 the release pipeline. Explicit Cargo profile overrides remain supported; changing
 them can require rebuilding dependencies.
 
-For direct Cargo commands, use the same cache as the packaging scripts:
+The build wrapper also uses the checkout's `target/` directory:
 
 ```bash
 python3 scripts/ci/build_cache.py run android -- python3 scripts/ci/build-native.py cargo build --release --target aarch64-linux-android -p desktop-gpui --lib --no-default-features --features android

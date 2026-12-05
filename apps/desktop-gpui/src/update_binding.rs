@@ -9,13 +9,13 @@ use update_client::DiscoveryConfig;
 use update_client::UpdateError;
 
 #[cfg(all(feature = "desktop", target_os = "linux"))]
-type CurrentHost = linux_update_host::Host;
+type CurrentHost = native_update_host::Host;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
-type CurrentHost = linux_update_host::windows::WindowsHost;
+type CurrentHost = native_update_host::windows::WindowsHost;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
-type CurrentHost = linux_update_host::TaxonomyHost;
+type CurrentHost = native_update_host::TaxonomyHost;
 #[cfg(all(feature = "android", target_os = "android"))]
-type CurrentHost = linux_update_host::android::AndroidHost;
+type CurrentHost = native_update_host::android::AndroidHost;
 
 thread_local! {
     // Startup owns the host until healthy() commits; only then may the deferred
@@ -100,10 +100,10 @@ pub(crate) fn bind(
             }
             publish(UpdateEvent::View(current_view(host)))?;
             host.prepare()?;
-            present(current_view(host))
+            present(current_view(host)).map(UpdateEvent::View)
         },
         current_view,
-        |error| Some(ui_components::user_facing_error(error, ui_text::text!(browse::could_not_continue_update_try_again)).into()),
+        |error| ui_components::user_facing_error(error, ui_text::text!(browse::could_not_continue_update_try_again)).into(),
         cx,
     ))
 }

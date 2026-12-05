@@ -1,20 +1,18 @@
 use super::data::{BackendContext, LibraryRegistry};
 use crate::AppStartupState;
-use crate::executor::BackendExecutor;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::executor::BackendTask;
+use crate::executor::{self, BackendTask};
 use app_preferences::PreferenceStore;
-use client_platform_runtime::text_search;
 use cpu_host::CpuHost;
-use library_management::account::{Service as AccountService, SessionStorage};
+use library_management::account::Service as AccountService;
 use library_management::management::{LibraryService, LibraryServiceConfig};
+use library_services::account::LibraryAccount;
 use library_services::interest::NotificationInterest;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tokio::sync::{oneshot, watch};
 
-use crate::BackendError;
 pub(super) use crate::DeviceAccountSession;
+use crate::StartupError;
 
 /// Clients and accepted operations retain this owner through an `Arc`.
 /// The final owner shuts down workers and releases the browser host.
@@ -23,14 +21,21 @@ pub(crate) struct AppBackend {
     pub(crate) host_shutdown: OnceLock<oneshot::Sender<()>>,
     pub(super) registry: LibraryRegistry,
     pub(crate) preferences: Arc<PreferenceStore>,
-    pub(crate) executor: BackendExecutor,
     /// Shared registration and opening policy for every library kind.
     pub(crate) library_service: Arc<LibraryService>,
-    /// Coalesces requests for a full account-maintenance pass.
-    pub(super) account_wake: watch::Sender<()>,
     pub(crate) account_service: Arc<AccountService>,
-    #[cfg(not(target_arch = "wasm32"))]
-    root_task: Option<BackendTask<()>>,
+    background: Mutex<Background>,
+}
+
+enum Background {
+    Ready {
+        #[cfg(not(target_arch = "wasm32"))]
+        root_requests: async_channel::Receiver<library_model::LibraryId>,
+    },
+    Running {
+        _task: BackendTask<()>,
+    },
+    Stopped,
 }
 
 impl Drop for AppBackend {
@@ -38,42 +43,72 @@ impl Drop for AppBackend {
         if let Some(stopped) = self.host_shutdown.take() {
             let _ = stopped.send(());
         }
-        self.account_service.shutdown();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.root_task.take();
+        *self.background.lock().unwrap_or_else(PoisonError::into_inner) = Background::Stopped;
         self.library_service.shutdown();
     }
 }
 
 impl AppBackend {
-    pub(crate) async fn startup_state(&self) -> Result<AppStartupState, BackendError> {
+    pub(crate) fn start_background(self: &Arc<Self>) {
+        let mut background = self.background.lock().unwrap_or_else(PoisonError::into_inner);
+        *background = match std::mem::replace(&mut *background, Background::Stopped) {
+            Background::Ready {
+                #[cfg(not(target_arch = "wasm32"))]
+                root_requests,
+            } => {
+                let account_background = self.account_service.background();
+                #[cfg(not(target_arch = "wasm32"))]
+                let roots = self.library_service.clone().repair_missing_roots(root_requests);
+                library_management::start_catalog(&self.app_storage_root, &self.library_service);
+                let weak = Arc::downgrade(self);
+                Background::Running {
+                    _task: executor::spawn(async move {
+                        let startup = async move {
+                            if let Some(backend) = weak.upgrade() {
+                                if let Err(error) = backend.open_startup_libraries().await {
+                                    log::warn!("could not open startup libraries: {error}");
+                                }
+                            }
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        tokio::join!(startup, account_background, roots);
+                        #[cfg(target_arch = "wasm32")]
+                        tokio::join!(startup, account_background);
+                    }),
+                }
+            }
+            running => running,
+        };
+    }
+
+    pub(crate) async fn startup_state(&self) -> Result<AppStartupState, StartupError> {
         Ok(AppStartupState {
             default_library_root: self.registry.default_library_root().to_owned(),
             dictionary_storage_root: self.app_storage_root.join("dictionaries").to_string_lossy().into_owned(),
             preference_storage_root: self.preferences.storage_root().to_string_lossy().into_owned(),
-            libraries: self.library_service.list().await.map_err(BackendError::operation)?,
+            libraries: self.library_service.list().await?,
             browsing_preferences: self.preferences.browsing(),
-            account_status: self.account_service.account_status().await.map_err(BackendError::operation)?,
+            account_status: self.account_service.account_status(),
             reader_preferences: self.preferences.reader(),
         })
     }
 
-    pub async fn new(context: BackendContext) -> Result<Arc<Self>, BackendError> {
-        let account = DeviceAccountSession::load(SessionStorage::new(context.registry.clone()), crate::api_server_url()).map_err(BackendError::operation)?;
-        let core = Self::with_account(context, account).await?;
-        core.library_service.open_registered().await?;
-        core.library_service.start_pending_local_purges();
-        core.account_wake.send_replace(());
-        Ok(core)
+    pub async fn new(context: BackendContext) -> Result<Arc<Self>, StartupError> {
+        let account = DeviceAccountSession::load(context.registry.clone(), crate::api_server_url())?;
+        Self::with_account(context, account).await
     }
 
-    pub(crate) async fn with_account(context: BackendContext, account: DeviceAccountSession) -> Result<Arc<Self>, BackendError> {
-        let executor = context.executor.clone();
+    pub(crate) async fn open_startup_libraries(&self) -> Result<(), StartupError> {
+        self.library_service.open_registered().await?;
+        self.library_service.synchronize_account().await;
+        Ok(())
+    }
+
+    pub(crate) async fn with_account(context: BackendContext, account: DeviceAccountSession) -> Result<Arc<Self>, StartupError> {
         #[cfg(not(target_arch = "wasm32"))]
         let cpu: Arc<dyn CpuHost> = Arc::new(cpu_host::NativeHost);
         #[cfg(target_arch = "wasm32")]
-        let cpu: Arc<dyn CpuHost> = Arc::new(client_platform_web::cpu_host::WebHost);
-        let (account_wake, account_requests) = watch::channel(());
+        let cpu: Arc<dyn CpuHost> = Arc::new(client_platform_runtime::web::cpu_host::new());
         #[cfg(not(target_arch = "wasm32"))]
         let (root_failures, root_requests) = async_channel::unbounded();
         let app_storage_root = context.app_data_dir;
@@ -82,44 +117,30 @@ impl AppBackend {
             registry: context.registry.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             preference_storage_root: context.preferences.storage_root().to_owned(),
-            executor: executor.clone(),
             cpu,
-            account: account.library_account(),
+            account: LibraryAccount::new(&account),
             notification_interest: NotificationInterest::default(),
             sync_server: crate::api_server_url(),
             metadata_server: crate::METADATA_SERVER_ORIGIN.to_owned(),
             library_list_changed,
-            account_wake: account_wake.clone(),
             cloud_quota_lock: Arc::default(),
             library_location_lock: Arc::default(),
-            storage_copy_lock: Arc::default(),
+            storage_change_lock: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             root_failures,
         });
         let preferences = context.preferences;
-        text_search::set_enabled(true);
-        let account_service = AccountService::new(account, library_service.clone(), executor.clone(), account_requests);
-        #[cfg(not(target_arch = "wasm32"))]
-        let root_task = library_service.start_root_recovery(root_requests);
-        let core = Arc::new(Self {
-            app_storage_root,
-            host_shutdown: OnceLock::new(),
-            account_service,
+        let account_service = AccountService::new(account, library_service.clone());
+        let background = Background::Ready {
             #[cfg(not(target_arch = "wasm32"))]
-            root_task: Some(root_task),
-            registry: context.registry,
-            preferences,
-            executor: executor.clone(),
-            library_service,
-            account_wake,
-        });
+            root_requests,
+        };
+        let core = Arc::new(Self { background: Mutex::new(background), app_storage_root, host_shutdown: OnceLock::new(), account_service, registry: context.registry, preferences, library_service });
         if let Some(account) = core.library_service.account_identity().await? {
             // Libraries created locally while signed out can now synchronize.
             // Legacy caches wait for discovery to establish their ownership.
-            core.registry.access(move |registry| registry.bind_unowned_libraries(&account)).await.map_err(BackendError::operation)?;
+            core.registry.access(move |registry| registry.bind_unowned_libraries(&account)).await?;
         }
-        // Start the shared catalog service; libraries refresh when its snapshot is ready.
-        library_management::start_catalog(&core.app_storage_root, &executor, &core.library_service);
         Ok(core)
     }
 }

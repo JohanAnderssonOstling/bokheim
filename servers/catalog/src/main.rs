@@ -14,14 +14,14 @@ mod opds;
 mod publish;
 mod timing;
 
-use book_model::{BookFormat, BookRecord, BookSubject};
+use book_model::{BookFormat, BookId, BookRecord, BookSubject};
 use covers::CoverAssets;
 use ingest_error::IngestError;
-use metadata_contract::books::{BookEnrichment, BookEnrichmentFailure, BookEnrichmentRequest, BookEnrichmentResponse, BookEnrichmentStatus, BookFacts};
+use metadata_contract::books::{BOOKS_ROUTE, BookEnrichment, BookEnrichmentFailure, BookEnrichmentRequest, BookEnrichmentResponse, BookEnrichmentStatus, BookFacts, transport};
 use reqwest::Url;
 use reqwest::blocking::Client;
 use rusqlite::Connection;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use subject_projection::{UNIFIED_SYSTEM_ID, installed, unified_concept_id};
 
@@ -291,7 +291,7 @@ fn store_book_with_cover_policy(
     }
     let inspected = {
         let _timing = timing::measure("epub_inspect", file_name);
-        book_inspection::inspect_book_reader_with_hash(Path::new(file_name), BookFormat::Epub, Cursor::new(bytes.to_vec()), Some(content_hash.into())).map_err(|e| IngestError::InvalidBook(e.to_string()))?
+        book_inspection::inspect_book_reader_with_hash(Path::new(file_name), BookFormat::Epub, Cursor::new(bytes.to_vec()), Some(BookId::from_initial_content(content_hash))).map_err(|e| IngestError::InvalidBook(e.to_string()))?
     };
     let mut record = inspected.metadata;
     if let Some(metadata) = metadata {
@@ -366,14 +366,23 @@ fn metadata_url() -> Result<Url, String> {
 /// found the book: only then do the record's authors carry its identities.
 fn enrich(http: &Client, record: BookRecord, file_name: &str, needs_cover: bool) -> Result<(BookRecord, Option<String>, bool), String> {
     let _timing = timing::measure("metadata_enrich", file_name);
-    // The file's own description always wins, so the server needs none.
-    let mut facts = record.clone();
-    facts.description.clear();
+    // Keep the file's description local; request one only when it is missing.
+    let needs_description = record.description.trim().is_empty();
     let readings = book_inspection::title_readings(&record, &[file_name.to_owned()]);
-    let body = serde_json::to_vec(&BookEnrichmentRequest { books: vec![BookFacts { key: String::new(), record: facts, audiobook: false, needs_cover, readings, recording: None }] }).map_err(|e| e.to_string())?;
-    let url = metadata_url()?.join("v3/books").map_err(|e| e.to_string())?;
-    let response = http.post(url.clone()).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send().and_then(|r| r.error_for_status()).map_err(|error| IngestError::Fetch { url: url.clone(), error })?;
-    let response: BookEnrichmentResponse = serde_json::from_slice(&response.bytes().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let request = BookEnrichmentRequest { books: vec![BookFacts { key: String::new(), record: record.metadata.clone(), needs_description, audiobook: false, needs_cover, readings, recording: None }] };
+    let body = transport::encode(&request).map_err(|error| error.to_string())?;
+    if body.len() > metadata_contract::books::MAX_BOOKS_REQUEST_BYTES {
+        return Err("book request exceeds size limit".into());
+    }
+    let url = metadata_url()?.join(BOOKS_ROUTE.trim_start_matches('/')).map_err(|e| e.to_string())?;
+    let response = http.post(url.clone()).header(reqwest::header::CONTENT_TYPE, transport::MEDIA_TYPE).body(body).send().and_then(|r| r.error_for_status()).map_err(|error| IngestError::Fetch { url: url.clone(), error })?;
+    let media_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default();
+    if !transport::is_current_media_type(media_type) {
+        return Err("unsupported metadata response format".into());
+    }
+    let mut bytes = Vec::new();
+    response.take(metadata_contract::MAX_RESPONSE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    let response: BookEnrichmentResponse = transport::decode(&bytes, metadata_contract::MAX_RESPONSE_BYTES).map_err(|error| error.to_string())?;
     let answer = response.results.into_iter().next().ok_or("the metadata server omitted the book")?;
     enrichment_result(record, file_name, answer)
 }
@@ -387,7 +396,7 @@ fn enrichment_result(record: BookRecord, file_name: &str, answer: BookEnrichment
         (BookEnrichmentStatus::Failed, _) => Err(answer.detail),
         (BookEnrichmentStatus::Found, Some(mut found)) => {
             manifest::SourceMetadata::from_record(&record).retain_evidence(&mut found);
-            if !record.description.is_empty() {
+            if !record.description.trim().is_empty() {
                 found.description = record.description;
             }
             Ok((found, answer.cover.map(|cover| cover.id), true))
@@ -440,14 +449,20 @@ mod enrichment_tests {
                 header.push(byte[0]);
             }
             let header = String::from_utf8(header).unwrap();
-            assert!(header.starts_with("POST /v3/books"));
+            assert!(header.starts_with("POST /v4/books"));
             let length = header.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("content-length")).map(|(_, size)| size.trim().parse::<usize>().unwrap())).unwrap();
             let mut body = vec![0; length];
             stream.read_exact(&mut body).unwrap();
-            let request: BookEnrichmentRequest = serde_json::from_slice(&body).unwrap();
+            let request: BookEnrichmentRequest = transport::decode(&body, metadata_contract::books::MAX_BOOKS_REQUEST_BYTES).unwrap();
             assert!(!request.books[0].needs_cover);
-            let response = serde_json::to_vec(&serde_json::json!({"policy":"books_v5","results":[{"key":"","status":"found","record":request.books[0].record,"cover":{"id":"unwanted-cover"}}]})).unwrap();
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
+            let response = transport::encode(
+                &serde_json::from_value::<BookEnrichmentResponse>(
+                    serde_json::json!({"policy":"books_v5","results":[{"key":"","status":"found","record":BookRecord { metadata: request.books[0].record.clone(), description: String::new() },"cover":{"id":"unwanted-cover"},"detail":""}]}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", transport::MEDIA_TYPE, response.len()).unwrap();
             stream.write_all(&response).unwrap();
         });
         let http = http_response::blocking_client_builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
@@ -489,7 +504,7 @@ mod enrichment_tests {
         let mut found = BookRecord { metadata: BookDetails::default(), description: String::new() };
         found.title = "Enriched title".into();
         found.book.identifiers.push(Identifier::new("9780821338278", Scheme::Isbn, Scope::Edition).unwrap());
-        let answer: BookEnrichment = serde_json::from_value(serde_json::json!({"key":"", "status":"found", "record":found})).unwrap();
+        let answer: BookEnrichment = serde_json::from_value(serde_json::json!({"key":"", "status":"found", "record":found, "detail":""})).unwrap();
         let (enriched, _, matched) = enrichment_result(record.clone(), "book.epub", answer).unwrap();
         assert!(matched);
         assert_eq!(enriched.title, "Enriched title");
@@ -528,10 +543,10 @@ mod enrichment_tests {
             let cover_dir = dir.path().to_owned();
             let serving = spawn(move || {
                 let paths = match scenario {
-                    "source" => vec!["GET /source.jpg", "POST /v3/books"],
-                    "broken_source" => vec!["GET /source.jpg", "POST /v3/books", "GET /v3/covers/fallback"],
-                    "missing" => vec!["POST /v3/books", "GET /v3/covers/fallback"],
-                    _ => vec!["POST /v3/books"],
+                    "source" => vec!["GET /source.jpg", "POST /v4/books"],
+                    "broken_source" => vec!["GET /source.jpg", "POST /v4/books", "GET /v3/covers/fallback"],
+                    "missing" => vec!["POST /v4/books", "GET /v3/covers/fallback"],
+                    _ => vec!["POST /v4/books"],
                 };
                 for path in paths {
                     let (mut stream, _) = server.accept().unwrap();
@@ -548,22 +563,22 @@ mod enrichment_tests {
                         let length = header.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("content-length")).map(|(_, size)| size.trim().parse::<usize>().unwrap())).unwrap();
                         let mut body = vec![0; length];
                         stream.read_exact(&mut body).unwrap();
-                        let request: BookEnrichmentRequest = serde_json::from_slice(&body).unwrap();
+                        let request: BookEnrichmentRequest = transport::decode(&body, metadata_contract::books::MAX_BOOKS_REQUEST_BYTES).unwrap();
                         let needs_cover = matches!(scenario, "missing" | "broken_source");
                         assert_eq!(request.books[0].needs_cover, needs_cover, "{scenario}");
                         assert_eq!(CoverAssets::new(&cover_dir, &key).exists(), !needs_cover, "{scenario}: local art must exist before enrichment");
                         let response = if needs_cover {
-                            serde_json::json!({"policy":"books_v5","results":[{"key":"","status":"found","record":request.books[0].record,"cover":{"id":"fallback"}}]})
+                            serde_json::json!({"policy":"books_v5","results":[{"key":"","status":"found","record":BookRecord { metadata: request.books[0].record.clone(), description: String::new() },"cover":{"id":"fallback"},"detail":""}]})
                         } else {
-                            serde_json::json!({"policy":"books_v5","results":[{"key":"","status":"no_match","record":null}]})
+                            serde_json::json!({"policy":"books_v5","results":[{"key":"","status":"no_match","record":null,"detail":""}]})
                         };
-                        ("200 OK", serde_json::to_vec(&response).unwrap())
+                        ("200 OK", transport::encode(&serde_json::from_value::<BookEnrichmentResponse>(response).unwrap()).unwrap())
                     } else if path == "GET /source.jpg" && scenario == "broken_source" {
                         ("404 Not Found", Vec::new())
                     } else {
                         ("200 OK", jpeg.clone())
                     };
-                    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", transport::MEDIA_TYPE, response.len()).unwrap();
                     stream.write_all(&response).unwrap();
                 }
             });

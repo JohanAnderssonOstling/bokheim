@@ -12,10 +12,6 @@ random-ids = ["uuid/v4"]
 workspace = true
 
 [dependencies]
-ui-text = { path = "../../apps/ui-text" }
-prost = "0.14.4"
-protobuf-wire = { path = "../protobuf-wire" }
-wire = { path = "../wire" }
 content-address = { path = "../content-address" }
 language-tags = "0.3.2"
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +20,7 @@ unicode-normalization.workspace = true
 uuid = { version = "1", features = ["v5", "serde"] }
 
 [dev-dependencies]
+wire = { path = "../wire" }
 serde_json = "1"
 
 [build-dependencies]

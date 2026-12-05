@@ -1,69 +1,9 @@
-use serde::Serialize;
 use std::time::Instant;
-use sync_common::transport::{self, WireError};
+use sync_common::transport;
 use sync_common::{
     BookId, ConflictRank, LibraryId, LibraryRevision, MutationRejection, MutationRejectionReason, OpaquePublication, OpaqueStateEntry, PullStateResponse, PushMutationsResponse, ReplicaId, ReplicaSeq, StateAddress, StateDelivery,
     SyncCursor, SyncExchangeRequest, SyncExchangeResponse, VersionKey, Versioned,
 };
-
-// Mirror the old serialization contract without the serde_bytes adapter. This
-// checks historical bytes directly, independently of the optimized serializer.
-#[derive(Serialize)]
-struct LegacyEntry<'a> {
-    address: &'a StateAddress,
-    book: Option<BookId>,
-    bytes: &'a [u8],
-}
-
-impl<'a> From<&'a OpaqueStateEntry> for LegacyEntry<'a> {
-    fn from(entry: &'a OpaqueStateEntry) -> Self {
-        Self { address: &entry.address, book: entry.book, bytes: &entry.bytes }
-    }
-}
-
-#[derive(Serialize)]
-struct LegacyVersion<'a> {
-    value: LegacyEntry<'a>,
-    version: &'a VersionKey,
-}
-
-impl<'a> From<&'a Versioned<OpaqueStateEntry>> for LegacyVersion<'a> {
-    fn from(state: &'a Versioned<OpaqueStateEntry>) -> Self {
-        Self { value: (&state.value).into(), version: &state.version }
-    }
-}
-
-#[derive(Serialize)]
-struct LegacyDelivery<'a> {
-    state: LegacyVersion<'a>,
-    revision: LibraryRevision,
-}
-
-#[derive(Serialize)]
-struct LegacyPull<'a> {
-    mutations: Vec<LegacyDelivery<'a>>,
-    next_cursor: SyncCursor,
-    has_more: bool,
-}
-
-#[derive(Serialize)]
-struct LegacyResponse<'a> {
-    push: &'a PushMutationsResponse,
-    pull: LegacyPull<'a>,
-}
-
-impl<'a> From<&'a SyncExchangeResponse> for LegacyResponse<'a> {
-    fn from(response: &'a SyncExchangeResponse) -> Self {
-        Self {
-            push: &response.push,
-            pull: LegacyPull {
-                mutations: response.pull.mutations.iter().map(|delivery| LegacyDelivery { state: (&delivery.state).into(), revision: delivery.revision }).collect(),
-                next_cursor: response.pull.next_cursor,
-                has_more: response.pull.has_more,
-            },
-        }
-    }
-}
 
 fn response(cells: usize, payload_bytes: usize) -> SyncExchangeResponse {
     let replica = ReplicaId::from_u128(1);
@@ -99,32 +39,6 @@ fn assert_response(decoded: SyncExchangeResponse, expected: &SyncExchangeRespons
 }
 
 #[test]
-fn sync_response_compacts_bookkeeping() {
-    for payload in [0, 256, 128 * 1024] {
-        let expected = response(4, payload);
-        let legacy = transport::encode(&LegacyResponse::from(&expected)).unwrap();
-        let compact = transport::encode(&expected).unwrap();
-        assert_eq!(transport::encoded_len(&expected).unwrap(), compact.len());
-        assert!(compact.len() < legacy.len());
-        assert_response(transport::decode(&compact, transport::MAX_DECODED_RESPONSE_BYTES).unwrap(), &expected);
-        assert_response(transport::decode_byte_fields(&legacy, transport::MAX_DECODED_RESPONSE_BYTES).unwrap(), &expected);
-    }
-}
-
-#[test]
-fn opaque_entries_keep_persisted_storage_and_json_layouts() {
-    let expected = response(4, 256);
-    for delivery in expected.pull.mutations {
-        let entry = delivery.state.value;
-        let legacy = LegacyEntry::from(&entry);
-        let persisted = sync_common::wire::encode(&legacy).unwrap();
-        assert_eq!(sync_common::wire::encode(&entry).unwrap(), persisted);
-        assert_eq!(sync_common::wire::decode::<OpaqueStateEntry>(&persisted, 4096).unwrap(), entry);
-        assert_eq!(serde_json::to_value(&entry).unwrap(), serde_json::to_value(&legacy).unwrap());
-    }
-}
-
-#[test]
 fn exchange_request_compact_reader_preserves_publication_metadata() {
     let expected = response(4, 256);
     let request = SyncExchangeRequest {
@@ -135,7 +49,7 @@ fn exchange_request_compact_reader_preserves_publication_metadata() {
     };
     let bytes = transport::encode(&request).unwrap();
     assert_eq!(transport::encoded_len(&request).unwrap(), bytes.len());
-    let decoded: SyncExchangeRequest = transport::decode_byte_fields(&bytes, transport::MAX_DECODED_REQUEST_BYTES).unwrap();
+    let decoded: SyncExchangeRequest = transport::decode(&bytes, transport::MAX_DECODED_REQUEST_BYTES).unwrap();
     assert_eq!(decoded.library_id, request.library_id);
     assert_eq!(decoded.replica_id, request.replica_id);
     assert_eq!(decoded.cursor, request.cursor);
@@ -146,9 +60,9 @@ fn exchange_request_compact_reader_preserves_publication_metadata() {
 fn compact_exchange_reads_empty_pull_push_and_request_lists() {
     let expected = SyncExchangeResponse { push: PushMutationsResponse { rejected: Vec::new() }, pull: PullStateResponse { mutations: Vec::new(), next_cursor: SyncCursor::default(), has_more: false } };
     let bytes = transport::encode(&expected).unwrap();
-    assert_response(transport::decode_byte_fields(&bytes, transport::MAX_DECODED_RESPONSE_BYTES).unwrap(), &expected);
+    assert_response(transport::decode(&bytes, transport::MAX_DECODED_RESPONSE_BYTES).unwrap(), &expected);
     let request = SyncExchangeRequest { library_id: LibraryId::from_u128(3), replica_id: ReplicaId::from_u128(1), cursor: SyncCursor::default(), mutations: Vec::new() };
-    let decoded: SyncExchangeRequest = transport::decode_byte_fields(&transport::encode(&request).unwrap(), transport::MAX_DECODED_REQUEST_BYTES).unwrap();
+    let decoded: SyncExchangeRequest = transport::decode(&transport::encode(&request).unwrap(), transport::MAX_DECODED_REQUEST_BYTES).unwrap();
     assert!(decoded.mutations.is_empty());
 }
 
@@ -159,54 +73,61 @@ fn counted_push_sizes_keep_exact_batch_limits_and_oversized_handling() {
         let state = response(1, payload).pull.mutations.remove(0).state;
         OpaquePublication { publisher_seq: ReplicaSeq::new(sequence).unwrap(), state }
     };
-    let mut exact = make_publication(1, MAX_PUSH_BATCH_BYTES);
-    exact.state.value.bytes.truncate(exact.state.value.address.payload_byte_limit());
-    assert_eq!(exact.state.value.delivery_byte_budget(), sync_common::MAX_PULL_BATCH_BYTES);
+    let exact = make_publication(1, MAX_PUSH_BATCH_BYTES);
+    assert!(exact.state.value.delivery_byte_budget() > sync_common::MAX_PULL_BATCH_BYTES);
     assert_eq!(sync_common::http::encoded_len(&exact).unwrap(), sync_common::http::encode(&exact).unwrap().len());
     let mut oversized = exact.clone();
     oversized.publisher_seq = ReplicaSeq::new(2).unwrap();
-    oversized.state.value.bytes.push(1);
-    assert_eq!(oversized.state.value.delivery_byte_budget(), sync_common::MAX_PULL_BATCH_BYTES + 1);
+    oversized.state.value.bytes.resize(transport::MAX_DECODED_REQUEST_BYTES, 0);
+    assert!(oversized.state.value.delivery_byte_budget() > transport::MAX_DECODED_REQUEST_BYTES);
     let small = make_publication(3, 2048);
-    let mut batches = PushBatcher::new(vec![exact.clone(), oversized, small.clone()]).unwrap();
-    assert_eq!(batches.untransmittable(), &[ReplicaSeq::new(2).unwrap()]);
+    let mut batches = PushBatcher::default();
+    for publication in [exact.clone(), oversized, small.clone()] {
+        batches.push(publication).unwrap();
+    }
+    assert_eq!(batches.take_untransmittable(), vec![ReplicaSeq::new(2).unwrap()]);
     assert_eq!(batches.next_batch(), vec![exact]);
     assert_eq!(batches.next_batch(), vec![small]);
-    assert!(batches.is_empty());
+    assert!(batches.next_batch().is_empty());
     assert!(!batches.has_batch());
 }
 
 #[test]
-fn incremental_batch_budget_recovers_after_deferrals_and_oversized_values() {
+fn deferred_books_stay_out_of_later_pushes() {
     use sync_common::{MAX_PUSH_BATCH_BYTES, PushBatcher};
     let state = response(1, MAX_PUSH_BATCH_BYTES).pull.mutations.remove(0).state;
-    let mut exact = OpaquePublication { publisher_seq: ReplicaSeq::new(1).unwrap(), state };
-    exact.state.value.bytes.truncate(exact.state.value.address.payload_byte_limit());
+    let exact = OpaquePublication { publisher_seq: ReplicaSeq::new(1).unwrap(), state };
     let book = exact.state.value.book.unwrap();
     let mut batcher = PushBatcher::default();
     batcher.push(exact.clone()).unwrap();
-    assert!(!batcher.has_batch());
+    assert!(batcher.has_batch());
     batcher.defer_book_fields(&[book]);
     assert!(!batcher.has_batch());
-    assert!(batcher.is_empty());
+    assert!(batcher.next_batch().is_empty());
     let mut oversized = exact.clone();
-    oversized.state.value.bytes.push(1);
+    oversized.state.value.bytes.resize(transport::MAX_DECODED_REQUEST_BYTES, 0);
     batcher.push(oversized).unwrap();
-    assert_eq!(batcher.take_untransmittable(), vec![exact.publisher_seq]);
     assert!(batcher.take_untransmittable().is_empty());
     batcher.push(exact.clone()).unwrap();
-    assert_eq!(batcher.next_batch(), vec![exact]);
+    assert!(batcher.next_batch().is_empty());
     assert!(!batcher.has_batch());
 }
 
 #[test]
-fn incremental_batching_preserves_eager_batch_boundaries() {
+fn incremental_batching_preserves_preloaded_batch_boundaries() {
     use sync_common::PushBatcher;
     let publications: Vec<_> = response(40, 128 * 1024).pull.mutations.into_iter().map(|delivery| OpaquePublication { publisher_seq: delivery.state.version.replica_seq, state: delivery.state }).collect();
-    let mut eager = PushBatcher::new(publications.clone()).unwrap();
+    let mut preloaded = PushBatcher::default();
+    for publication in publications.clone() {
+        preloaded.push(publication).unwrap();
+    }
     let mut expected = Vec::new();
-    while !eager.is_empty() {
-        expected.push(eager.next_batch());
+    loop {
+        let batch = preloaded.next_batch();
+        if batch.is_empty() {
+            break;
+        }
+        expected.push(batch);
     }
     let mut incremental = PushBatcher::default();
     let mut actual = Vec::new();
@@ -216,68 +137,29 @@ fn incremental_batching_preserves_eager_batch_boundaries() {
             actual.push(incremental.next_batch());
         }
     }
-    while !incremental.is_empty() {
-        actual.push(incremental.next_batch());
+    loop {
+        let batch = incremental.next_batch();
+        if batch.is_empty() {
+            break;
+        }
+        actual.push(batch);
     }
     assert_eq!(actual, expected);
 }
 
 #[test]
-fn deferred_books_preserve_other_publications_and_iterator_errors_stop_preparation() {
+fn deferred_books_preserve_other_publications() {
     let publications: Vec<_> = response(40, 16).pull.mutations.into_iter().map(|delivery| OpaquePublication { publisher_seq: delivery.state.version.replica_seq, state: delivery.state }).collect();
     for count in [0, 1, 15, 16, 32] {
         let books: Vec<_> = (0..count).map(|index| BookId::from_bytes([index as u8; 32])).collect();
         let expected: Vec<_> = publications.iter().filter(|publication| !publication.state.value.book.is_some_and(|book| books.contains(&book))).cloned().collect();
-        let mut batcher = sync_common::PushBatcher::try_from_publications(publications.clone().into_iter().map(Ok)).unwrap();
+        let mut batcher = sync_common::PushBatcher::default();
+        for publication in publications.clone() {
+            batcher.push(publication).unwrap();
+        }
         batcher.defer_book_fields(&books);
         assert_eq!(batcher.next_batch(), expected);
-        assert!(batcher.is_empty());
-    }
-    let mut consumed = 0;
-    let stream = publications.into_iter().enumerate().map(|(index, publication)| {
-        consumed += 1;
-        if index == 1 { Err(WireError::InvalidHeader) } else { Ok(publication) }
-    });
-    assert!(matches!(sync_common::PushBatcher::try_from_publications(stream), Err(WireError::InvalidHeader)));
-    assert_eq!(consumed, 2);
-}
-
-/// Compare identical pages in separate processes so peak memory is meaningful.
-/// SYNC_CODEC_BENCH_MODE selects legacy or compact; ten warmed samples per case.
-#[test]
-#[ignore = "release benchmark; set SYNC_CODEC_BENCH_MODE=legacy or compact"]
-fn sync_byte_codec_performance() {
-    let mode = std::env::var("SYNC_CODEC_BENCH_MODE").unwrap();
-    assert!(mode == "legacy" || mode == "compact");
-    for (name, cells, payload) in [("small", 1000, 128), ("large", 96, 128 * 1024)] {
-        let response = response(cells, payload);
-        let legacy = LegacyResponse::from(&response);
-        let encode = || if mode == "legacy" { transport::encode(&legacy) } else { transport::encode(&response) };
-        let decode = |bytes: &[u8]| -> Result<SyncExchangeResponse, WireError> {
-            if mode == "legacy" { transport::decode(bytes, transport::MAX_DECODED_RESPONSE_BYTES) } else { transport::decode_byte_fields(bytes, transport::MAX_DECODED_RESPONSE_BYTES) }
-        };
-        assert_response(decode(&encode().unwrap()).unwrap(), &response);
-        let mut encodes = Vec::new();
-        let mut decodes = Vec::new();
-        let mut body_bytes = 0;
-        for _ in 0..10 {
-            let started = Instant::now();
-            let bytes = encode().unwrap();
-            encodes.push(started.elapsed().as_secs_f64() * 1000.0);
-            body_bytes = bytes.len();
-            let started = Instant::now();
-            let received = decode(&bytes).unwrap();
-            decodes.push(started.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(received.pull.mutations.len(), cells);
-        }
-        encodes.sort_by(f64::total_cmp);
-        decodes.sort_by(f64::total_cmp);
-        println!("CODEC mode={mode} case={name} cells={cells} body_bytes={body_bytes} median_encode_ms={:.3} median_decode_ms={:.3}", encodes[5], decodes[5]);
-    }
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        if let Some(line) = status.lines().find(|line| line.starts_with("VmHWM:")) {
-            println!("CODEC {line}");
-        }
+        assert!(batcher.next_batch().is_empty());
     }
 }
 
@@ -290,12 +172,19 @@ fn sync_push_batch_performance() {
         for _ in 0..11 {
             let input = publications.clone();
             let started = Instant::now();
-            let mut batcher = sync_common::PushBatcher::new(input).unwrap();
+            let mut batcher = sync_common::PushBatcher::default();
+            for publication in input {
+                batcher.push(publication).unwrap();
+            }
             samples.push(started.elapsed().as_secs_f64() * 1000.0);
-            assert!(batcher.untransmittable().is_empty());
+            assert!(batcher.take_untransmittable().is_empty());
             let mut count = 0;
-            while !batcher.is_empty() {
-                count += batcher.next_batch().len();
+            loop {
+                let batch = batcher.next_batch();
+                if batch.is_empty() {
+                    break;
+                }
+                count += batch.len();
             }
             assert_eq!(count, cells);
         }
@@ -315,12 +204,19 @@ fn sync_outbox_queue_performance() {
             let mut samples = Vec::new();
             let mut drained = 0;
             for _ in 0..7 {
-                let mut batcher = sync_common::PushBatcher::new(publications.clone()).unwrap();
+                let mut batcher = sync_common::PushBatcher::default();
+                for publication in publications.clone() {
+                    batcher.push(publication).unwrap();
+                }
                 drained = 0;
                 let started = Instant::now();
                 batcher.defer_book_fields(&books);
-                while !batcher.is_empty() {
-                    drained += batcher.next_batch().len();
+                loop {
+                    let batch = batcher.next_batch();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    drained += batch.len();
                     batcher.defer_book_fields(&[]);
                 }
                 samples.push(started.elapsed().as_secs_f64() * 1000.0);

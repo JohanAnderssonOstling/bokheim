@@ -6,22 +6,20 @@
 
 pub mod assets {
     use crate::BookId;
-    use serde::{Deserialize, Serialize};
     use std::collections::HashSet;
-    use std::fmt;
+    use std::{fmt, io};
 
     /// Ephemeral read capability, never part of saved playback state.
-    #[derive(Clone, Serialize, Deserialize)]
+    #[derive(Clone)]
     pub struct PlaybackGrant {
         pub path: String,
         pub expires_in_seconds: u32,
-        #[serde(rename = "content_hash")]
         pub book_id: BookId,
         pub length: u64,
     }
     impl fmt::Debug for PlaybackGrant {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("PlaybackGrant").field("expires_in_seconds", &self.expires_in_seconds).field("content_hash", &self.book_id).finish_non_exhaustive()
+            f.debug_struct("PlaybackGrant").field("expires_in_seconds", &self.expires_in_seconds).field("book_id", &self.book_id).finish_non_exhaustive()
         }
     }
 
@@ -31,41 +29,28 @@ pub mod assets {
     pub const MAX_THUMBNAIL_BATCH_BYTES: usize = 2 * MAX_THUMBNAIL_BATCH_ENTRIES * crate::MAX_THUMBNAIL_BYTES as usize;
     pub const MAX_THUMBNAIL_BATCH_DOWNLOAD_BYTES: usize = MAX_THUMBNAIL_BATCH_BYTES + 1024 * 1024;
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct ThumbnailPresenceRequest {
-        #[serde(rename = "content_hashes")]
         pub book_ids: Vec<BookId>,
     }
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct ThumbnailPresenceResponse {
         pub present: Vec<BookId>,
-        #[serde(default)]
-        pub revisions: Vec<ThumbnailRevision>,
     }
 
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    pub struct ThumbnailRevision {
-        #[serde(rename = "content_hash")]
-        pub book_id: BookId,
-        pub revision: BookId,
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct BlobManifestEntry {
-        #[serde(rename = "content_hash")]
         pub book_id: BookId,
         pub size_bytes: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub byte_checksum: Option<content_address::ContentHash>,
     }
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct BlobManifestRequest {
         pub blobs: Vec<BlobManifestEntry>,
     }
 
-    #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    #[serde(rename_all = "snake_case")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BlobManifestRejectionReason {
         InvalidSize,
         SizeMismatch,
@@ -73,9 +58,8 @@ pub mod assets {
         UploadInProgress,
     }
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct RejectedBlobManifestEntry {
-        #[serde(rename = "content_hash")]
         pub book_id: BookId,
         pub reason: BlobManifestRejectionReason,
     }
@@ -83,130 +67,58 @@ pub mod assets {
     /// Every requested book identity appears once across these three collections.
     /// `upload` means the bytes still require the ordinary quota-checked upload
     /// admission path, even when another account stores the same blob.
-    #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, Default, PartialEq, Eq)]
     pub struct BlobManifestResponse {
         pub owned: Vec<BookId>,
         pub upload: Vec<BookId>,
         pub rejected: Vec<RejectedBlobManifestEntry>,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum BlobManifestValidationError {
-        DuplicateRequestHash,
-        UnknownOrRepeatedResponseHash,
-        OmittedResponseHash,
+    fn invalid_manifest(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, message)
     }
-
-    impl fmt::Display for BlobManifestValidationError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str(match self {
-                Self::DuplicateRequestHash => "blob manifest contains duplicate hashes",
-                Self::UnknownOrRepeatedResponseHash => "blob manifest response contains an unknown or repeated hash",
-                Self::OmittedResponseHash => "blob manifest response omitted a requested hash",
-            })
-        }
-    }
-
-    impl std::error::Error for BlobManifestValidationError {}
 
     /// Ensures every requested blob is classified exactly once by the server.
-    pub fn validate_blob_manifest_response(request: &BlobManifestRequest, response: &BlobManifestResponse) -> Result<(), BlobManifestValidationError> {
+    pub fn validate_blob_manifest_response(request: &BlobManifestRequest, response: &BlobManifestResponse) -> io::Result<()> {
         let requested: HashSet<_> = request.blobs.iter().map(|blob| blob.book_id).collect();
         if requested.len() != request.blobs.len() {
-            return Err(BlobManifestValidationError::DuplicateRequestHash);
+            return Err(invalid_manifest("blob manifest contains duplicate hashes"));
         }
         let classified = response.owned.iter().chain(&response.upload).chain(response.rejected.iter().map(|entry| &entry.book_id));
         let mut unique = HashSet::with_capacity(requested.len());
         for hash in classified {
             if !requested.contains(hash) || !unique.insert(*hash) {
-                return Err(BlobManifestValidationError::UnknownOrRepeatedResponseHash);
+                return Err(invalid_manifest("blob manifest response contains an unknown or repeated hash"));
             }
         }
         if unique != requested {
-            return Err(BlobManifestValidationError::OmittedResponseHash);
+            return Err(invalid_manifest("blob manifest response omitted a requested hash"));
         }
         Ok(())
     }
 
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ThumbnailBatchEntry {
-        #[serde(rename = "content_hash")]
         pub book_id: BookId,
         pub bytes: Vec<u8>,
         pub browse_bytes: Vec<u8>,
     }
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct ThumbnailBatchUploadRequest {
         pub thumbnails: Vec<ThumbnailBatchEntry>,
     }
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct ThumbnailBatchDownloadRequest {
-        #[serde(rename = "content_hashes")]
         pub book_ids: Vec<BookId>,
     }
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct ThumbnailBatchDownloadResponse {
         pub thumbnails: Vec<ThumbnailBatchDownloadEntry>,
         pub missing: Vec<BookId>,
     }
 
     pub type ThumbnailBatchDownloadEntry = ThumbnailBatchEntry;
-}
-
-pub mod libraries {
-    use crate::LibraryId;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    pub struct LibrarySummary {
-        pub library_id: LibraryId,
-        pub library_name: String,
-        #[serde(default)]
-        pub storage: crate::storage::LibraryStorage,
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    pub struct LibraryNameRequest {
-        pub library_id: LibraryId,
-        pub library_name: String,
-        #[serde(default)]
-        pub storage: crate::storage::LibraryStorage,
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    pub struct CloudStorageChange {
-        pub change_id: uuid::Uuid,
-        pub enabled: bool,
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    pub struct LibraryCloudStorage {
-        pub library_id: LibraryId,
-        pub enabled: bool,
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    pub struct DeleteLibraryResponse {
-        pub library_id: LibraryId,
-    }
-}
-
-pub mod notifications {
-    use crate::LibraryId;
-    use serde::{Deserialize, Serialize};
-
-    /// Best-effort wakeups carried by the authenticated WebSocket. Durable
-    /// state and cursors remain in the ordinary synchronization protocol.
-    /// Empty binary frames are heartbeats; clients echo them without reconciling.
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    #[serde(rename_all = "snake_case")]
-    pub enum NotificationMessage {
-        Hello { heartbeat_seconds: u64, timeout_seconds: u64 },
-        LibraryChanged { library_id: LibraryId },
-        LibrariesChanged,
-        Reconcile,
-    }
 }

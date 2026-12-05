@@ -1,3 +1,4 @@
+use operation_failure::Classified;
 use ui_text::text;
 
 use app::{Failure, LibraryFolderError, LibraryFolderStep};
@@ -36,14 +37,10 @@ fn folder_recovery(failure: &LibraryFolderError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app::BackendError;
+    use library_management::ManagementError;
 
     fn failure(name: &str, step: LibraryFolderStep, cause: Option<Failure>) -> LibraryFolderError {
-        LibraryFolderError {
-            folder_name: Some(name.into()),
-            step,
-            error: cause.map(|cause| BackendError::classified(cause, "private diagnostic /home/reader/library.db")).unwrap_or_else(|| BackendError::message("private diagnostic: SQL syntax error")),
-        }
+        LibraryFolderError { folder_name: Some(name.into()), step, error: cause.map(|cause| ManagementError::from(std::io::Error::other(cause))).unwrap_or_else(|| ManagementError::from("private diagnostic: SQL syntax error")).into() }
     }
 
     #[test]

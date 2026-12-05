@@ -5,16 +5,19 @@ edition = "2024"
 publish = false
 
 [dependencies]
-client-protocol = { path = "../../../client-protocol" }
+content-address = { path = "../../../../shared/content-address" }
+protobuf-wire = { path = "../../../../shared/protobuf-wire" }
+thiserror = "2"
 account-client = { path = "../../../account-client" }
 async-channel = "2"
+futures-util = "0.3"
 client-platform-runtime = { path = "../../../platforms/runtime" }
 library-model = { path = "../../../library-model", default-features = false }
-sync-common = { path = "../../../../shared/sync-common", default-features = false }
-sync-transport = { path = "../sync-transport" }
+log = "0.4"
 tokio = { version = "1", features = ["sync", "macros"] }
 uuid = "1"
-web-time = "1"
 
 [dev-dependencies]
+library-registry = { path = "../../../library-management/crates/registry" }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

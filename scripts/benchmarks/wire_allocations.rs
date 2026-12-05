@@ -1,15 +1,14 @@
-//! Standalone allocation profiler for retained legacy and current wire paths.
+//! Standalone allocation profiler for current typed wire paths.
 //! Fixtures/warmup are outside each measurement. Counters include alloc/realloc
 //! calls and requested bytes, excluding allocator metadata and input ownership.
 //! Epoch tags keep pre-existing fixture deallocations out of peak-live accounting.
 //! Run through wire_allocations.py; this is not a unit-test harness.
-use book_model::{BookFormat, BookRecord, BookTocDocument, BookTocEntry, ReadingPosition};
+use book_model::{BookFormat, BookRecord, BookTocDocument, BookTocEntry, PdfPageSize, PdfReaderMetadata, BookLocation};
 use library_replica::{storage, BookAddition, BookFacts, EnrichmentResult, LibraryStateEntry, ReadingPositionState};
-use pdf_view_common::{PdfReaderMetadata, PdfStoredPage};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use sync_common::{http, transport, BookId, OpaquePublication, ReplicaId, ReplicaSeq};
+use sync_common::{http, BookId, OpaquePublication, ReplicaId, ReplicaSeq};
 
 static EPOCH: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -98,7 +97,7 @@ fn run<R>(fixture: &str, operation: &str, mut f: impl FnMut() -> R) {
 }
 fn main() {
     let id = BookId::from_bytes([7; 32]);
-    let position = LibraryStateEntry::ReadingPosition { book_id: id, value: ReadingPositionState { location: ReadingPosition::pdf_page(25), progress: 25.0 } };
+    let position = LibraryStateEntry::ReadingPosition { book_id: id, value: ReadingPositionState { location: BookLocation::Page(25), progress: book_model::ReadProgress::new(25.0).unwrap() } };
     let addition = LibraryStateEntry::BookAdd {
         book_id: id,
         value: BookAddition {
@@ -114,7 +113,7 @@ fn main() {
         book_id: id,
         checksum: "00".repeat(32).parse().unwrap(),
         size_bytes: Some(1_000_000),
-        pdf: Some(PdfReaderMetadata { version: 1, book_id: id.to_hex(), pages: vec![PdfStoredPage { width: 612.0, height: 792.0, rotation: 0 }; 10_000], annotations: vec![] }),
+        pdf: Some(PdfReaderMetadata { version: 2, book_id: id, pages: vec![PdfPageSize { width_points: 612.0, height_points: 792.0 }; 10_000] }),
     };
     let mut pdf_mixed = pdf.clone();
     if let LibraryStateEntry::BookContent { pdf: Some(metadata), .. } = &mut pdf_mixed {
@@ -127,23 +126,10 @@ fn main() {
     println!("fixture,operation,alloc_calls,allocated_bytes,peak_live_bytes");
     for (name, state) in [("position", position), ("book_toc2500", addition), ("pdf_uniform10000", pdf), ("pdf_mixed10000", pdf_mixed)] {
         let typed = storage::encode(&state).unwrap();
-        let legacy = transport::encode_versioned(&state, 33).unwrap();
         assert_eq!(storage::decode(&typed).unwrap(), state);
-        assert_eq!(transport::decode_versioned::<LibraryStateEntry>(&legacy, 4 * 1024 * 1024, 33).unwrap(), state);
-        eprintln!("{name}: typed_wire_bytes={}, legacy_wire_bytes={}", typed.len(), legacy.len());
         run(name, "state_encode_typed", || storage::encode(black_box(&state)).unwrap());
-        run(name, "state_encode_legacy", || {
-            state.validate().unwrap();
-            transport::encode_versioned(black_box(&state), 33).unwrap()
-        });
         run(name, "state_decode_typed", || storage::decode(black_box(&typed)).unwrap());
-        run(name, "state_decode_legacy", || {
-            let v: LibraryStateEntry = transport::decode_versioned(black_box(&legacy), 4 * 1024 * 1024, 33).unwrap();
-            v.validate().unwrap();
-            v
-        });
         let publication = state.clone().publication(ReplicaId::from_u128(1), 1, ReplicaSeq::new(1).unwrap());
-        run(name, "push_prepare_legacy", || transport::representation::<_, OpaquePublication>(black_box(&publication)).unwrap());
         // Prepare ownership outside the measured interval.
         let mut measurements = Vec::new();
         for _ in 0..8 {
@@ -158,12 +144,8 @@ fn main() {
         println!("{name},push_prepare_direct,{n},{b},{p}");
         let opaque = publication.clone().into_opaque().unwrap();
         run(name, "http_size_typed", || http::encoded_len(black_box(&opaque)).unwrap());
-        run(name, "http_size_legacy", || transport::encoded_len(black_box(&opaque)).unwrap());
         run(name, "http_encode_typed", || http::encode(black_box(&opaque)).unwrap());
-        run(name, "http_encode_legacy", || transport::encode(black_box(&opaque)).unwrap());
         let body = http::encode(&opaque).unwrap();
         run(name, "http_decode_typed", || http::decode::<OpaquePublication>(black_box(&body), 4 * 1024 * 1024).unwrap());
-        let body = transport::encode(&opaque).unwrap();
-        run(name, "http_decode_legacy", || transport::decode::<OpaquePublication>(black_box(&body), 4 * 1024 * 1024).unwrap());
     }
 }

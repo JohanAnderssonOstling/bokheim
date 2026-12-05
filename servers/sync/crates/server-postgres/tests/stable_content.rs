@@ -1,12 +1,10 @@
+use account_contract::LibraryDefinition;
 use content_address::{BookId, ContentHash};
 use server_asset_store::{AssetError, AssetKind, FsAssetStore};
 use server_postgres::{AssetApplication, PostgresDatabase, PostgresSyncRepository};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use std::{io::Cursor, sync::Arc};
-use sync_common::{
-    LibraryId,
-    api::{assets::BlobManifestEntry, libraries::LibraryNameRequest},
-};
+use sync_common::{LibraryId, api::assets::BlobManifestEntry};
 use tokio::io::AsyncReadExt;
 
 struct Fixture {
@@ -43,7 +41,7 @@ impl Fixture {
     }
     async fn library(&self, user: &str) -> LibraryId {
         let library = LibraryId::new_v4();
-        PostgresSyncRepository::new(self.database.clone()).create_library(user, &LibraryNameRequest { library_id: library, library_name: "Books".into(), storage: Default::default() }).await.unwrap();
+        PostgresSyncRepository::new(self.database.clone()).create_library(user, &LibraryDefinition { library_id: library, library_name: "Books".into(), storage: Default::default() }).await.unwrap();
         library
     }
     async fn put(&self, user: &str, library: LibraryId, book: BookId, bytes: Vec<u8>) {
@@ -62,7 +60,7 @@ async fn first_uploaded_revision_is_immutable_independently_of_book_identity() {
     let f = Fixture::new().await;
     let library = f.library("alice").await;
     let initial = ContentHash::from(blake3::hash(b"initial PDF"));
-    let book = BookId::for_local_content(library.as_bytes(), initial);
+    let book = BookId::from_initial_content(initial);
     let accepted = b"PDF annotated before upload".to_vec();
     let checksum = ContentHash::from(blake3::hash(&accepted));
     f.put("alice", library, book, accepted.clone()).await;
@@ -77,7 +75,7 @@ async fn first_uploaded_revision_is_immutable_independently_of_book_identity() {
     assert_eq!(bytes, accepted);
     // A different logical book can establish its own first annotated revision.
     let other_library = f.library("bob").await;
-    let other = BookId::for_local_content(other_library.as_bytes(), initial);
+    let other = BookId::from_initial_content(initial);
     f.put("bob", other_library, other, b"independently annotated PDF".to_vec()).await;
     assert_ne!(f.assets.book_content_hash("bob", &other_library, &other).await.unwrap(), Some(checksum));
     f.cleanup().await;
@@ -91,9 +89,9 @@ async fn canonical_bytes_are_charged_once_and_remain_until_the_last_reference() 
     let second_library = f.library("alice").await;
     let third_library = f.library("alice").await;
     let initial = ContentHash::from(blake3::hash(b"original publication"));
-    let first = BookId::for_local_content(first_library.as_bytes(), initial);
-    let second = BookId::for_local_content(second_library.as_bytes(), initial);
-    let third = BookId::for_local_content(third_library.as_bytes(), initial);
+    let first = BookId::from_initial_content(initial);
+    let second = BookId::from_initial_content(initial);
+    let third = BookId::from_initial_content(initial);
     let bytes = b"identical canonical bytes".to_vec();
     let checksum = ContentHash::from(blake3::hash(&bytes));
     let length = bytes.len() as u64;
@@ -122,7 +120,7 @@ async fn canonical_bytes_are_charged_once_and_remain_until_the_last_reference() 
     // Another account still has to prove possession, then pays once for its
     // own ownership while sharing the same immutable physical bytes.
     let bob_library = f.library("bob").await;
-    let bob = BookId::for_local_content(bob_library.as_bytes(), initial);
+    let bob = BookId::from_initial_content(initial);
     let response = f.assets.negotiate_books("bob", &bob_library, vec![BlobManifestEntry { book_id: bob, size_bytes: length, byte_checksum: Some(checksum) }]).await.unwrap();
     assert_eq!(response.upload, vec![bob]);
     assert!(response.owned.is_empty());

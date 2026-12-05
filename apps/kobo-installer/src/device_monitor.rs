@@ -38,7 +38,7 @@ impl DeviceMonitor {
             collect_kobos(device, false, false, &mut candidates);
         }
         self.process_candidates(&candidates, |path| {
-            let output = Command::new("udisksctl").args(["mount", "--block-device", path, "--no-user-interaction"]).output().map_err(OperationError::from)?;
+            let output = Command::new("udisksctl").args(["mount", "--block-device", path, "--no-user-interaction"]).output()?;
             if output.status.success() { Ok(()) } else { Err(OperationError::new(String::from_utf8_lossy(&output.stderr).trim())) }
         })
     }

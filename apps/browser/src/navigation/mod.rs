@@ -1,18 +1,18 @@
 //! Browser navigation, library switching, and route ownership.
 
 use gpui::SharedString;
+use gpui::prelude::*;
 
 mod folder_creation;
 mod libraries;
 mod library_errors;
-mod library_session;
 mod route;
 pub(crate) mod shell;
 mod sidebar;
 
 pub(crate) use libraries::Libraries;
-pub(crate) use library_session::{LibraryOperationDialog, LibrarySession};
-use route::PageNavigation;
+pub(crate) use route::PageNavigation;
+pub(crate) use sidebar::Sidebar;
 pub use route::{GlobalRoute, LibraryRoute, Route};
 pub use shell::BrowserShell;
 
@@ -28,11 +28,11 @@ fn library_view_heading(current: LibraryRoute, title: impl Into<SharedString>, t
         menu = menu.touch_friendly(ui_components::touch_ui());
         for view in LIBRARY_VIEWS {
             let (label, icon) = Route::Library(view).presentation();
-            menu = menu.item(ui_components::menu_item_with_icon(label, ui_components::navigation_icon(icon), move |_, window, cx| window.dispatch_action(Box::new(crate::OpenLibraryView(view)), cx)).checked(view == current));
+            menu = menu.item(ui_components::menu_item(label, move |_, window, cx| window.dispatch_action(Box::new(crate::OpenLibraryView(view)), cx)).icon(ui_components::navigation_icon(icon)).checked(view == current));
         }
         menu
     });
-    ui_components::mobile_navigation_menu_heading(title, mobile_back(true))
+    ui_components::mobile_navigation_heading(title, (!ui_components::has_native_back_button()).then(|| ui_components::back_button("mobile-navigation-back").debug_selector(|| "mobile-navigation-back".into()).on_click(|_, window, cx| window.dispatch_action(Box::new(crate::DismissSettings), cx))), theme)
 }
 
 /// The mobile heading at the root of a library page, whether the page shows its
@@ -48,14 +48,9 @@ pub(crate) fn library_root_heading(route: LibraryRoute, theme: ui_components::Br
 
 /// Keep the view switcher available while browsing within a library view.
 pub(crate) fn library_heading(route: LibraryRoute, title: impl Into<SharedString>, theme: ui_components::BrowserTheme) -> gpui::Div {
+    let title: SharedString = title.into();
     if LIBRARY_VIEWS.contains(&route) {
         return library_view_heading(route, title, theme);
     }
-    ui_components::mobile_navigation_heading(title, mobile_back(true), theme)
-}
-
-/// The mobile heading's Back, which dismisses like Escape. Root pages have
-/// nothing to go back to, and native mobile already has the OS back button.
-pub(crate) fn mobile_back(can_go_back: bool) -> Option<ui_components::Button> {
-    (can_go_back && !ui_components::has_native_back_button()).then(|| ui_components::mobile_back_button().on_click(|_, window, cx| window.dispatch_action(Box::new(crate::DismissSettings), cx)))
+    ui_components::mobile_navigation_heading(title, (!ui_components::has_native_back_button()).then(|| ui_components::back_button("mobile-navigation-back").debug_selector(|| "mobile-navigation-back".into()).on_click(|_, window, cx| window.dispatch_action(Box::new(crate::DismissSettings), cx))), theme)
 }

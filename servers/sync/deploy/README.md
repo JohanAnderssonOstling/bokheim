@@ -19,7 +19,7 @@ read access to the files and traversal access to their parent directories. Keep
 this directory outside the rotating web release bundles. No API cache directory
 or dictionary environment variable is needed.
 
-The publisher reads `shared/dictionary-catalog/data/curated.json`, checks exact
+The publisher reads `client/dictionaries/core/data/curated.json`, checks exact
 size and SHA-256 before publishing each file atomically, and preserves the
 original archive and its license/attribution notices. Repeated runs reverify and
 skip existing files. Corrupt existing files cause an error; investigate and
@@ -115,31 +115,14 @@ sudo /tmp/bokheim-deploy.ABC123/deploy-sudo.sh
 `deploy-sudo.sh` takes no arguments. It validates the staged artifacts and
 credentials and the installed schema before stopping services.
 
-The script builds `sync-server` and the separate `library-cloud-upgrade`
-maintenance tool, transfers their artifacts and the systemd unit over SSH,
-and invokes the fixed root-owned sync activation helper. It validates every
-stored client payload before stopping the service, then takes a full PostgreSQL
-backup and starts the installed candidate behind a private socket. Startup
-upgrades cloud schema 14 to 17 when needed, applies billing schema 19, and
-migrates book IDs to schema 20, and installs maintenance indexes and reconciles
-reservation accounting in schema 21, then installs the cleanup queue in schema
-22 before opening the listener. Existing payloads and
-retired storage configuration are retained in `bokheim_upgrade_archive`;
-legacy feed records remain in `opds_feeds`. External-storage configuration is
-retained in the archive while its library uses the current local storage policy.
-Authored versions, asset references, accounts, and libraries are preserved.
-Cloud payload conversion changes the synchronization generation so clients
-fetch the converted values. Billing-only upgrades retain that generation;
-the book-ID migration rotates it.
-The identity step rekeys synchronized payloads and asset/quota references without
-copying book bytes. Its `library-cloud-upgrade check-book-ids` command validates
-the migration read-only on schema 19; `apply-book-ids` performs it transactionally.
-Both commands use the server's `BOKHEIM_ASSETS_DIR` and optional
-`BOKHEIM_CATALOG_PINS_DIR` configuration. Startup inherits these paths from
-the service configuration; the activation helper supplies the same paths to
-its read-only preflight. New book and thumbnail names use hard links before
-the database commit;
-old names remain available for rollback and are retired by normal asset cleanup.
+The script builds `sync-server`, transfers its artifact and the systemd unit
+over SSH, and invokes the fixed root-owned sync activation helper. A read-only
+preflight verifies that the installed relational schema is supported before
+stopping the service. Activation takes a full PostgreSQL backup, upgrades
+relational schemas 20–22 to 23, and starts the candidate behind a private socket.
+The previous database and release remain available for rollback until the
+candidate passes readiness and protocol checks. Cloud payload and book-identity
+conversion are not part of deployment.
 
 During activation Caddy cannot reach the candidate socket until private
 readiness and protocol checks pass. Failure before publication restores the
@@ -465,18 +448,11 @@ all clients cannot be recovered by this protocol.
 
 ### Database initialization
 
-Run `sync-server migrate` only against an empty database. Existing schemas 14,
-17, 18 and 19 migrate automatically on startup, before accepting requests.
-A current database skips the migration after reading its version marker.
-`sync-server upgrade` remains available to perform the same steps explicitly
-while the service is stopped. Deployment retains its backup and private
-readiness checks around startup migration. See
-[`../BILLING.md`](../BILLING.md) for the provider-neutral billing boundary.
-
-Typed sync payload readiness is tracked by `sync_payload_migration`, separately
-from the relational schema and HTTP versions. Activation runs `sync-server
-upgrade` and `verify-schema` while service is stopped, after backup. The upgrade
-converts payloads even on an already-current SQL schema when the payload marker
-is absent or older. Public readiness requires the current marker. The deployment
-rollback removes a marker table introduced by a failed candidate if the backup
-predates that table.
+Run `sync-server migrate` only against an empty database. Relational schemas
+20, 21 and 22 upgrade automatically to schema 23 on startup, before accepting
+requests. A current database only reads its schema version.
+`sync-server upgrade` performs the same relational steps explicitly while the
+service is stopped; `check-upgrade` checks support without changing the database.
+Deployment retains its backup and private readiness checks around activation.
+Historical cloud payload conversion and its migration marker are no longer used.
+See [`../BILLING.md`](../BILLING.md) for the provider-neutral billing boundary.

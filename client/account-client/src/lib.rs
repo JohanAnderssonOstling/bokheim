@@ -13,7 +13,7 @@ pub use account::{
     revoke_other_account_sessions, set_cloud_storage,
 };
 pub use account_contract::{
-    AccountEntitlementsResponse, AccountSnapshotResponse, AccountSubscription, LibraryStorageUsage, OtherSessionsRevocationResponse, ScheduledStoragePlanChange, SessionRevocationResponse, SessionSummary, StoragePlan, StorageUsageResponse,
+    AccountEntitlementsResponse, AccountSnapshotResponse, AccountSubscription, LibraryStorageUsage, OtherSessionsRevocationResponse, ScheduledStoragePlanChange, SessionRevocation, SessionSummary, StoragePlan, StorageUsage,
     SubscriptionStatus,
 };
 pub use auth::{delete_account, login, logout, refresh_session, request_password_reset, request_public_registration, resend_verification, reset_password, verify_email};
@@ -30,4 +30,4 @@ pub fn api_server_url() -> Url {
 
 mod session_manager;
 pub use authenticated_request::{account_request, authenticated_request, AuthenticatedRequestError, RefreshPolicy, SessionAuthority};
-pub use session_manager::{AccountSession, AccountSessionError, SessionFuture, SessionPersistence};
+pub use session_manager::{AccountSession, AccountSessionError, SessionFuture};

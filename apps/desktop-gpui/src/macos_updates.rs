@@ -1,7 +1,7 @@
 //! macOS uses the shared data-only host; its application is installed by the OS.
 use browser_ui::UpdateControls;
 use gpui::{App, Entity};
-use linux_update_host::TaxonomyHost;
+use native_update_host::TaxonomyHost;
 use std::path::Path;
 use update_client::UpdateError;
 

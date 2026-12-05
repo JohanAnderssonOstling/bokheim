@@ -1,8 +1,7 @@
 //! Public account identity, without credentials.
 use crate::Session;
-use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountStatus {
     signed_in: bool,
     server_url: Option<String>,

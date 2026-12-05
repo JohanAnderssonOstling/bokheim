@@ -3,6 +3,7 @@
 //! sweep. Network uploads are staged before taking the publication lock.
 
 use crate::AssetApplication;
+use content_address::ContentHash;
 use futures_util::TryStreamExt;
 use server_asset_store::{AssetError, FsAssetStore};
 use sqlx::{Postgres, Transaction};
@@ -10,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use sync_common::BookId;
-use tokio::time::{interval, MissedTickBehavior};
+use tokio::time::{MissedTickBehavior, interval};
 
 const ASSET_PUBLICATION_LOCK: i64 = 0x426f6b6865696d;
 // Bound synchronous filesystem work while publishers wait for collection.
@@ -224,7 +225,10 @@ impl AssetApplication {
                 if !consolidate {
                     continue;
                 }
-                if let Some(book) = self.store.prepare_catalog_duplicate(&hash).await? {
+                let checksum: Option<Vec<u8>> = sqlx::query_scalar("SELECT byte_checksum FROM blob_object WHERE content_hash=$1").bind(hash.as_bytes()).fetch_optional(&self.pool).await.map_err(storage)?.flatten();
+                let Some(checksum) = checksum else { continue };
+                let checksum = ContentHash::try_from(checksum.as_slice()).map_err(storage)?;
+                if let Some(book) = self.store.prepare_catalog_duplicate(&hash, checksum).await? {
                     let mut tx = self.pool.begin().await.map_err(storage)?;
                     lock_collection(&mut tx).await?;
                     book.publish_and_consolidate()?;
@@ -300,7 +304,9 @@ impl AssetApplication {
         let mut candidates = candidates.into_iter();
         loop {
             let batch: HashSet<_> = candidates.by_ref().take(THUMBNAIL_COLLECTION_BATCH).collect();
-            if batch.is_empty() { break; }
+            if batch.is_empty() {
+                break;
+            }
             let mut tx = self.pool.begin().await.map_err(storage)?;
             lock_collection(&mut tx).await?;
             let live = self.live_thumbnail_candidates(&mut tx, &batch).await?;

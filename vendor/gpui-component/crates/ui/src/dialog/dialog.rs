@@ -184,6 +184,7 @@ pub(crate) struct DialogProps {
     overlay_closable: bool,
     pub(crate) overlay_visible: bool,
     keyboard: bool,
+    keyboard_confirm: bool,
 }
 
 impl Default for DialogProps {
@@ -195,6 +196,7 @@ impl Default for DialogProps {
             max_width: None,
             overlay: true,
             keyboard: true,
+            keyboard_confirm: true,
             overlay_visible: false,
             close_button: true,
             overlay_closable: true,
@@ -394,6 +396,13 @@ impl Dialog {
         self
     }
 
+    /// Let child controls handle Enter while retaining shared keyboard cancellation.
+    /// Has no effect when keyboard handling is disabled.
+    pub fn keyboard_confirm(mut self, keyboard_confirm: bool) -> Self {
+        self.props.keyboard_confirm = keyboard_confirm;
+        self
+    }
+
     pub(crate) fn has_overlay(&self) -> bool {
         self.props.overlay
     }
@@ -482,10 +491,11 @@ impl RenderOnce for Dialog {
         };
         let offset_top = px(layer_ix as f32 * 16.);
         let centered = self.props.centered;
+        let width = self.props.width.min((view_size.width - px(32.)).max(px(1.)));
         // Centered, the parent does the placing and `y` is only the offset that
         // staggers stacked dialogs.
         let y = if centered { offset_top } else { self.props.margin_top.unwrap_or(view_size.height / 10.) + offset_top };
-        let x = bounds.center().x - self.props.width / 2.;
+        let x = bounds.center().x - width / 2.;
 
         let base_size = window.text_style().font_size;
         let rem_size = window.rem_size();
@@ -583,7 +593,9 @@ impl RenderOnce for Dialog {
                                         }
                                     }
                                 })
-                                .on_action({
+                            })
+                            .when(self.props.keyboard && self.props.keyboard_confirm, |this| {
+                                this.on_action({
                                     let on_ok = on_ok.clone();
                                     let on_close = on_close.clone();
                                     move |_: &ConfirmDialog, window, cx| {
@@ -600,7 +612,7 @@ impl RenderOnce for Dialog {
                             .when(!centered, |this| this.absolute())
                             .left(if centered { px(0.) } else { x })
                             .top(y)
-                            .w(self.props.width)
+                            .w(width)
                             .max_h((view_size.height - y - px(16.)).max(px(0.)))
                             .when_some(self.props.max_width, |this, w| this.max_w(w))
                             .child(

@@ -2,8 +2,8 @@
 
 pub(crate) use crate::query_methods::parse_uuid_column;
 pub use crate::query_methods::{invalid_integer_column, invalid_text_column};
+pub(crate) use content_address::BookId;
 pub(crate) use library_model::BookCardRow;
-pub(crate) use sync_common::BookId;
 
 pub(crate) fn read_book_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookCardRow> {
     let book_id: BookId = row.get("content_hash")?;
@@ -18,7 +18,6 @@ pub(crate) fn read_book_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bo
         author: row.get::<_, Option<String>>("author")?.unwrap_or_default(),
         progress: row.get::<_, Option<f32>>("progress")?.unwrap_or_default(),
         downloaded: row.get("downloaded")?,
-        download_requested: row.get("download_requested")?,
         format_category: crate::browse::options::file_type_of(row.get("format")?),
         audiobook_duration_ms: duration_ms.map(u64::try_from).transpose().map_err(|e| invalid_integer_column(duration_column, e.to_string()))?,
         size_bytes: row.get::<_, Option<i64>>(size_column)?.map(u64::try_from).transpose().map_err(|error| invalid_integer_column(size_column, error.to_string()))?,

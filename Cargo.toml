@@ -1,18 +1,19 @@
 [workspace]
 resolver = "3"
 members = [
+    "client/annotation-editor",
+    "client/audio-playback",
+    "client/reader-types",
     "apps/ui-text",
     "shared/description-storage",
-    "client/ui/path-label",
-    "client/ui/html-components",
-    "client/ui/paginator",
-    "client/ui/graph-layout",
-    "client/dictionaries/catalog",
+    "apps/ui/html-components",
+    "apps/ui/paginator",
+    "apps/ui/graph-layout",
     "client/dictionaries/core",
     "client/app",
     "client/embedded-browser",
     "apps/reader/crates/lookups",
-    "client/client-protocol",
+    "apps/reader/crates/html",
     "shared/http-response",
     "client/library-backend",
     "client/library-management",
@@ -26,7 +27,7 @@ members = [
     "client/annotation-format",
     "client/cpu-contract",
     "client/reader-interop",
-    "client/client-protocol/crates/operation-failure",
+    "client/operation-failure",
     "shared/content-address",
     "shared/pdf-view-common",
     "apps/reader/crates/fixed-page",
@@ -43,12 +44,10 @@ members = [
     "shared/subject-projection",
     "shared/subject-taxonomy",
     "shared/account-contract",
-    "client/library-backend/crates/library-enrichment",
     "client/library-backend/crates/cpu-host",
     "shared/wire",
     "client/platforms/web/crates/wasm-callback",
     "shared/protobuf-wire",
-    "shared/serde-transport",
     "shared/metadata-contract",
     "shared/update-protocol",
     "shared/update-files",
@@ -92,6 +91,13 @@ opt-level = "s"
 
 [profile.release.package.ui-paginator]
 opt-level = "s"
+
+# Optimized local desktop builds, without the publishing profile's full LTO.
+[profile.release-dev]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 [profile.web-release]
 inherits = "release"

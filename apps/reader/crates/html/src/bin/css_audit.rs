@@ -6,12 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use html::resources::ResourceProvider;
-use html_style::property_name_is_supported;
-#[path = "../book.rs"]
-mod book;
-use book::BookSource;
 use book_content::BookFormat as BookSourceFormat;
+use html::resources::ResourceProvider;
+use html_pipeline_tools::BookSource;
+use html_style::property_name_is_supported;
 use lightningcss::printer::PrinterOptions;
 use lightningcss::properties::Property;
 use lightningcss::rules::CssRule;
@@ -122,7 +120,7 @@ fn audit_epub(path: &Path, rel_path: &str) -> HashMap<String, PropertyInfo> {
     let Ok(book) = BookSource::from_reader(BookSourceFormat::Epub, file) else {
         return unsupported;
     };
-    let provider = book.provider();
+    let provider = book.provider.clone();
     let html_entries = book.document_uris().to_vec();
 
     let mut seen_css_uris = HashSet::new();

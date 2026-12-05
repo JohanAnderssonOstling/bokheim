@@ -101,73 +101,38 @@ impl RowsCache {
         self.entities.iter().position(RowEntry::is_entry)
     }
 
-    /// Return prev row, if the row is the first in the first section, goes to the last row.
-    ///
-    /// Empty rows section are skipped.
-    pub(crate) fn prev(&self, path: Option<IndexPath>) -> IndexPath {
-        let path = path.unwrap_or_default();
-        let Some(pos) = self.position_of(&path) else {
-            return self
-                .entities
-                .iter()
-                .rfind(|entry| entry.is_entry())
-                .map(|entry| entry.index())
-                .unwrap_or_default();
-        };
-
-        if let Some(path) = self
-            .entities
-            .iter()
-            .take(pos)
-            .rev()
-            .find(|entry| entry.is_entry())
-            .map(|entry| entry.index())
-        {
-            path
-        } else {
-            self.entities
-                .iter()
-                .rfind(|entry| entry.is_entry())
-                .map(|entry| entry.index())
-                .unwrap_or_default()
+    /// Find the adjacent item, skipping section decorations and optionally wrapping.
+    pub(crate) fn adjacent(
+        &self,
+        path: Option<IndexPath>,
+        forward: bool,
+        loop_selection: bool,
+    ) -> IndexPath {
+        if forward && path.is_none() {
+            return IndexPath::default();
         }
-    }
-
-    /// Returns the next row, if the row is the last in the last section, goes to the first row.
-    ///
-    /// Empty rows section are skipped.
-    pub(crate) fn next(&self, path: Option<IndexPath>) -> IndexPath {
-        let Some(mut path) = path else {
+        let path = path.unwrap_or_default();
+        let mut rows = self.entities.iter().filter(|entry| entry.is_entry());
+        let mut next = || {
+            if forward {
+                rows.next()
+            } else {
+                rows.next_back()
+            }
+        };
+        let Some(edge) = next() else {
             return IndexPath::default();
         };
-
-        let Some(pos) = self.position_of(&path) else {
-            return self
-                .entities
-                .iter()
-                .find(|entry| entry.is_entry())
-                .map(|entry| entry.index())
-                .unwrap_or_default();
-        };
-
-        if let Some(next_path) = self
-            .entities
-            .iter()
-            .skip(pos + 1)
-            .find(|entry| entry.is_entry())
-            .map(|entry| entry.index())
-        {
-            path = next_path;
-        } else {
-            path = self
-                .entities
-                .iter()
-                .find(|entry| entry.is_entry())
-                .map(|entry| entry.index())
-                .unwrap_or_default()
+        let mut current = edge;
+        while !current.eq_index_path(&path) {
+            let Some(row) = next() else {
+                return edge.index();
+            };
+            current = row;
         }
-
-        path
+        next()
+            .unwrap_or(if loop_selection { edge } else { current })
+            .index()
     }
 
     pub(crate) fn prepare_if_needed<F>(
@@ -286,56 +251,56 @@ mod tests {
         row_cache.entities = Rc::new(build_entities(&[2, 4, 3]));
 
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(0).section(0))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(0)), true, true),
             IndexPath::new(1).section(0)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(1).section(0))),
+            row_cache.adjacent(Some(IndexPath::new(1).section(0)), true, true),
             IndexPath::new(0).section(1)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(0).section(1))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(1)), true, true),
             IndexPath::new(1).section(1)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(3).section(1))),
+            row_cache.adjacent(Some(IndexPath::new(3).section(1)), true, true),
             IndexPath::new(0).section(2)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(0).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(2)), true, true),
             IndexPath::new(1).section(2)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(1).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(1).section(2)), true, true),
             IndexPath::new(2).section(2)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(2).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(2).section(2)), true, true),
             IndexPath::new(0).section(0)
         );
 
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(0).section(0))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(0)), false, true),
             IndexPath::new(2).section(2)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(1).section(0))),
+            row_cache.adjacent(Some(IndexPath::new(1).section(0)), false, true),
             IndexPath::new(0).section(0)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(0).section(1))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(1)), false, true),
             IndexPath::new(1).section(0)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(1).section(1))),
+            row_cache.adjacent(Some(IndexPath::new(1).section(1)), false, true),
             IndexPath::new(0).section(1)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(3).section(1))),
+            row_cache.adjacent(Some(IndexPath::new(3).section(1)), false, true),
             IndexPath::new(2).section(1)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(0).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(2)), false, true),
             IndexPath::new(3).section(1)
         );
     }
@@ -353,45 +318,45 @@ mod tests {
 
         // Test next: should skip empty sections
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(0).section(0))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(0)), true, true),
             IndexPath::new(1).section(0)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(1).section(0))),
+            row_cache.adjacent(Some(IndexPath::new(1).section(0)), true, true),
             IndexPath::new(0).section(2) // Skip section 1 (empty)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(0).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(2)), true, true),
             IndexPath::new(1).section(2)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(2).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(2).section(2)), true, true),
             IndexPath::new(0).section(4) // Skip section 3 (empty)
         );
         assert_eq!(
-            row_cache.next(Some(IndexPath::new(0).section(4))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(4)), true, true),
             IndexPath::new(0).section(0) // Wrap around to first item
         );
 
         // Test prev: should skip empty sections
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(0).section(0))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(0)), false, true),
             IndexPath::new(0).section(4) // Wrap around to last item, skip empty sections
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(0).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(2)), false, true),
             IndexPath::new(1).section(0) // Skip section 1 (empty)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(0).section(4))),
+            row_cache.adjacent(Some(IndexPath::new(0).section(4)), false, true),
             IndexPath::new(2).section(2) // Skip section 3 (empty)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(1).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(1).section(2)), false, true),
             IndexPath::new(0).section(2)
         );
         assert_eq!(
-            row_cache.prev(Some(IndexPath::new(2).section(2))),
+            row_cache.adjacent(Some(IndexPath::new(2).section(2)), false, true),
             IndexPath::new(1).section(2)
         );
     }

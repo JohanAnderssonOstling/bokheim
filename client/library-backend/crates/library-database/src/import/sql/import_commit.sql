@@ -24,13 +24,6 @@ INSERT INTO book_local_state(content_hash, inspection_format, inspection_version
 VALUES (:content_hash, :format, :version)
 ON CONFLICT(content_hash) DO UPDATE SET inspection_format = excluded.inspection_format, inspection_version = excluded.inspection_version;
 
--- name: restore_candidates_select?
--- param: content_hash: &BookId
-SELECT bd.dir_id,bd.file_name,p.relative_path
-             FROM book_dir bd JOIN book b ON b.row_id=bd.book_row_id
-             LEFT JOIN local_file_projection p ON p.content_hash=b.content_hash AND p.dir_id=bd.dir_id
-             WHERE b.content_hash=:content_hash AND b.deleted_at IS NULL AND bd.deleted_at IS NULL;
-
 -- name: scan_seq_update!
 -- param: scan_seq: i64
 INSERT INTO sync_metadata(singleton, scan_seq) VALUES (1, :scan_seq) ON CONFLICT(singleton) DO UPDATE SET scan_seq = excluded.scan_seq;

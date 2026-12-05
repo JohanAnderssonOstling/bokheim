@@ -1,84 +1,29 @@
-//! The table of contents, and which of its entries the reader is inside.
-//!
-//! TOC links are hrefs written by the publisher; the renderer resolves each to
-//! a source position. Highlighting the current chapter means matching the
-//! settled page's source address back to a link. Resolutions stay in TOC
-//! order so duplicate targets and document-level fallbacks are deterministic.
+//! EPUB href/CFI location indexes for the reader's shared table of contents.
+//! Resolved ordinals retain publisher order for saved bookmarks and annotations.
 
-use book_content::is_navigation_section_title;
+use crate::shell::reader::toc::TocState;
+use crate::shell::sidebar::chapter_groups::ChapterGroups;
+use book_content::BookToc;
+use book_model::BookTocEntry;
+use html::resources::ResourceProvider;
+use html_dom::NodeRef;
+use html_pipeline::{MarkupSyntax, decode_html_bytes, parse_document};
+use skrift_column_paginator::SourcePosition;
 use std::collections::HashMap;
 
-use book_content::{BookToc, toc_entries};
+#[cfg(any(test, all(any(feature = "native-tts", target_arch = "wasm32"), not(feature = "kobo"))))]
+use book_content::is_navigation_section_title;
+
 pub(crate) use book_content::{ResolvedTocEntry, TocSourcePositions as SourcePositions};
 
-use book_model::{BookTocEntry, ChapterReadStatus};
-use gpui_component::tree::TreeItem;
-use html_pipeline::MarkupSyntax;
-use html_dom::NodeRef;
-use html_pipeline::decode_html_bytes;
-use html_pipeline::parse_document;
-use html::resources::ResourceProvider;
-use skrift_column_paginator::SourcePosition;
-use skrift_column_paginator::cfi::PublicationCfi;
 #[cfg(test)]
 use skrift_column_paginator::cfi::parse_source_position;
 
-use crate::shell::annotation_tree::{AnnotationBranch, AnnotationTree};
-
-const TOC_ID_PREFIX: &str = "epub-toc-";
-
-fn toc_id(order: usize) -> String {
-    format!("{TOC_ID_PREFIX}{order}")
-}
-
-#[derive(Default)]
-pub(crate) struct TocState {
-    pub(crate) cfi: PublicationCfi,
-    toc: BookToc,
-    pub(crate) read_status: ChapterReadStatus,
-    /// The link the reader is currently inside, if any.
-    active_link: Option<String>,
-    active_sidebar_id: Option<String>,
-    position: Option<SourcePosition>,
-    loaded: bool,
-}
-
 impl TocState {
-    /// Sidebar identity uses the full publisher tree's preorder position,
-    /// including unresolved headings and repeated destinations.
-    pub(crate) fn tree_items(&self) -> Vec<TreeItem> {
-        fn visit(entries: &[BookTocEntry], next: &mut usize) -> Vec<TreeItem> {
-            entries
-                .iter()
-                .map(|entry| {
-                    let id = toc_id(*next);
-                    *next += 1;
-                    TreeItem::new(id, entry.title.clone()).children(visit(&entry.children, next))
-                })
-                .collect()
-        }
-        visit(&self.toc.entries, &mut 0)
-    }
-
-    /// Hrefs stay navigation targets rather than sidebar row identities.
-    pub(crate) fn link_for_id(&self, id: &str) -> Option<&str> {
-        let order = id.strip_prefix(TOC_ID_PREFIX)?.parse::<usize>().ok()?;
-        toc_entries(&self.toc.entries).nth(order).map(|(_, entry)| entry.target.as_str())
-    }
-
-    pub(crate) fn active_id(&self) -> Option<&str> {
-        self.active_sidebar_id.as_deref()
-    }
-
-    pub(crate) fn is_read(&self, id: &str) -> bool {
-        self.link_for_id(id).is_some_and(|link| self.read_status.completed.contains(link))
-    }
-
     pub(crate) fn set(&mut self, entries: Vec<BookTocEntry>, resolutions: Vec<ResolvedTocEntry>) {
         self.loaded = false;
         self.toc = BookToc::new(entries, resolutions);
         self.refresh_position();
-        self.update_active_sidebar_id();
     }
 
     /// Retain early renderer positions even when the TOC is still loading.
@@ -87,17 +32,9 @@ impl TocState {
         self.refresh_position()
     }
 
-    pub(crate) fn update_read_status(&mut self, at_end: bool) {
-        self.read_status.update(&self.toc.entries, self.active_link.as_deref(), at_end);
-    }
-
-    pub(crate) fn reset_chapter_read_status(&mut self, target: &str) {
-        self.read_status.reset_chapter(&self.toc.entries, target);
-    }
-
     fn refresh_position(&mut self) -> bool {
-        let link = self.position.as_ref().and_then(|position| self.ordinal_for_position(position)).and_then(|ordinal| self.toc.resolved_entries().nth(ordinal)).map(|entry| entry.target.clone());
-        self.set_active_link(link)
+        let ordinal = self.position.as_ref().and_then(|position| self.ordinal_for_position(position)).and_then(|ordinal| self.toc.resolved_entry(ordinal)).and_then(|entry| self.toc.ordinal_for_target(&entry.target));
+        self.set_active(ordinal)
     }
 
     /// Index TOC anchors in source order for reading position and annotations.
@@ -118,16 +55,6 @@ impl TocState {
         self.refresh_position();
     }
 
-    pub(crate) fn is_loaded(&self) -> bool {
-        self.loaded
-    }
-
-    /// Before the first chapter, use the first entry. With no TOC, ordinal
-    /// zero represents the whole book and remains in the ungrouped sidebar.
-    pub(crate) fn bookmark_ordinal_for_cfi(&self, cfi: &str) -> usize {
-        self.ordinal_for_cfi(cfi).unwrap_or(0)
-    }
-
     pub(crate) fn ordinal_for_cfi(&self, cfi: &str) -> Option<usize> {
         self.ordinal_for_position(&self.cfi.parse_source_position(cfi)?)
     }
@@ -143,7 +70,7 @@ impl TocState {
 
     /// Navigable roots are chapters; unresolved grouping nodes delegate to
     /// their children. Nested sections remain within their owning chapter.
-    pub(in crate::epub) fn chapter_ordinals(&self) -> Vec<usize> {
+    pub(crate) fn chapter_ordinals(&self) -> Vec<usize> {
         self.toc.chapter_ordinals()
     }
 
@@ -171,27 +98,7 @@ impl TocState {
         if entry.anchor.is_some() && !self.toc.source_positions.get(&position.document).is_some_and(|anchors| anchors.iter().any(|(path, index)| *index == ordinal && path <= &position.path)) {
             return false;
         }
-        self.title_for_ordinal(ordinal).is_some_and(|title| is_navigation_section_title(&title))
-    }
-
-    /// The publisher's own href for the entry the reader is inside — the
-    /// identity a stored position is recorded against, since a title can be
-    /// re-worded by a re-parsed navigation document.
-    pub(crate) fn active_link(&self) -> Option<String> {
-        self.active_link.clone()
-    }
-
-    pub(crate) fn set_active_link(&mut self, active_link: Option<String>) -> bool {
-        if self.active_link == active_link {
-            return false;
-        }
-        self.active_link = active_link;
-        self.update_active_sidebar_id();
-        true
-    }
-
-    fn update_active_sidebar_id(&mut self) {
-        self.active_sidebar_id = self.active_link.as_ref().and_then(|active| toc_entries(&self.toc.entries).position(|(_, entry)| &entry.target == active)).map(toc_id);
+        self.title_for_ordinal(ordinal).is_some_and(|title| is_navigation_section_title(title))
     }
 
     /// Depth-first ordinal of the entry the reader is inside, for reading
@@ -199,68 +106,31 @@ impl TocState {
     /// ordinal; duplicate links resolve to their first entry, matching
     /// `active_title`.
     pub(crate) fn ordinal_of_active(&self) -> Option<usize> {
-        let active = self.active_link.as_ref()?;
-        self.toc.resolved_entries().position(|entry| &entry.target == active)
+        self.toc.resolved_ordinal_for_entry(self.active?)
     }
 
-    /// Attaches annotation indices to the full publisher hierarchy, keeping
-    /// only entries with annotations in their own section or a descendant.
     /// Stored ordinals use resolved TOC order, which can skip unresolved
-    /// entries; those entries still survive when they parent an annotated one.
-    pub(crate) fn annotation_tree(&self, ordinals: impl IntoIterator<Item = Option<usize>>) -> AnnotationTree {
-        fn visit(entries: &[BookTocEntry], groups: &mut HashMap<&str, Vec<usize>>, next: &mut usize) -> Vec<AnnotationBranch> {
-            let mut branches = Vec::new();
-            for entry in entries {
-                let id = *next;
-                *next += 1;
-                // Removing the group also ensures duplicate TOC links cannot
-                // show the same annotation more than once.
-                let annotations = groups.remove(entry.target.as_str()).unwrap_or_default();
-                let children = visit(&entry.children, groups, next);
-                if !annotations.is_empty() || !children.is_empty() {
-                    branches.push(AnnotationBranch { id, title: entry.title.clone(), annotations, children });
-                }
-            }
-            branches
-        }
-
-        let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut other = Vec::new();
-        let resolved = self.toc.resolved_entries().collect::<Vec<_>>();
-        for (index, ordinal) in ordinals.into_iter().enumerate() {
-            if let Some(resolved) = ordinal.and_then(|ordinal| resolved.get(ordinal)) {
-                groups.entry(resolved.target.as_str()).or_default().push(index);
-            } else {
-                other.push(index);
-            }
-        }
-        let branches = visit(&self.toc.entries, &mut groups, &mut 0);
-        other.extend(groups.into_values().flatten());
-        other.sort_unstable();
-        AnnotationTree { branches, other }
+    /// headings. Each resolution identifies its full publisher entry.
+    pub(crate) fn epub_chapter_groups(&self, ordinals: impl IntoIterator<Item = Option<usize>>) -> ChapterGroups {
+        self.chapter_groups(ordinals.into_iter().map(|ordinal| ordinal.and_then(|ordinal| self.toc.resolutions.get(ordinal).map(|resolved| resolved.entry))))
     }
 
     /// Publisher title for a resolved TOC ordinal, including chapter groups.
-    pub(crate) fn title_for_ordinal(&self, ordinal: usize) -> Option<String> {
-        self.title_for_link(&self.toc.resolved_entries().nth(ordinal)?.target)
-    }
-
-    /// The title of the active entry, searched depth-first through the tree.
-    pub(crate) fn active_title(&self) -> Option<String> {
-        self.title_for_link(self.active_link.as_ref()?)
-    }
-
-    fn title_for_link(&self, active: &str) -> Option<String> {
-        toc_entries(&self.toc.entries).find(|(_, entry)| entry.target == active).map(|(_, entry)| entry.title.clone())
+    pub(crate) fn title_for_ordinal(&self, ordinal: usize) -> Option<&str> {
+        let link = &self.toc.resolved_entry(ordinal)?.target;
+        self.toc.ordinal_for_target(link).and_then(|order| self.toc.entry(order)).map(|entry| entry.title.as_str())
     }
 }
 
 fn anchor_source_positions(resolutions: &[ResolvedTocEntry], document_index: usize, source: &str, syntax: MarkupSyntax) -> Option<Vec<(Vec<usize>, usize)>> {
     let document = parse_document(source, syntax).ok()?.into_dom_checked().ok()?;
-    let ids: HashMap<_, _> = document.nodes().filter_map(|(_, node)| match node {
-        NodeRef::Element(element) => element.id().map(|id| (id, element.node_id())),
-        NodeRef::Text(_) => None,
-    }).collect();
+    let ids: HashMap<_, _> = document
+        .nodes()
+        .filter_map(|(_, node)| match node {
+            NodeRef::Element(element) => element.id().map(|id| (id, element.node_id())),
+            NodeRef::Text(_) => None,
+        })
+        .collect();
     Some(BookToc::positions_for_anchors(resolutions, document_index, |anchor| {
         let node = *ids.get(anchor)?;
         document.element_source_path(node).map(|path| path.into_iter().map(|step| step.step()).collect())
@@ -273,7 +143,7 @@ mod tests {
     use std::io::{Cursor, Write};
 
     fn entry(title: &str, children: Vec<BookTocEntry>) -> BookTocEntry {
-        BookTocEntry { title: title.into(), target: format!("{title}.xhtml"), children }
+        BookTocEntry { title: title.into(), target: (format!("{title}.xhtml")).into(), children }
     }
 
     fn toc(entries: Vec<BookTocEntry>) -> TocState {
@@ -286,41 +156,37 @@ mod tests {
     #[test]
     fn bookmark_ordinals_wait_for_source_positions_and_support_books_without_a_toc() {
         let mut toc = TocState::default();
-        assert!(!toc.is_loaded());
+        assert!(!toc.loaded);
         toc.set(vec![], vec![]);
-        assert!(!toc.is_loaded());
+        assert!(!toc.loaded);
         toc.install_source_positions(HashMap::new(), 1);
-        assert!(toc.is_loaded());
-        assert_eq!(toc.bookmark_ordinal_for_cfi("epubcfi(/6/2!/4/2/1:0)"), 0);
-        assert_eq!(toc.annotation_tree([Some(0)]).other, vec![0]);
+        assert!(toc.loaded);
+        assert_eq!(toc.ordinal_for_cfi("epubcfi(/6/2!/4/2/1:0)").unwrap_or(0), 0);
+        assert_eq!(toc.epub_chapter_groups([Some(0)]).other, vec![0]);
     }
 
     #[test]
     fn sidebar_positions_include_unresolved_headings_and_repeated_names_and_links() {
         let mut toc = toc(vec![entry("Part", vec![entry("Chapter", vec![]), entry("Chapter", vec![])]), entry("Last", vec![])]);
         let items = toc.tree_items();
-        assert_eq!(items[0].id, "epub-toc-0");
-        assert_eq!(items[0].children[0].id, "epub-toc-1");
-        assert_eq!(items[0].children[1].id, "epub-toc-2");
-        assert_eq!(items[1].id, "epub-toc-3");
-        assert_eq!(toc.link_for_id("epub-toc-0"), Some("Part.xhtml"));
-        assert_eq!(toc.link_for_id("epub-toc-1"), Some("Chapter.xhtml"));
-        assert_eq!(toc.link_for_id("epub-toc-2"), Some("Chapter.xhtml"));
-        assert_eq!(toc.link_for_id("epub-toc-3"), Some("Last.xhtml"));
+        assert_eq!(items[0].id, "toc-0");
+        assert_eq!(items[0].children[0].id, "toc-1");
+        assert_eq!(items[0].children[1].id, "toc-2");
+        assert_eq!(items[1].id, "toc-3");
+        assert_eq!(toc.link_for_id("toc-0"), Some("Part.xhtml"));
+        assert_eq!(toc.link_for_id("toc-1"), Some("Chapter.xhtml"));
+        assert_eq!(toc.link_for_id("toc-2"), Some("Chapter.xhtml"));
+        assert_eq!(toc.link_for_id("toc-3"), Some("Last.xhtml"));
         assert_eq!(toc.link_for_id("Chapter.xhtml"), None);
-        assert_eq!(toc.link_for_id("epub-toc-4"), None);
-        assert_eq!(toc.link_for_id("epub-toc-invalid"), None);
+        assert_eq!(toc.link_for_id("toc-4"), None);
+        assert_eq!(toc.link_for_id("toc-invalid"), None);
 
-        toc.set_active_link(Some("Chapter.xhtml".into()));
-        assert_eq!(toc.active_id().as_deref(), Some("epub-toc-1"));
+        toc.set_active(toc.toc.ordinal_for_target(&"Chapter.xhtml".into()));
+        assert_eq!(toc.active_id().as_deref(), Some("toc-1"));
         toc.read_status.completed.insert("Chapter.xhtml".into());
-        assert!(toc.is_read("epub-toc-1"));
-        assert!(toc.is_read("epub-toc-2"));
-        assert!(!toc.is_read("epub-toc-0"));
-        let target = toc.link_for_id("epub-toc-2").unwrap().to_owned();
-        toc.reset_chapter_read_status(&target);
-        assert!(!toc.is_read("epub-toc-1"));
-        assert!(!toc.is_read("epub-toc-2"));
+        assert!(toc.is_read("toc-1"));
+        assert!(toc.is_read("toc-2"));
+        assert!(!toc.is_read("toc-0"));
         // Sidebar positions include Part, while persisted annotation ordinals
         // still refer to the resolved entries only.
         assert_eq!(toc.ordinal_of_active(), Some(0));
@@ -397,49 +263,50 @@ mod tests {
         let toc = toc(vec![entry("Part", vec![entry("Empty chapter", vec![]), entry("Chapter", vec![entry("Section", vec![]), entry("Empty section", vec![])])]), entry("Empty part", vec![])]);
         // Part is unresolved, so annotation ordinal 2 names Section rather
         // than Chapter (which has position 2 in the complete publisher tree).
-        let tree = toc.annotation_tree([Some(2), Some(1), Some(2)]);
+        let tree = toc.epub_chapter_groups([Some(2), Some(1), Some(2)]);
         assert!(tree.other.is_empty());
         assert_eq!(tree.branches.len(), 1);
         let part = &tree.branches[0];
         assert_eq!(part.title, "Part");
-        assert!(part.annotations.is_empty());
+        assert!(part.items.is_empty());
         assert_eq!(part.children.len(), 1);
         let chapter = &part.children[0];
         assert_eq!(chapter.id, 2);
         assert_eq!(chapter.title, "Chapter");
-        assert_eq!(chapter.annotations, vec![1]);
+        assert_eq!(chapter.items, vec![1]);
         assert_eq!(chapter.children.len(), 1);
         assert_eq!(chapter.children[0].title, "Section");
-        assert_eq!(chapter.children[0].annotations, vec![0, 2]);
+        assert_eq!(chapter.children[0].items, vec![0, 2]);
     }
 
     #[test]
     fn directly_annotated_parents_survive_without_empty_children() {
         let toc = toc(vec![entry("Chapter", vec![entry("Empty section", vec![])])]);
-        let tree = toc.annotation_tree([Some(0)]);
+        let tree = toc.epub_chapter_groups([Some(0)]);
         assert_eq!(tree.branches.len(), 1);
-        assert_eq!(tree.branches[0].annotations, vec![0]);
+        assert_eq!(tree.branches[0].items, vec![0]);
         assert!(tree.branches[0].children.is_empty());
-        assert!(toc.annotation_tree([]).branches.is_empty());
+        assert!(toc.epub_chapter_groups([]).branches.is_empty());
     }
 
     #[test]
     fn missing_locations_and_books_without_toc_keep_all_annotations() {
         let toc = toc(vec![entry("Chapter", vec![])]);
-        let tree = toc.annotation_tree([None, Some(9), Some(0)]);
+        let tree = toc.epub_chapter_groups([None, Some(9), Some(0)]);
         assert_eq!(tree.other, vec![0, 1]);
-        assert_eq!(tree.branches[0].annotations, vec![2]);
-        let tree = TocState::default().annotation_tree([None, Some(0)]);
+        assert_eq!(tree.branches[0].items, vec![2]);
+        let tree = TocState::default().epub_chapter_groups([None, Some(0)]);
         assert!(tree.branches.is_empty());
         assert_eq!(tree.other, vec![0, 1]);
     }
 
     #[test]
-    fn duplicate_links_show_each_annotation_once() {
+    fn annotations_belong_to_their_stored_entry_even_when_links_match() {
         let toc = toc(vec![entry("Chapter", vec![]), entry("Chapter", vec![])]);
-        let tree = toc.annotation_tree([Some(0), Some(1)]);
-        assert_eq!(tree.branches.len(), 1);
-        assert_eq!(tree.branches[0].annotations, vec![0, 1]);
+        let tree = toc.epub_chapter_groups([Some(0), Some(1)]);
+        assert_eq!(tree.branches.len(), 2);
+        assert_eq!(tree.branches[0].items, vec![0]);
+        assert_eq!(tree.branches[1].items, vec![1]);
         assert!(tree.other.is_empty());
     }
 
@@ -451,7 +318,7 @@ mod tests {
         let entries = vec![BookTocEntry { title: "Section".into(), target: "/chapter.xhtml#section".into(), children: vec![] }];
         let resolutions = BookToc::resolve(&entries, |_| Some((0, Some("section".into()))));
         state.set(entries, resolutions);
-        assert_eq!(state.active_link().as_deref(), Some("/chapter.xhtml#section"));
+        assert_eq!(state.active_link().as_ref().and_then(|target| target.document()), Some("/chapter.xhtml#section"));
         assert_eq!(state.ordinal_of_active(), Some(0));
     }
 
@@ -466,13 +333,13 @@ mod tests {
         state.set(entries, resolutions);
         state.install_source_positions(HashMap::from([(0, positions)]), 1);
         assert_eq!(state.active_title().as_deref(), Some("Second"));
-        assert_eq!(state.active_link().as_deref(), Some("chapter.xhtml#second"));
+        assert_eq!(state.active_link().as_ref().and_then(|target| target.document()), Some("chapter.xhtml#second"));
         assert!(!state.update_position(&position), "installing the TOC already resolved the latest page");
     }
 
     #[test]
     fn source_order_tracks_empty_markers_images_and_reverse_navigation() {
-        let entries = ["first", "empty", "image"].map(|anchor| BookTocEntry { title: anchor.into(), target: format!("chapter.xhtml#{anchor}"), children: vec![] }).to_vec();
+        let entries = ["first", "empty", "image"].map(|anchor| BookTocEntry { title: anchor.into(), target: (format!("chapter.xhtml#{anchor}")).into(), children: vec![] }).to_vec();
         let resolutions = BookToc::resolve(&entries, |href| Some((0, href.split_once('#').map(|(_, anchor)| anchor.into()))));
         let source = "<html><head/><body><h1 id='first'>First</h1><div id='empty'/><p>After empty marker</p><div id='image'><img src='picture.svg'/></div><p>After image</p></body></html>";
         let positions = anchor_source_positions(&resolutions, 0, source, MarkupSyntax::Xml).unwrap();
@@ -482,7 +349,7 @@ mod tests {
         for (path, offset, expected) in [(vec![4, 2, 1], Some(0), "first"), (vec![4, 6, 1], Some(0), "empty"), (vec![4, 8, 2], None, "image"), (vec![4, 10, 1], Some(0), "image"), (vec![4, 6, 1], Some(0), "empty")] {
             state.update_position(&SourcePosition { document: 0, path, utf16_offset: offset });
             assert_eq!(state.active_title().as_deref(), Some(expected));
-            assert_eq!(state.active_link(), Some(format!("chapter.xhtml#{expected}")));
+            assert_eq!(state.active_link(), Some(format!("chapter.xhtml#{expected}").into()));
         }
     }
 
@@ -497,9 +364,9 @@ mod tests {
         state.install_source_positions(HashMap::from([(0, positions)]), 1);
         let ordinal = state.ordinal_for_cfi("epubcfi(/6/2!/4,/8/1:0,/8/1:9)");
         assert_eq!(ordinal, Some(1));
-        let tree = state.annotation_tree([ordinal]);
+        let tree = state.epub_chapter_groups([ordinal]);
         assert!(tree.other.is_empty());
-        assert_eq!(tree.branches[0].children[0].annotations, vec![0]);
+        assert_eq!(tree.branches[0].children[0].items, vec![0]);
         assert_eq!(state.ordinal_for_cfi("epubcfi(/6/2!/4/4/1:0)"), Some(0));
         assert_eq!(state.ordinal_for_cfi("epubcfi(/6/4!/4/4/1:0)"), None);
     }
@@ -532,7 +399,7 @@ mod tests {
             archive.start_file(name, options).unwrap();
             archive.write_all(bytes.as_bytes()).unwrap();
         }
-        let book = crate::book::NativeBook::from_reader(book_content::BookFormat::Epub, archive.finish().unwrap()).unwrap();
+        let book = html_pipeline_tools::BookSource::from_reader(book_content::BookFormat::Epub, archive.finish().unwrap()).unwrap();
         let entries = book.toc().to_vec();
         let resolutions = BookToc::resolve(&entries, |href| BookToc::resolve_publication_href(href, book.document_uris(), |path| book.provider.resolve("", path)));
         assert_eq!(resolutions.len(), 3);
@@ -548,7 +415,7 @@ mod tests {
         let position = text.source_position_in(start..start + 9).unwrap();
         let cfi = skrift_column_paginator::cfi::generate_cfi_from_source_position(0, &position);
         assert_eq!(state.ordinal_for_cfi(&cfi), Some(1));
-        let tree = state.annotation_tree([state.ordinal_for_cfi(&cfi)]);
+        let tree = state.epub_chapter_groups([state.ordinal_for_cfi(&cfi)]);
         assert!(tree.other.is_empty());
         assert_eq!(tree.branches[0].children[0].title, "Section");
     }

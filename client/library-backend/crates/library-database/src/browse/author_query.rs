@@ -1,5 +1,5 @@
 //! Relational author selection. Only heading aggregates cross into Rust;
-//! each requested author's ordered membership is loaded on demand.
+//! Author memberships are ordered together for the complete result.
 use super::{BrowseOptions, BrowseRow, invalid_integer_column, ordering, parse_uuid_column};
 use crate::query_methods::text_column;
 use crate::query_methods::uuid_blob_column;
@@ -29,7 +29,6 @@ eligible AS (
         CASE WHEN :search='' THEN 0 ELSE instr(book.search_title,:search)>0 OR instr(book.search_author,:search)>0 END AS text_match
  FROM book JOIN library_book_presence presence ON presence.book_row_id=book.row_id
  WHERE book.deleted_at IS NULL
-   AND (:downloaded=0 OR presence.downloaded=1)
    AND (:formats=0 OR (:formats & book.format)!=0)
    AND (:languages='' OR EXISTS(SELECT 1 FROM book_language language
         WHERE language.book_row_id=book.row_id AND instr(:languages,',' || language.language || ',')>0))
@@ -69,7 +68,7 @@ pub(super) struct AuthorQuery<'a> {
 
 impl Database {
     pub(super) fn author_query<'a>(&'a self, catalog: Option<&'a Connection>, options: &'a BrowseOptions) -> Result<AuthorQuery<'a>, DatabaseError> {
-        let held = if catalog.is_some() { serde_json::to_string(&self.library_book_hashes()?).map_err(DatabaseError::operation)? } else { String::new() };
+        let held = if catalog.is_some() { serde_json::to_string(&self.library_book_hashes()?)? } else { String::new() };
         let empty = catalog.map(|catalog| catalog.query_row("SELECT NOT EXISTS(SELECT 1 FROM catalog_browse_revision)", [], |row| row.get::<_, bool>(0))).transpose()?.unwrap_or(false);
         Ok(AuthorQuery { connection: catalog.unwrap_or(&self.connection), catalog: catalog.is_some(), options, held, empty })
     }
@@ -106,10 +105,10 @@ impl AuthorQuery<'_> {
         let sql = format!("WITH {source} {sql}");
         let mut statement = self.connection.prepare_cached(&sql)?;
         let author = author.map(|id| if self.catalog { Value::Blob(id.as_bytes().to_vec()) } else { Value::Text(id.to_string()) }).unwrap_or(Value::Null);
-        let authors = if self.catalog { serde_json::to_string(&selected.iter().map(|id| id.simple()).collect::<Vec<_>>()) } else { serde_json::to_string(selected) }.map_err(DatabaseError::operation)?;
+        let authors = if self.catalog { serde_json::to_string(&selected.iter().map(|id| id.simple()).collect::<Vec<_>>()) } else { serde_json::to_string(selected) }?;
         let role = &AUTHOR_MARC_RELATOR_CODE.0[..];
         let threshold = f64::from(FINISHED_PROGRESS_THRESHOLD);
-        let parameters: [(&str, &SqlParam<'_>); 11] = [
+        let parameters: [(&str, &SqlParam<'_>); 10] = [
             (":book_ids", &books),
             (":author", &author),
             (":authors", &authors),
@@ -118,7 +117,6 @@ impl AuthorQuery<'_> {
             (":search", &self.options.search),
             (":languages", &self.options.languages),
             (":formats", &self.options.file_types),
-            (":downloaded", &self.options.downloaded_only),
             (":finished", &self.options.hide_finished),
             (":threshold", &threshold),
         ];
@@ -209,7 +207,7 @@ impl AuthorQuery<'_> {
     }
 
     pub(super) fn selected_ordered(&self, selected: &std::collections::BTreeSet<i64>) -> Result<Vec<i64>, DatabaseError> {
-        let ids = serde_json::to_string(selected).map_err(DatabaseError::operation)?;
+        let ids = serde_json::to_string(selected)?;
         let sql = format!("SELECT eligible.row_id FROM eligible WHERE eligible.row_id IN (SELECT value FROM json_each(:book_ids)) ORDER BY {}", self.order());
         let mut books = Vec::with_capacity(selected.len());
         self.read_with_books(&sql, None, &[], &ids, |row| {

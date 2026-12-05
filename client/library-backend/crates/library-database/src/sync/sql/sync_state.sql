@@ -27,17 +27,3 @@ SELECT pull_generation, last_pull_lifecycle_seq, last_pull_field_seq FROM sync_m
 -- param: lifecycle_revision: Option<i64>
 -- param: field_revision: Option<i64>
 UPDATE sync_metadata SET pull_generation=:generation, last_pull_lifecycle_seq=:lifecycle_revision, last_pull_field_seq=:field_revision WHERE singleton=1;
-
--- name: cursor_lifecycle_upsert!
--- param: revision: &str
-INSERT INTO sync_metadata(singleton, last_pull_lifecycle_seq) VALUES (1, :revision) ON CONFLICT(singleton) DO UPDATE SET last_pull_lifecycle_seq = excluded.last_pull_lifecycle_seq;
-
--- name: cursor_lifecycle_clear!
-UPDATE sync_metadata SET last_pull_lifecycle_seq = NULL WHERE singleton = 1;
-
--- name: cursor_field_upsert!
--- param: revision: &str
-INSERT INTO sync_metadata(singleton, last_pull_field_seq) VALUES (1, :revision) ON CONFLICT(singleton) DO UPDATE SET last_pull_field_seq = excluded.last_pull_field_seq;
-
--- name: cursor_field_clear!
-UPDATE sync_metadata SET last_pull_field_seq = NULL WHERE singleton = 1;

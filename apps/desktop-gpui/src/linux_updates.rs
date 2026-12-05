@@ -1,12 +1,12 @@
 //! GPUI binding for the Linux startup/update host. Activation belongs to startup.
 pub use crate::update_binding::{bind_desktop as bind, healthy, trial_pending};
-use update_client::UpdateError;
-use linux_update_host::Host;
-pub use linux_update_host::Startup;
+use native_update_host::Host;
+pub use native_update_host::Startup;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use update_client::UpdateError;
 
 pub use crate::update_entry::candidate_entry;
 

@@ -89,7 +89,7 @@ unmounted.
 
 ```bash
 cargo test --release -p update-client --features native-state
-cargo test --release -p linux-update-host
+cargo test --release -p native-update-host
 cargo test --release -p library-database --lib
 RUSTC_BOOTSTRAP=1 cargo check --release -p desktop-gpui
 ```

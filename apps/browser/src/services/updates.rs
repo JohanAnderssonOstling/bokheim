@@ -2,43 +2,46 @@
 //! only after its preparation and startup/installer lifecycle are available.
 use ui_text::text;
 
+use async_channel::Sender;
 use gpui::prelude::FluentBuilder;
-use gpui::{App, AppContext, Context, Div, ElementId, Entity, ParentElement, Styled, div, px};
+use gpui::{App, AppContext, Context, Div, ElementId, Entity, ParentElement};
 use gpui_component::IconName;
-#[cfg(not(target_arch = "wasm32"))]
-use std::panic::{AssertUnwindSafe, catch_unwind};
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-use std::rc::Rc;
 use ui_components as components;
 use update_client::UpdateError;
 pub use update_client::coordinator::{UpdateAction, UpdateView};
-
-pub type UpdateActionHandler = Rc<dyn Fn(UpdateAction, &mut App)>;
+pub use update_client::worker::{PublishUpdate, UpdateEvent};
 
 pub struct UpdateControls {
     pub(crate) view: UpdateView,
-    pub(crate) action: UpdateActionHandler,
-    worker_failed: bool,
+    actions: Sender<UpdateAction>,
+    restart: Option<PathBuf>,
     /// One availability prompt per shared launch, including across windows.
     prompt_shown: bool,
     message: Option<String>,
     error: Option<String>,
-    update_label: &'static str,
-    install_label: &'static str,
+    user_error: fn(&UpdateError) -> String,
 }
 
 impl UpdateControls {
-    pub fn new(view: UpdateView, action: UpdateActionHandler) -> Self {
-        Self { view, action, worker_failed: false, prompt_shown: false, message: None, error: None, update_label: text!(browse::update), install_label: text!(browse::install) }
-    }
-
-    pub(crate) fn take_available_prompt(&mut self) -> Option<UpdateActionHandler> {
+    pub(crate) fn take_available_prompt(&mut self) -> bool {
         if !matches!(self.view, UpdateView::Available) || self.prompt_shown {
-            return None;
+            return false;
         }
         self.prompt_shown = true;
-        Some(self.action.clone())
+        true
+    }
+
+    pub(crate) fn request(controls: &Entity<Self>, action: UpdateAction, cx: &mut App) {
+        let controls = controls.read(cx);
+        if action == UpdateAction::Restart
+            && let Some(path) = controls.restart.clone()
+        {
+            cx.set_restart_path(path);
+            cx.restart();
+        } else {
+            let _ = controls.actions.try_send(action);
+        }
     }
 
     /// Backend notifications must enter through the platform's normal UI event
@@ -48,9 +51,8 @@ impl UpdateControls {
         if changed {
             self.message = None;
         }
-        if changed || self.worker_failed || self.error.is_some() {
+        if changed || self.error.is_some() {
             self.error = None;
-            self.worker_failed = false;
             self.view = view;
             cx.notify();
         }
@@ -65,100 +67,33 @@ impl UpdateControls {
                 cx.notify();
             }
             UpdateEvent::Failed(error) => {
-                self.error = error;
-                self.worker_failed = true;
+                self.error = Some((self.user_error)(&error));
+                cx.notify();
+            }
+            UpdateEvent::Panicked => {
+                self.error = Some(text!(browse::update_failed_restart_the_application_to_retry).into());
                 cx.notify();
             }
         }
     }
-
-    #[cfg(feature = "kobo")]
-    pub(crate) fn action_labels(&mut self, update: &'static str, install: &'static str) {
-        self.update_label = update;
-        self.install_label = install;
-    }
 }
 
-/// One transport between a native update worker and GPUI. Hosts retain their
-/// startup ownership until the deferred task takes them after healthy().
-pub enum UpdateEvent {
-    View(UpdateView),
-    Status(UpdateView, String),
-    Failed(Option<String>),
-}
-
-pub type PublishUpdate<'a> = dyn Fn(UpdateEvent) -> Result<(), UpdateError> + 'a;
-
+/// Bind backend commands and events to GPUI after startup releases the host.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bind_worker<H: Send + 'static>(
     initial: UpdateView, restart: Option<PathBuf>, automatic_check: bool, take_host: impl FnOnce() -> Option<H> + 'static,
-    mut work: impl FnMut(&mut H, Option<UpdateAction>, &PublishUpdate<'_>) -> Result<UpdateView, UpdateError> + Send + 'static, view: impl Fn(&H) -> UpdateView + Send + 'static,
-    user_error: impl Fn(&UpdateError) -> Option<String> + Send + 'static, cx: &mut App,
+    work: impl FnMut(&mut H, Option<UpdateAction>, &PublishUpdate<'_>) -> Result<UpdateEvent, UpdateError> + Send + 'static, view: impl Fn(&H) -> UpdateView + Send + 'static, user_error: fn(&UpdateError) -> String, cx: &mut App,
 ) -> Entity<UpdateControls> {
     let (actions, requests) = async_channel::unbounded();
     let (events, received) = async_channel::unbounded();
-    let controls = cx.new(|_| {
-        UpdateControls::new(
-            initial,
-            Rc::new(move |action, cx| {
-                if action == UpdateAction::Restart
-                    && let Some(path) = &restart
-                {
-                    cx.set_restart_path(path.clone());
-                    cx.restart();
-                } else {
-                    let _ = actions.try_send(action);
-                }
-            }),
-        )
-    });
+    let controls = cx.new(|_| UpdateControls { view: initial, actions, restart, prompt_shown: false, message: None, error: None, user_error });
     let executor = cx.background_executor().clone();
-    cx.spawn(async move |_| {
-        let Some(mut host) = take_host() else { return };
-        executor
-            .spawn(async move {
-                let publish = |event| events.try_send(event).map_err(|_| UpdateError::from("update UI closed"));
-                let mut automatic = automatic_check;
-                loop {
-                    let action = if std::mem::take(&mut automatic) {
-                        None
-                    } else {
-                        let Ok(action) = requests.recv().await else { break };
-                        Some(action)
-                    };
-                    // Waiting for actions holds no OS thread. Blocking update work
-                    // runs serially on the shared background pool, away from the UI.
-                    let result = match catch_unwind(AssertUnwindSafe(|| work(&mut host, action, &publish))) {
-                        Ok(result) => result,
-                        Err(_) => {
-                            log::error!("update worker panicked");
-                            let _ = publish(UpdateEvent::Failed(Some(text!(browse::update_failed_restart_the_application_to_retry).into())));
-                            break;
-                        }
-                    };
-                    match result {
-                        Ok(view) => {
-                            if publish(UpdateEvent::View(view)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            log::warn!("update work failed: {error}");
-                            let current = view(&host);
-                            let explained = matches!(current, UpdateView::NeedsSpace { .. } | UpdateView::NeedsPermission | UpdateView::WaitingForConnection);
-                            if publish(UpdateEvent::View(current)).is_err() || (!explained && publish(UpdateEvent::Failed(user_error(&error))).is_err()) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })
-            .detach();
-    })
-    .detach();
     let weak = controls.downgrade();
     cx.spawn(async move |cx| {
+        let Some(host) = take_host() else { return };
+        executor.spawn(update_client::worker::run(host, automatic_check, requests, events, work, view)).detach();
         while let Ok(event) = received.recv().await {
+            cx.wait_for_update_slot().await;
             if weak.update(cx, |controls, cx| controls.apply_event(event, cx)).is_err() {
                 break;
             }
@@ -170,14 +105,18 @@ pub fn bind_worker<H: Send + 'static>(
 
 /// Shared action/status presentation for native settings and Kobo settings.
 pub(crate) fn render_row(controls: &Entity<UpdateControls>, id: impl Into<ElementId>, theme: components::BrowserTheme, cx: &App) -> Option<Div> {
+    let target = controls.clone();
     let controls = controls.read(cx);
+    let failed = controls.error.is_some();
+    let update_label = if cfg!(feature = "kobo") { text!(settings::download_update) } else { text!(browse::update) };
+    let install_label = if cfg!(feature = "kobo") { text!(settings::restart_and_install) } else { text!(browse::install) };
     let (message, button) = match &controls.view {
-        UpdateView::Hidden if !controls.worker_failed => return None,
+        UpdateView::Hidden if !failed => return None,
         UpdateView::Hidden => (text!(browse::could_not_continue_update_try_again).into(), Some((text!(browse::check_for_updates), UpdateAction::Check, false))),
-        UpdateView::Available => (text!(browse::update_available).to_owned(), Some((controls.update_label, UpdateAction::Update, false))),
+        UpdateView::Available => (text!(browse::update_available).to_owned(), Some((update_label, UpdateAction::Update, false))),
         UpdateView::Preparing => (text!(browse::preparing_update).into(), Some((text!(browse::update), UpdateAction::Update, true))),
         UpdateView::WaitingForConnection => (text!(browse::check_your_internet_connection_then_retry_the_update).into(), Some((text!(common::retry), UpdateAction::Update, false))),
-        UpdateView::Ready { action } => (text!(browse::update_ready).into(), Some((if *action == UpdateAction::Install { controls.install_label } else { text!(common::restart) }, action.clone(), false))),
+        UpdateView::Ready { action } => (text!(browse::update_ready).into(), Some((if *action == UpdateAction::Install { install_label } else { text!(common::restart) }, action.clone(), false))),
         UpdateView::NeedsSpace { additional_bytes } => {
             (if *additional_bytes == 0 { text!(dictionary::disk_full).into() } else { format!(text!(browse::free_up_to_continue), needed_space(*additional_bytes)) }, Some((text!(common::retry), UpdateAction::Update, false)))
         }
@@ -202,14 +141,13 @@ pub(crate) fn render_row(controls: &Entity<UpdateControls>, id: impl Into<Elemen
         ),
     };
     let message = controls.message.clone().unwrap_or(message);
-    let message = if controls.worker_failed { text!(browse::could_not_continue_update_try_again).to_owned() } else { message };
-    let mut row = div().w_full().flex().flex_col().child({
-        let mut content = div().w_full().px(px(components::SPACE_MD)).py(px(components::SPACE_SM)).min_h(px(56.)).flex().flex_wrap().items_center().justify_between().gap(px(components::SPACE_SM)).child(message);
+    let message = if failed { text!(browse::could_not_continue_update_try_again).to_owned() } else { message };
+    let mut row = components::settings_section(theme).child({
+        let mut content = components::action_row().child(message);
         if let Some((label, action, busy)) = button {
-            let handler = controls.action.clone();
-            let loading = busy && !controls.worker_failed;
-            let label = if controls.worker_failed { text!(common::retry) } else { label };
-            content = content.child(components::browser_settings_header_button(id, label, true, theme).when(loading, |button| button.icon(IconName::LoaderCircle)).loading(loading).on_click(move |_, _, cx| handler(action.clone(), cx)));
+            let loading = busy && !failed;
+            let label = if failed { text!(common::retry) } else { label };
+            content = content.child(components::primary_button(id).label(label).when(loading, |button| button.icon(IconName::LoaderCircle)).loading(loading).on_click(move |_, _, cx| UpdateControls::request(&target, action.clone(), cx)));
         }
         content
     });
@@ -228,27 +166,6 @@ pub(crate) fn needed_space(bytes: u64) -> String {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-
-    #[gpui::test]
-    fn availability_prompt_is_shared_and_survives_rechecks(cx: &mut TestAppContext) {
-        let controls = cx.new(|_| UpdateControls::new(UpdateView::Hidden, Rc::new(|_, _| {})));
-        let other_window = controls.clone();
-        controls.update(cx, |controls, cx| {
-            assert!(controls.take_available_prompt().is_none());
-            controls.apply(UpdateView::Available, cx);
-            assert!(controls.take_available_prompt().is_some());
-        });
-        other_window.update(cx, |controls, cx| {
-            assert!(controls.take_available_prompt().is_none());
-            controls.apply(UpdateView::Checking, cx);
-            controls.apply(UpdateView::Available, cx);
-            controls.apply_event(UpdateEvent::Failed(None), cx);
-            controls.apply(UpdateView::Available, cx);
-            assert!(controls.take_available_prompt().is_none());
-        });
-        let next_launch = cx.new(|_| UpdateControls::new(UpdateView::Available, Rc::new(|_, _| {})));
-        assert!(next_launch.update(cx, |controls, _| controls.take_available_prompt().is_some()));
-    }
 
     struct WorkerHost {
         view: UpdateView,
@@ -281,29 +198,27 @@ mod tests {
                             return Err("fixture failure".into());
                         }
                         host.view = UpdateView::Available;
-                        Ok(host.view.clone())
+                        Ok(UpdateEvent::View(host.view.clone()))
                     },
                     |host| host.view.clone(),
-                    |error| Some(format!("Update failed: {error}")),
+                    |error| format!("Update failed: {error}"),
                     cx,
                 )
             });
-            let action = controls.read_with(cx, |controls, _| controls.action.clone());
             if automatic {
                 assert_eq!(called.recv().await.unwrap(), None);
             }
             cx.update(|cx| {
-                action(UpdateAction::Check, cx);
-                action(UpdateAction::Update, cx);
+                UpdateControls::request(&controls, UpdateAction::Check, cx);
+                UpdateControls::request(&controls, UpdateAction::Update, cx);
             });
             assert_eq!(called.recv().await.unwrap(), Some(UpdateAction::Check));
             assert_eq!(called.recv().await.unwrap(), Some(UpdateAction::Update));
-            cx.condition(&controls, |controls, _| controls.worker_failed).await;
+            cx.condition(&controls, |controls, _| controls.error.is_some()).await;
             assert_eq!(controls.read_with(cx, |controls, _| controls.error.clone()), Some("Update failed: fixture failure".into()));
-            cx.update(|cx| action(UpdateAction::Check, cx));
+            cx.update(|cx| UpdateControls::request(&controls, UpdateAction::Check, cx));
             assert_eq!(called.recv().await.unwrap(), Some(UpdateAction::Check));
-            cx.condition(&controls, |controls, _| !controls.worker_failed && controls.error.is_none()).await;
-            drop(action);
+            cx.condition(&controls, |controls, _| controls.error.is_none()).await;
             drop(controls);
             cx.update(|_| {});
             cx.run_until_parked();

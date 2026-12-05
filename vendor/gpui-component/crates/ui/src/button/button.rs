@@ -4,15 +4,15 @@ use crate::{
     ActiveTheme, Colorize as _, Disableable, FocusableExt as _, Icon, Selectable, Sizable, Size,
     StyleSized, StyledExt,
     button::ButtonIcon,
-    h_flex,
     button::caret::Caret,
+    h_flex,
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
 use gpui::{
-    AnyElement, App, Background, ClickEvent, Corners, Div, Edges, ElementId, Hsla,
-    InteractiveElement, Interactivity, IntoElement, Length, MouseButton, ParentElement, Pixels, RenderOnce,
-    Role, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
-    div, prelude::FluentBuilder as _, px, transparent_white,
+    AnyElement, App, Background, ClickEvent, Corners, Div, Edges, ElementId, FocusHandle, Hsla,
+    InteractiveElement, Interactivity, IntoElement, Length, MouseButton, ParentElement, Pixels,
+    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, Window, div, prelude::FluentBuilder as _, px, transparent_white,
 };
 
 #[derive(Default, Clone, Copy)]
@@ -210,7 +210,11 @@ pub struct Button {
     loading_icon: Option<Icon>,
 
     tab_index: isize,
-    tab_stop: bool,
+    tab_stop: Option<bool>,
+    focus: Option<FocusHandle>,
+    accessible_label: Option<SharedString>,
+    appearance: Option<fn(Self, &mut Window, &mut App) -> Stateful<Div>>,
+    appearance_hover: StyleRefinement,
 }
 
 impl From<Button> for AnyElement {
@@ -254,7 +258,61 @@ impl Button {
             loading_icon: None,
             dropdown_caret: false,
             tab_index: 0,
-            tab_stop: true,
+            tab_stop: None,
+            focus: None,
+            accessible_label: None,
+            appearance: None,
+            appearance_hover: StyleRefinement::default(),
+        }
+    }
+
+    /// Style this native button through an application-supplied renderer.
+    /// Call `render_unstyled` in the renderer to retain native interactions.
+    pub fn appearance(mut self, render: fn(Self, &mut Window, &mut App) -> Stateful<Div>) -> Self {
+        self.appearance = Some(render);
+        self
+    }
+
+    pub fn button_variant(&self) -> ButtonVariant {
+        self.variant
+    }
+
+    pub fn is_unavailable(&self) -> bool {
+        self.disabled || self.loading
+    }
+
+    /// Merge application hover refinements before installing one hover style.
+    pub fn hover(mut self, style: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        if self.appearance.is_some() {
+            self.appearance_hover = style(self.appearance_hover);
+        } else {
+            self.base = self.base.hover(style);
+        }
+        self
+    }
+
+    pub fn take_appearance_hover(&mut self) -> StyleRefinement {
+        std::mem::take(&mut self.appearance_hover)
+    }
+
+    pub fn is_icon_only(&self) -> bool {
+        self.label.is_none() && self.children.is_empty()
+    }
+
+    pub fn focus_handle(&self, window: &mut Window, cx: &mut App) -> FocusHandle {
+        let focus = self.focus.clone().unwrap_or_else(|| {
+            window
+                .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone()
+                .tab_index(self.tab_index)
+        });
+        if let Some(tab_stop) = self.tab_stop {
+            focus.tab_stop(tab_stop)
+        } else if self.focus.is_none() {
+            focus.tab_stop(true)
+        } else {
+            focus
         }
     }
 
@@ -364,7 +422,7 @@ impl Button {
     ///
     /// Default is true.
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
+        self.tab_stop = Some(tab_stop);
         self
     }
 
@@ -433,10 +491,36 @@ impl InteractiveElement for Button {
     fn interactivity(&mut self) -> &mut Interactivity {
         self.base.interactivity()
     }
+
+    fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+}
+
+impl gpui::StatefulInteractiveElement for Button {
+    fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessible_label = Some(label.into());
+        self
+    }
 }
 
 impl RenderOnce for Button {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if let Some(appearance) = self.appearance.take() {
+            return appearance(self, window, cx);
+        }
+        self.render_button(false, window, cx)
+    }
+}
+
+impl Button {
+    /// Render native button behavior with flat content and caller-owned styling.
+    pub fn render_unstyled(self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.render_button(true, window, cx)
+    }
+
+    fn render_button(self, unstyled: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {
         let style: ButtonVariant = self.variant;
         let clickable = self.clickable();
         let is_disabled = self.disabled;
@@ -446,12 +530,15 @@ impl RenderOnce for Button {
             Size::Size(v) => Size::Size(v * 0.75),
             _ => self.size,
         };
-        let has_content = self.icon.is_some() || self.label.is_some() || !self.children.is_empty();
+        let icon_only = self.is_icon_only();
+        let has_content = self.icon.is_some() || !icon_only;
 
-        let focus_handle = window
-            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
-            .read(cx)
-            .clone();
+        let focus_handle = self.focus_handle(window, cx);
+        let accessible_label = self
+            .accessible_label
+            .clone()
+            .or_else(|| self.label.clone())
+            .or_else(|| self.tooltip.as_ref().map(|(label, _)| label.clone()));
         let is_focused = focus_handle.is_focused(window);
 
         let rounding = match self.rounded {
@@ -468,114 +555,111 @@ impl RenderOnce for Button {
             } else {
                 Role::Button
             })
-            .when_some(self.label.as_ref(), |this, label| {
-                this.aria_label(label.clone())
-            })
+            .when_some(accessible_label, |this, label| this.aria_label(label))
             .aria_selected(self.selected)
-            .when(!self.disabled, |this| {
-                this.track_focus(
-                    &focus_handle
-                        .tab_index(self.tab_index)
-                        .tab_stop(self.tab_stop),
-                )
-            })
-            .cursor_default()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .line_height_auto()
-            .cursor_default()
-            .when(
-                !self.disabled && (self.variant.is_link() || self.variant.is_text()),
-                |this| this.cursor_pointer(),
-            )
-            .when(cx.theme().shadow && normal_style.shadow, |this| {
-                this.shadow_xs()
-            })
-            .when(!style.no_padding(), |this| {
-                if self.label.is_none() && self.children.is_empty() {
-                    // Icon Button
-                    match self.size {
-                        Size::Size(px) => this.size(px),
-                        Size::XSmall => this.size_5(),
-                        Size::Small => this.size_6(),
-                        Size::Large | Size::Medium => this.size_8(),
-                    }
-                } else {
-                    // Normal Button
-                    match self.size {
-                        Size::Size(size) => this.px(size * 0.2),
-                        Size::XSmall => this.min_h_5().px_1().when(self.compact, |this| this.min_w_5()),
-                        Size::Small => this
-                            .min_h_6()
-                            .px_2()
-                            .when(self.compact, |this| this.min_w_6().px_1p5()),
-                        Size::Medium => this
-                            .min_h_8()
-                            .px_2p5()
-                            .when(self.compact, |this| this.min_w_8().px_2()),
-                        Size::Large => this
-                            .min_h_8()
-                            .px_3()
-                            .when(self.compact, |this| this.min_w_8().px_2()),
-                    }
-                }
-            })
-            .when(self.border_corners.top_left, |this| {
-                this.rounded_tl(rounding)
-            })
-            .when(self.border_corners.top_right, |this| {
-                this.rounded_tr(rounding)
-            })
-            .when(self.border_corners.bottom_left, |this| {
-                this.rounded_bl(rounding)
-            })
-            .when(self.border_corners.bottom_right, |this| {
-                this.rounded_br(rounding)
-            })
-            .when(self.variant.is_default() || self.outline, |this| {
-                this.when(self.border_edges.left, |this| this.border_l_1())
-                    .when(self.border_edges.right, |this| this.border_r_1())
-                    .when(self.border_edges.top, |this| this.border_t_1())
-                    .when(self.border_edges.bottom, |this| this.border_b_1())
-            })
-            .text_color(normal_style.fg)
-            .when(self.selected, |this| {
-                let selected_style = style.selected(self.outline, cx);
-                this.bg(selected_style.bg)
-                    .border_color(selected_style.border)
-                    .text_color(selected_style.fg)
-            })
-            .when(!self.disabled && !self.selected, |this| {
-                this.border_color(normal_style.border)
-                    .bg(normal_style.bg)
-                    .when(normal_style.underline, |this| this.text_decoration_1())
-                    .hover(|this| {
-                        let hover_style = style.hovered(self.outline, cx);
-                        this.bg(hover_style.bg)
-                            .border_color(hover_style.border)
-                            .text_color(hover_style.fg)
-                    })
-                    .active(|this| {
-                        let active_style = style.active(self.outline, cx);
-                        this.bg(active_style.bg)
-                            .border_color(active_style.border)
-                            .text_color(active_style.fg)
-                    })
-            })
-            .when(self.style.size.height.is_some(), |this| this.min_h_0())
-            .refine_style(&self.style)
-            .when(self.disabled, |this| {
-                this.when(self.selected, |this| this.opacity(0.5))
-                    .when(!self.selected, |this| {
-                        let disabled_style = style.disabled(self.outline, cx);
-                        this.bg(disabled_style.bg)
-                            .text_color(disabled_style.fg)
-                            .border_color(disabled_style.border)
-                    })
-                    .shadow_none()
+            .when(!self.disabled, |this| this.track_focus(&focus_handle))
+            .when(!unstyled, |this| {
+                this.cursor_default()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .line_height_auto()
                     .cursor_default()
+                    .when(
+                        !self.disabled && (self.variant.is_link() || self.variant.is_text()),
+                        |this| this.cursor_pointer(),
+                    )
+                    .when(cx.theme().shadow && normal_style.shadow, |this| {
+                        this.shadow_xs()
+                    })
+                    .when(!style.no_padding(), |this| {
+                        if icon_only {
+                            // Icon Button
+                            match self.size {
+                                Size::Size(px) => this.size(px),
+                                Size::XSmall => this.size_5(),
+                                Size::Small => this.size_6(),
+                                Size::Large | Size::Medium => this.size_8(),
+                            }
+                        } else {
+                            // Normal Button
+                            match self.size {
+                                Size::Size(size) => this.px(size * 0.2),
+                                Size::XSmall => this
+                                    .min_h_5()
+                                    .px_1()
+                                    .when(self.compact, |this| this.min_w_5()),
+                                Size::Small => this
+                                    .min_h_6()
+                                    .px_2()
+                                    .when(self.compact, |this| this.min_w_6().px_1p5()),
+                                Size::Medium => this
+                                    .min_h_8()
+                                    .px_2p5()
+                                    .when(self.compact, |this| this.min_w_8().px_2()),
+                                Size::Large => this
+                                    .min_h_8()
+                                    .px_3()
+                                    .when(self.compact, |this| this.min_w_8().px_2()),
+                            }
+                        }
+                    })
+                    .when(self.border_corners.top_left, |this| {
+                        this.rounded_tl(rounding)
+                    })
+                    .when(self.border_corners.top_right, |this| {
+                        this.rounded_tr(rounding)
+                    })
+                    .when(self.border_corners.bottom_left, |this| {
+                        this.rounded_bl(rounding)
+                    })
+                    .when(self.border_corners.bottom_right, |this| {
+                        this.rounded_br(rounding)
+                    })
+                    .when(self.variant.is_default() || self.outline, |this| {
+                        this.when(self.border_edges.left, |this| this.border_l_1())
+                            .when(self.border_edges.right, |this| this.border_r_1())
+                            .when(self.border_edges.top, |this| this.border_t_1())
+                            .when(self.border_edges.bottom, |this| this.border_b_1())
+                    })
+                    .text_color(normal_style.fg)
+                    .when(self.selected, |this| {
+                        let selected_style = style.selected(self.outline, cx);
+                        this.bg(selected_style.bg)
+                            .border_color(selected_style.border)
+                            .text_color(selected_style.fg)
+                    })
+                    .when(!self.disabled && !self.selected, |this| {
+                        this.border_color(normal_style.border)
+                            .bg(normal_style.bg)
+                            .when(normal_style.underline, |this| this.text_decoration_1())
+                            .hover(|this| {
+                                let hover_style = style.hovered(self.outline, cx);
+                                this.bg(hover_style.bg)
+                                    .border_color(hover_style.border)
+                                    .text_color(hover_style.fg)
+                            })
+                            .active(|this| {
+                                let active_style = style.active(self.outline, cx);
+                                this.bg(active_style.bg)
+                                    .border_color(active_style.border)
+                                    .text_color(active_style.fg)
+                            })
+                    })
+                    .when(self.style.size.height.is_some(), |this| this.min_h_0())
+                    .refine_style(&self.style)
+                    .when(self.disabled, |this| {
+                        this.when(self.selected, |this| this.opacity(0.5))
+                            .when(!self.selected, |this| {
+                                let disabled_style = style.disabled(self.outline, cx);
+                                this.bg(disabled_style.bg)
+                                    .text_color(disabled_style.fg)
+                                    .border_color(disabled_style.border)
+                            })
+                            .shadow_none()
+                            .cursor_default()
+                    })
             })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 // Stop handle any click event when disabled.
@@ -608,36 +692,55 @@ impl RenderOnce for Button {
                     on_hover(hovered, window, cx);
                 })
             })
-            .child({
-                h_flex()
-                    .id("label")
-                    .w_full()
-                    .when(self.style.size.height.is_some_and(|height| height != Length::Auto), |this| this.h_full())
-                    .items_center()
-                    .justify_center()
-                    .button_text_size(self.size)
-                    .map(|this| match self.size {
-                        Size::XSmall => this.gap_1(),
-                        Size::Small => this.gap_1(),
-                        _ => this.gap_2(),
+            .map(|this| {
+                let content = self
+                    .icon
+                    .map(|icon| {
+                        icon.loading_icon(self.loading_icon)
+                            .loading(self.loading)
+                            .with_size(icon_size)
+                            .into_any_element()
                     })
-                    .when_some(self.icon, |this, icon| {
-                        this.child(
-                            icon.loading_icon(self.loading_icon)
-                                .loading(self.loading)
-                                .with_size(icon_size),
-                        )
+                    .into_iter()
+                    .chain(self.label.map(|label| {
+                        if unstyled {
+                            label.into_any_element()
+                        } else {
+                            div().flex_none().child(label).into_any_element()
+                        }
+                    }))
+                    .chain(self.children);
+                if unstyled {
+                    this.children(content)
+                } else {
+                    this.child({
+                        h_flex()
+                            .id("label")
+                            .w_full()
+                            .when(
+                                self.style
+                                    .size
+                                    .height
+                                    .is_some_and(|height| height != Length::Auto),
+                                |this| this.h_full(),
+                            )
+                            .items_center()
+                            .justify_center()
+                            .button_text_size(self.size)
+                            .map(|this| match self.size {
+                                Size::XSmall | Size::Small => this.gap_1(),
+                                _ => this.gap_2(),
+                            })
+                            .children(content)
+                            .when(self.dropdown_caret, |this| {
+                                this.when(has_content, |this| this.justify_between()).child(
+                                    Caret::new(self.size).text_color(normal_style.fg.opacity(0.75)),
+                                )
+                            })
                     })
-                    .when_some(self.label, |this, label| {
-                        this.child(div().flex_none().child(label))
-                    })
-                    .children(self.children)
-                    .when(self.dropdown_caret, |this| {
-                        this.when(has_content, |this| this.justify_between())
-                            .child(Caret::new(self.size).text_color(normal_style.fg.opacity(0.75)))
-                    })
+                }
             })
-            .when(self.loading && !self.disabled, |this| {
+            .when(!unstyled && self.loading && !self.disabled, |this| {
                 this.bg(normal_style.bg.opacity(0.8))
                     .border_color(normal_style.border.opacity(0.8))
                     .text_color(normal_style.fg.opacity(0.8))
@@ -660,7 +763,9 @@ impl RenderOnce for Button {
                     this
                 }
             })
-            .focus_ring(is_focused, px(0.), window, cx)
+            .when(!unstyled, |this| {
+                this.focus_ring(is_focused, px(0.), window, cx)
+            })
     }
 }
 

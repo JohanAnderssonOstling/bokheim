@@ -6,13 +6,14 @@ edition = "2024"
 [features]
 default = ["native-rodio"]
 kobo = ["dep:rodio"]
-native-rodio = ["dep:rodio", "rodio/playback"]
+native-rodio = ["dep:rodio", "rodio/playback", "audio-playback/device"]
 
 [lib]
 path = "src/lib.rs"
 
 [dependencies]
-operation-failure = { path = "../../client/client-protocol/crates/operation-failure", features = ["web"] }
+audio-playback = { path = "../../client/audio-playback", default-features = false }
+operation-failure = { path = "../../client/operation-failure", features = ["web"] }
 base64 = "0.22"
 ui-text = { path = "../ui-text" }
 library-backend = { path = "../../client/library-backend" }
@@ -21,6 +22,7 @@ async-channel = "2"
 futures-util = "0.3"
 library-model = { path = "../../client/library-model" }
 ui-components = { path = "../components", default-features = false }
+ui-html-components = { path = "../ui/html-components" }
 gpui.workspace = true
 gpui-component.workspace = true
 log = "0.4"

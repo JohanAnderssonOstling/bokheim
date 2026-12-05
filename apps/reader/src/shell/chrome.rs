@@ -1,330 +1,328 @@
-//! Window chrome shared by the readers.
+//! Reader chrome: controls, sidebar interaction, rail, and mobile bars.
 //!
-//! What is shared here is composition, not appearance: how a sidebar is placed
-//! beside a document and how dragging its divider is persisted. The panels
-//! themselves stay with each reader, because an EPUB annotation and a PDF
-//! annotation genuinely offer different actions.
+//! Desktop uses an icon rail beside the active panel. On phones, panels open
+//! as sheets between the reader's top and bottom bars.
 
+use super::reader::ReaderView;
+use super::sidebar::keyboard_settings;
+use super::source::{self, Placement as SourcePlacement};
+use crate::settings::{ReaderSettings, SidebarTab};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClickEvent, Context, IntoElement, Window, div, px};
+use gpui::{AnyElement, App, ClickEvent, Context, Div, Focusable, Pixels, Window, div, px};
+use gpui_component::{Disableable, IconName};
 use std::cell::Cell;
+use ui_components::{self as components, READER_RAIL_WIDTH, READER_SIDEBAR_MAX_WIDTH, READER_SIDEBAR_MIN_WIDTH, ReaderDestination, uses_mobile_reader_controls};
+use ui_text::text;
 
-use super::layout::{clamp_reader_sidebar_width, reader_split};
-use super::state_panel::{SidebarTab, adjacent_sidebar_tab};
-use crate::invalidation::Component;
-use crate::settings::ReaderSettings;
-
-/// Smallest divider drag worth persisting, in pixels. Resize events arrive on
-/// every mouse move; sub-pixel jitter must not write to disk.
-const RESIZE_EPSILON: f32 = 1.0;
-
-/// An interaction emitted by the shared reader-surface overlay.
-#[derive(Clone, Copy)]
-pub(crate) enum SurfaceAction {
-    PreviousPage,
-    NextPage,
-    ToggleChrome,
-}
-
-/// Owns panel and mobile-bar visibility and applies window/invalidation effects.
-pub(crate) struct ChromeState {
-    hidden: bool,
+/// Panel visibility shared by every reader format.
+pub(crate) struct ReaderControls {
+    pub(crate) sidebar_tab: SidebarTab,
+    pub(crate) sidebar_open: bool,
+    pub(crate) chrome_visible: bool,
+    #[cfg(all(any(feature = "native-tts", target_arch = "wasm32"), not(feature = "kobo")))]
+    pub(crate) narration_dock_open: bool,
     system_bars_visible: Cell<Option<bool>>,
-    component: Component,
 }
 
-impl ChromeState {
-    pub(crate) fn from_preferences(component: Component, mobile_controls: bool, cx: &App) -> Self {
+impl ReaderControls {
+    pub(crate) fn new<C: 'static>(window: &mut Window, cx: &mut Context<C>) -> Self {
+        super::sidebar::settings_controls::observe_fullscreen(window, cx);
         let preferences = ReaderSettings::preferences(cx);
-        // Restore reading panels, but only open Settings on an explicit request.
-        // Mobile bars can remain visible with their sidebar sheet closed.
-        let hidden = preferences.chrome_hidden || (!mobile_controls && preferences.active_sidebar_tab == SidebarTab::Settings);
-        Self { hidden, system_bars_visible: Cell::new(None), component }
-    }
-
-    pub(crate) fn is_visible(&self) -> bool {
-        !self.hidden
-    }
-
-    /// Includes initial display and search keeping chrome visible after paging.
-    pub(crate) fn sync_system_bars(&self, visible: bool, cx: &App) {
-        if self.system_bars_visible.replace(Some(visible)) != Some(visible) {
-            cx.set_system_bars_visible(visible);
+        Self {
+            #[cfg(all(any(feature = "native-tts", target_arch = "wasm32"), not(feature = "kobo")))]
+            narration_dock_open: false,
+            sidebar_tab: preferences.active_sidebar_tab,
+            sidebar_open: preferences.sidebar_open,
+            chrome_visible: !preferences.chrome_hidden,
+            system_bars_visible: Cell::new(None),
         }
     }
 
-    pub(crate) fn hide<C: 'static>(&mut self, cx: &mut Context<C>) {
-        self.set_hidden(true, cx);
+    pub(crate) fn set_sidebar_open(&mut self, open: bool, cx: &mut App) {
+        self.sidebar_open = open;
+        ReaderSettings::update(cx, |preferences| preferences.sidebar_open = open);
     }
 
-    pub(crate) fn show<C: 'static>(&mut self, cx: &mut Context<C>) {
-        self.set_hidden(false, cx);
+    pub(crate) fn select_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut App) {
+        self.sidebar_tab = tab;
+        self.sidebar_open = true;
+        ReaderSettings::update(cx, |preferences| {
+            preferences.active_sidebar_tab = tab;
+            preferences.sidebar_open = true;
+        });
+    }
+
+    /// Includes initial display and search keeping chrome visible after paging.
+    pub(crate) fn sync_system_bars(&self, cx: &App) {
+        if self.system_bars_visible.replace(Some(self.chrome_visible)) != Some(self.chrome_visible) {
+            cx.set_system_bars_visible(self.chrome_visible);
+        }
     }
 
     /// Moving through the book uncovers the text on phones, where the bars
     /// sit over the page.
-    pub(crate) fn hide_for_motion<C: 'static>(&mut self, window: &Window, cx: &mut Context<C>) {
-        if ui_components::uses_mobile_reader_controls(window) {
-            self.hide(cx);
+    pub(crate) fn hide_chrome_for_motion<C: 'static>(&mut self, window: &Window, cx: &mut Context<C>) {
+        if uses_mobile_reader_controls(window) {
+            self.set_chrome_visible(false, cx);
         }
     }
 
-    /// The tab a sidebar-cycling key selects: the neighbour while the panel is
-    /// showing, otherwise the current tab so the first press only reveals it.
-    pub(crate) fn cycled_sidebar_tab(&self, sidebar_visible: bool, active: SidebarTab, contents_available: bool, direction: i32, window: &Window) -> SidebarTab {
-        let visible = self.is_visible() && (!ui_components::uses_mobile_reader_controls(window) || sidebar_visible);
-        if visible { adjacent_sidebar_tab(active, contents_available, direction) } else { active }
-    }
-
-    pub(crate) fn show_from_touch<C: 'static>(&mut self, cx: &mut Context<C>) -> bool {
-        let was_hidden = self.hidden;
-        self.show(cx);
-        was_hidden
-    }
-
-    pub(crate) fn toggle<C: 'static>(&mut self, cx: &mut Context<C>) {
-        self.set_hidden(!self.hidden, cx);
-    }
-
-    fn set_hidden<C: 'static>(&mut self, hidden: bool, cx: &mut Context<C>) {
-        if self.hidden == hidden {
+    pub(crate) fn set_chrome_visible<C: 'static>(&mut self, visible: bool, cx: &mut Context<C>) {
+        if self.chrome_visible == visible {
             return;
         }
-        self.hidden = hidden;
-        ReaderSettings::update(cx, |preferences| preferences.chrome_hidden = hidden);
-        crate::invalidation::notify(cx, self.component, if hidden { "chrome_hidden" } else { "chrome_shown" });
+        self.chrome_visible = visible;
+        ReaderSettings::update(cx, |preferences| preferences.chrome_hidden = !visible);
+        cx.notify();
     }
 }
 
-/// Builds the platform-specific interaction layer over a reading surface.
-///
-/// Touch readers handle unclaimed document taps in their document container, so
-/// links and images receive them first. Pointer-driven readers use the rail
-/// to open sidebar panels. The legacy Kobo zones only apply without touch
-/// controls; they must not cover the mobile bars or consume document taps.
-pub(crate) fn surface_interactions<C: 'static>(
-    reader_id: &'static str, sidebar_visible: bool, touch_input: bool, cx: &mut Context<C>, on_action: impl Fn(&mut C, SurfaceAction, &mut Window, &mut Context<C>) + Clone + 'static,
-) -> Vec<AnyElement> {
-    if touch_input {
-        return Vec::new();
+/// Edge taps turn pages; the middle half is reserved for reader controls.
+/// `x` is relative to the document surface. Direction follows the physical edge.
+pub(crate) fn page_tap_direction(x: Pixels, width: Pixels) -> Option<bool> {
+    if x < width * 0.25 {
+        Some(false)
+    } else if x > width * 0.75 {
+        Some(true)
+    } else {
+        None
     }
-    if cfg!(feature = "kobo") {
-        if sidebar_visible {
-            return Vec::new();
-        }
-        // No toolbar row sits above these zones any more — the sidebar
-        // overlays the whole surface when it is shown, which the check above
-        // already accounts for.
-        let top = px(0.0);
-        let previous = on_action.clone();
-        let next = on_action.clone();
-        let toggle = on_action;
-        return vec![
-            div()
-                .id(format!("kobo-{reader_id}-previous-page-tap-zone"))
-                .absolute()
-                .left_0()
-                .top(top)
-                .bottom_0()
-                .w(gpui::relative(0.25))
-                .on_click(cx.listener(move |reader, _, window, cx| previous(reader, SurfaceAction::PreviousPage, window, cx)))
-                .into_any_element(),
-            div()
-                .id(format!("kobo-{reader_id}-next-page-tap-zone"))
-                .absolute()
-                .right_0()
-                .top(top)
-                .bottom_0()
-                .w(gpui::relative(0.25))
-                .on_click(cx.listener(move |reader, _, window, cx| next(reader, SurfaceAction::NextPage, window, cx)))
-                .into_any_element(),
-            div()
-                .id(format!("kobo-{reader_id}-toggle-toolbar-tap-zone"))
-                .absolute()
-                .left(gpui::relative(0.25))
-                .right(gpui::relative(0.25))
-                .top(top)
-                .bottom_0()
-                .on_click(cx.listener(move |reader, _, window, cx| toggle(reader, SurfaceAction::ToggleChrome, window, cx)))
-                .into_any_element(),
-        ];
-    }
-    Vec::new()
 }
 
-/// An unclaimed short document tap toggles mobile controls on release. Links, images,
+/// Only unclaimed short document taps navigate or toggle controls. Links, images,
 /// selections, and gestures consume their own input before this check runs.
 pub(crate) fn is_page_tap(event: &ClickEvent) -> bool {
     matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) && event.standard_click()
 }
 
-/// Keeps the desktop rail mounted while the panel opens and closes.
-pub(crate) fn desktop_content(rail: AnyElement, sidebar: Option<AnyElement>, document: AnyElement, window: &Window, cx: &mut App) -> AnyElement {
-    let content = match sidebar {
-        Some(sidebar) => with_sidebar(sidebar, document, false, window, cx),
-        None => document,
-    };
-    div().size_full().min_h_0().min_w_0().flex().child(rail).child(div().flex_1().h_full().min_h_0().min_w_0().child(content)).into_any_element()
-}
+/// Ignore sub-pixel divider movement when persisting the width.
+const RESIZE_EPSILON: f32 = 1.0;
 
-/// Places `sidebar` beside `document`, with a draggable divider whose width is
-/// remembered across windows and sessions.
-///
-/// On Kobo and on a compact window the divider is dropped: the screen is too
-/// narrow to show both, so the sidebar overlays the document instead of
-/// splitting it.
-///
-/// That overlay takes the whole content area rather than a column of
-/// `toc_width`. A partial overlay left a strip of text showing beside it that
-/// could not be read or paged, and the remembered width means nothing on a
-/// screen it was never dragged on. Contents is a place the reader goes to and
-/// comes back from, so it gets the screen while it is open.
-///
-/// The sidebar carries its own header, so there is no toolbar row above the
-/// overlay to leave room for. On a mobile-navigation window the bottom bar
-/// (`shell::page`'s mobile branch) stays visible beneath the sheet, so the
-/// sheet leaves room below it. A `partial` sheet — Settings on a phone — stops
-/// part way up, so the page shows above it while its look is being changed.
-///
-/// On desktop the remembered width is the panel's; the rail is laid out
-/// separately, so dragging the divider never squeezes the rail.
-pub(crate) fn with_sidebar(sidebar: AnyElement, document: AnyElement, partial: bool, window: &Window, cx: &mut App) -> AnyElement {
-    if sidebar_overlays_document(window) {
-        return div().relative().size_full().min_h_0().min_w_0().overflow_hidden().child(document).child(sidebar_sheet(sidebar, partial, window)).into_any_element();
+pub(super) fn set_sidebar_width(width: f32, cx: &mut App) {
+    if (ReaderSettings::preferences(cx).toc_width - width).abs() >= RESIZE_EPSILON {
+        ReaderSettings::update(cx, |preferences| preferences.toc_width = width);
     }
-    let width = fitted_sidebar_width(window, cx);
-    reader_split(sidebar, document, width, 0.0).into_any_element()
 }
 
-/// The sheet overlays the whole reader page, including space reserved for a
-/// hidden dock. Keeping it outside the document column also preserves the
-/// document's height while a sheet is opened and closed.
-pub(crate) fn sidebar_sheet(sidebar: AnyElement, partial: bool, window: &Window) -> AnyElement {
-    let mobile = ui_components::uses_mobile_reader_controls(window);
-    let safe_area = window.insets().effective();
-    let bottom = if mobile { safe_area.bottom + gpui::rems(ui_components::BOTTOM_NAV_HEIGHT_REM).to_pixels(window.rem_size()) } else { px(0.0) };
-    if mobile && partial {
-        let max_height = (window.viewport_size().height * PARTIAL_SHEET_MAX_HEIGHT - safe_area.top - bottom).max(px(0.0));
-        return div().absolute().left_0().right_0().bottom(bottom).max_h(max_height).flex().flex_col().occlude().child(sidebar).into_any_element();
-    }
-    let top = match (mobile, partial) {
-        (true, _) => safe_area.top,
-        (false, _) => px(0.0),
-    };
-    // The sheet's empty space and header must occlude the document as well
-    // as its controls, including the partial Settings sheet.
-    div().absolute().left_0().right_0().top(top).bottom(bottom).occlude().child(sidebar).into_any_element()
+pub(super) fn fitted_sidebar_width(window: &Window, cx: &App) -> f32 {
+    ReaderSettings::preferences(cx).toc_width.min(f32::from(window.viewport_size().width)).clamp(READER_SIDEBAR_MIN_WIDTH, READER_SIDEBAR_MAX_WIDTH)
 }
 
-/// Maximum screen fraction for Settings, before navigation and safe-area insets.
-const PARTIAL_SHEET_MAX_HEIGHT: f32 = 0.75;
-
-#[cfg(test)]
-#[path = "chrome/pointer_tests.rs"]
-mod pointer_tests;
-
-/// The desktop rail stays visible; phones have bars instead.
-fn rail_width(window: &Window) -> f32 {
-    if ui_components::uses_mobile_reader_controls(window) { 0.0 } else { ui_components::READER_RAIL_WIDTH }
-}
-
-/// Persists a new sidebar width, ignoring drags too small to matter.
-pub(crate) fn set_sidebar_width(width: f32, cx: &mut App) -> bool {
-    if !is_meaningful_resize(ReaderSettings::preferences(cx).toc_width, width) {
-        return false;
-    }
-    ReaderSettings::update(cx, |preferences| preferences.toc_width = width)
-}
-
-/// Whether a divider drag moved far enough to be worth persisting.
-fn is_meaningful_resize(current: f32, next: f32) -> bool {
-    (current - next).abs() >= RESIZE_EPSILON
-}
-
-/// Every sidebar tab follows the same saved divider position.
-fn fitted_sidebar_width(window: &Window, cx: &App) -> f32 {
-    let width = ReaderSettings::preferences(cx).toc_width;
-    clamp_reader_sidebar_width(width.min(f32::from(window.viewport_size().width)))
-}
-
-/// The width the document gives up to the rail and any visible panel, used
-/// when sizing overlays against the remaining space.
+/// The width the document gives up to the desktop rail and any visible panel.
+/// Mobile sheets overlay the document without reducing its available width.
 pub(crate) fn sidebar_width(visible: bool, window: &Window, cx: &App) -> f32 {
-    // Compact readers and Kobo float the sidebar above the document rather
-    // than reducing the text viewport to an unusable sliver.
-    let panel_width = if visible && !sidebar_overlays_document(window) { fitted_sidebar_width(window, cx) } else { 0.0 };
-    panel_width + rail_width(window)
+    if uses_mobile_reader_controls(window) {
+        return 0.0;
+    }
+    READER_RAIL_WIDTH + if visible { fitted_sidebar_width(window, cx) } else { 0.0 }
 }
 
-pub(crate) fn sidebar_overlays_document(window: &Window) -> bool {
-    cfg!(feature = "kobo") || ui_components::uses_mobile_reader_controls(window)
+/// Fixed-page formats keep at least 100 pixels of content between their margins.
+pub(crate) fn fixed_page_margins(horizontal: f32, vertical: f32, sidebar_visible: bool, window: &Window, cx: &App) -> (Pixels, Pixels) {
+    let viewport = window.viewport_size();
+    let inset = |requested: f32, available: f32| px(requested.min(((available - 100.0) / 2.0).max(0.0)));
+    (inset(horizontal, f32::from(viewport.width) - sidebar_width(sidebar_visible, window, cx)), inset(vertical, f32::from(viewport.height)))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, rc::Rc};
-
-    use gpui::TestAppContext;
-
-    use crate::settings::ReaderPreferences;
-
-    use super::*;
-
-    #[gpui::test]
-    fn touch_controls_leave_document_taps_and_bars_uncovered(cx: &mut TestAppContext) {
-        cx.new(|cx| {
-            for visible in [false, true] {
-                let overlays = surface_interactions("test-reader", visible, true, cx, |_: &mut (), _, _, _| {});
-                assert!(overlays.is_empty(), "touch readers must receive taps in their document and controls");
-            }
-        });
+impl ReaderView {
+    pub(crate) fn hide_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if components::uses_mobile_reader_controls(window) {
+            self.controls.set_sidebar_open(false, cx);
+        } else {
+            self.controls.set_chrome_visible(false, cx);
+        }
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
-    #[gpui::test]
-    fn pointer_readers_have_no_sidebar_activation_area(cx: &mut TestAppContext) {
-        if cfg!(feature = "kobo") {
+    pub(crate) fn sidebar_tab(&self) -> SidebarTab {
+        let tab = self.controls.sidebar_tab;
+        if self.available_tabs().contains(&tab) { tab } else { self.available_tabs()[0] }
+    }
+
+    pub(crate) fn sidebar_visible(&self, window: &Window) -> bool {
+        self.controls.chrome_visible && (!components::uses_mobile_reader_controls(window) || self.controls.sidebar_open)
+    }
+
+    pub(crate) fn select_sidebar_tab(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.available_tabs().contains(&tab) {
             return;
         }
-        cx.new(|cx| {
-            for visible in [false, true] {
-                let overlays = surface_interactions("test-reader", visible, false, cx, |_: &mut (), _, _, _| {});
-                assert!(overlays.is_empty());
+        if !self.sidebar_visible(window) || self.sidebar_tab() != tab {
+            self.focus_document(window, cx);
+        }
+        self.controls.select_sidebar_tab(tab, cx);
+        self.controls.set_chrome_visible(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sidebar_tab(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_visible(window) && self.sidebar_tab() == tab { self.hide_sidebar(window, cx) } else { self.select_sidebar_tab(tab, window, cx) }
+    }
+
+    #[cfg(not(all(any(feature = "native-tts", target_arch = "wasm32"), not(feature = "kobo"))))]
+    pub(crate) fn tts_available(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(all(any(feature = "native-tts", target_arch = "wasm32"), not(feature = "kobo"))))]
+    pub(crate) fn press_tts(&mut self, _cx: &mut Context<Self>) {}
+}
+
+fn panel_destination(tab: SidebarTab) -> ReaderDestination {
+    match tab {
+        SidebarTab::Contents => ReaderDestination::Contents,
+        SidebarTab::Notes => ReaderDestination::Notes,
+        SidebarTab::Bookmarks => ReaderDestination::Bookmarks,
+        SidebarTab::Search => ReaderDestination::Search,
+        SidebarTab::Description => ReaderDestination::Description,
+        SidebarTab::Settings => ReaderDestination::Settings,
+    }
+}
+
+impl ReaderView {
+    pub(crate) fn render_sidebar(&self, mut body: AnyElement, theme: components::BrowserTheme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mobile = components::uses_mobile_reader_controls(window);
+        let desktop_settings = self.sidebar_tab() == SidebarTab::Settings && !mobile;
+        if desktop_settings {
+            body = keyboard_settings::with_keyboard_settings(body, window, cx);
+        }
+        let active = self.sidebar_tab();
+        let fit_content = active == SidebarTab::Settings && mobile;
+        let header = if desktop_settings {
+            components::reader_panel_header_content(keyboard_settings::header(window, cx), theme).when(!cfg!(feature = "kobo"), |header| header.pl_0())
+        } else {
+            components::reader_panel_header(panel_destination(active).label(), theme)
+        }
+        .when(active == SidebarTab::Search, |header| header.child(self.render_search_header(theme, cx)))
+        .when(active == SidebarTab::Bookmarks, |header| header.child(self.render_bookmark_button(cx)));
+        #[cfg(feature = "kobo")]
+        let header = header.when(active == SidebarTab::Settings, |header| {
+            header.h(gpui::rems(components::topbar_height_rem())).when_some(self.device_controls.clone(), |header, controls| header.child(div().key_context("ReaderDeviceControls").flex_none().child(controls)))
+        });
+        let header = header.child(components::icon_button("reader-sidebar-close", components::shortcut_tooltip(text!(reader::close_sidebar), "escape"), IconName::Close).debug_selector(|| "reader-sidebar-close".into()).on_click(
+            cx.listener(|reader, _, window, cx| {
+                cx.stop_propagation();
+                reader.hide_sidebar(window, cx);
+            }),
+        ));
+
+        let body = div().tab_group().child(body);
+        components::reader_sidebar(header, body, fit_content, theme).key_context("ReaderSidebar").on_action(cx.listener(|reader, _: &crate::CloseSearch, window, cx| reader.hide_sidebar(window, cx))).into_any_element()
+    }
+
+    fn history_button(&self, forward: bool, cx: &Context<Self>) -> components::Button {
+        let (back_available, forward_available) = self.history_availability();
+        let (id, label, shortcut, icon, available) = if forward {
+            ("reader-history-forward", text!(common::forward), "reader.forward", IconName::ArrowRight, forward_available)
+        } else {
+            ("reader-history-back", text!(common::back), "reader.back", IconName::ArrowLeft, back_available)
+        };
+        components::icon_button(id, components::configured_shortcut_tooltip(label, shortcut, cx), icon).debug_selector(move || id.into()).disabled(!available).on_click(cx.listener(move |reader, _, window, cx| {
+            cx.stop_propagation();
+            reader.navigate_history(forward, window, cx);
+        }))
+    }
+
+    /// Touch readers expose available reading-history directions at the page edges while
+    /// the controls are showing, without putting a hit target over the text.
+    pub(crate) fn render_history_controls(&self, theme: components::BrowserTheme, cx: &Context<Self>) -> Vec<AnyElement> {
+        let history = self.history_availability();
+        [false, true]
+            .into_iter()
+            .filter(|forward| if *forward { history.1 } else { history.0 })
+            .map(|forward| {
+                let button = self.history_button(forward, cx).size(gpui::rems(components::TOUCH_TARGET_REM)).rounded_full().border_1().border_color(theme.rule).bg(theme.page_bg).occlude();
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .when(forward, |edge| edge.right(px(components::SPACE_SM)))
+                    .when(!forward, |edge| edge.left(px(components::SPACE_SM)))
+                    .child(button)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The desktop rail: library, panels and reading history, then settings,
+    /// reading aloud and the progress ring at the foot.
+    pub(crate) fn render_rail(&self, progress_fraction: f32, progress_detail: String, theme: components::BrowserTheme, window: &Window, cx: &Context<Self>) -> Div {
+        let active = self.sidebar_visible(window).then(|| self.sidebar_tab());
+        let item = |tab: SidebarTab| {
+            let index = tab as usize;
+            let destination = panel_destination(tab);
+            components::icon_button(("reader-rail", index), destination.tooltip(destination.label(), cx), destination.icon())
+                .aria_label(destination.label())
+                .debug_selector(move || format!("reader-rail-{index}"))
+                .on_click(cx.listener(move |reader, _, window, cx| reader.toggle_sidebar_tab(tab, window, cx)))
+        };
+        let mut rail = components::reader_rail(theme)
+            .debug_selector(|| "reader-rail".into())
+            .when(active.is_some(), |rail| rail.key_context("ReaderSidebar"))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                components::icon_button("reader-rail-library", ReaderDestination::Library.tooltip(self.close_label(), cx), ReaderDestination::Library.icon())
+                    .aria_label(self.close_label())
+                    .on_click(cx.listener(|reader, _, window, cx| reader.close_reader(window, cx))),
+            )
+            .child(div().flex_none().h(px(components::SPACE_SM)));
+        for &tab in self.available_tabs() {
+            if tab != SidebarTab::Settings {
+                rail = rail.child(item(tab));
             }
-        });
+        }
+        rail = rail
+            .child(self.history_button(false, cx))
+            .child(self.history_button(true, cx))
+            .children(source::actions(self.source_url(), SourcePlacement::Reader, window, cx))
+            .child(components::reader_content())
+            .child(item(SidebarTab::Settings));
+        if self.tts_available() {
+            rail = rail.child(
+                components::icon_button("reader-rail-tts", ReaderDestination::Tts.tooltip(text!(reader::read_aloud), cx), ReaderDestination::Tts.icon())
+                    .aria_label(text!(reader::read_aloud))
+                    .on_click(cx.listener(|reader, _, _, cx| reader.press_tts(cx))),
+            );
+        }
+        let percent = format!("{:.0}", progress_fraction * 100.0);
+        rail.child(components::reader_progress_ring(progress_fraction, percent, progress_detail, theme))
     }
 
-    #[gpui::test]
-    fn saved_settings_does_not_open_on_entry(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let preferences = ReaderPreferences { active_sidebar_tab: SidebarTab::Settings, sidebar_open: true, ..Default::default() };
-            cx.set_global(ReaderSettings { preferences, save: Rc::new(|_, _, _| {}) });
-            assert!(!ChromeState::from_preferences(Component::ReaderShell, false, cx).is_visible());
-            assert!(ChromeState::from_preferences(Component::ReaderShell, true, cx).is_visible(), "closing the sheet must leave mobile bars visible");
-            assert_eq!(super::super::state_panel::SidebarState::from_preferences(cx).active(), None);
-        });
-        let chrome = cx.new(|cx| ChromeState::from_preferences(Component::ReaderShell, false, cx));
-        chrome.update(cx, |chrome, cx| {
-            chrome.show(cx);
-            assert!(chrome.is_visible(), "Settings can still be explicitly opened");
-        });
+    /// The touch reader's top bar: reading history, book and chapter, progress and
+    /// search, plus a library button where native Back is unavailable.
+    pub(crate) fn render_top_bar(&self, chapter: String, progress_fraction: f32, theme: components::BrowserTheme, cx: &Context<Self>) -> AnyElement {
+        components::ruled_topbar(theme)
+            .when(cfg!(feature = "kobo") || !components::has_native_back_button(), |bar| {
+                bar.child(
+                    components::icon_button("reader-top-library", ReaderDestination::Library.tooltip(self.close_label(), cx), ReaderDestination::Library.icon()).on_click(cx.listener(|reader, _, window, cx| reader.close_reader(window, cx))),
+                )
+            })
+            .child(components::reader_top_bar_progress(format!(text!(reader::percent_rounded), percent = progress_fraction * 100.0), theme))
+            .child(components::reader_top_bar_title(self.title.clone(), chapter, theme))
+            .when(self.available_tabs().contains(&SidebarTab::Search), |bar| {
+                bar.child(
+                    components::icon_button("reader-top-search", ReaderDestination::Search.tooltip(ReaderDestination::Search.label(), cx), ReaderDestination::Search.icon())
+                        .on_click(cx.listener(|reader, _, window, cx| reader.toggle_sidebar_tab(SidebarTab::Search, window, cx))),
+                )
+            })
+            .into_any_element()
     }
 
-    #[gpui::test]
-    fn reader_reopens_with_saved_chrome_visibility(cx: &mut TestAppContext) {
-        let saved = Rc::new(RefCell::new(ReaderPreferences::default()));
-        let save_target = saved.clone();
-        cx.update(|cx| {
-            cx.set_global(ReaderSettings { preferences: saved.borrow().clone(), save: Rc::new(move |preferences, _, _| *save_target.borrow_mut() = preferences) });
-        });
-        let chrome = cx.new(|cx| ChromeState::from_preferences(Component::ReaderShell, false, cx));
-        chrome.update(cx, |chrome, cx| chrome.hide(cx));
-        assert!(saved.borrow().chrome_hidden);
-        let reopened = cx.new(|cx| ChromeState::from_preferences(Component::PdfShell, false, cx));
-        reopened.update(cx, |chrome, cx| {
-            assert!(!chrome.is_visible());
-            chrome.show(cx);
-        });
-        assert!(!saved.borrow().chrome_hidden);
-        cx.update(|cx| assert!(ChromeState::from_preferences(Component::ReaderShell, false, cx).is_visible()));
+    /// The phone's bar below the page: Contents, Notes, Settings and reading
+    /// aloud. Tapping the open sheet's action closes it.
+    pub(crate) fn render_bottom_bar(&self, id: &'static str, theme: components::BrowserTheme, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let active = self.sidebar_visible(window).then(|| self.sidebar_tab());
+        let mut bar = components::bottom_navigation(theme).id(id);
+        // Search is in the top bar.
+        for &tab in self.available_tabs().iter().filter(|tab| **tab != SidebarTab::Search) {
+            bar = bar.child(components::reader_bottom_bar_item((id, tab as usize), panel_destination(tab), active == Some(tab), theme, cx).on_click(cx.listener(move |reader, _, window, cx| reader.toggle_sidebar_tab(tab, window, cx))));
+        }
+        if self.tts_available() {
+            bar = bar.child(components::reader_bottom_bar_item((id, usize::MAX), ReaderDestination::Tts, false, theme, cx).on_click(cx.listener(|reader, _, _, cx| reader.press_tts(cx))));
+        }
+        bar.children(source::actions(self.source_url(), SourcePlacement::Reader, window, cx)).into_any_element()
     }
 }

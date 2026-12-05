@@ -1,48 +1,42 @@
 //! Shared physical placement, upload intent, and validated library-relative paths.
 
 use content_address::{BookId, ContentHash};
-use std::error::Error;
 use std::fmt;
+use std::io;
 
 /// "/book.epub" at the library root, "/a/b/book.epub" below it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelativeBookPath(String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RelativeBookPathError;
-
-impl fmt::Display for RelativeBookPathError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("book path must be a non-empty library-relative path without traversal")
-    }
+fn invalid_relative_path(kind: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{kind} path must be a non-empty library-relative path without traversal"))
 }
-impl Error for RelativeBookPathError {}
 
 impl RelativeBookPath {
-    pub fn parse(value: &str) -> Result<Self, RelativeBookPathError> {
+    pub fn parse(value: &str) -> io::Result<Self> {
         Self::validate(value)?;
         let relative = value.strip_prefix('/').unwrap_or(value);
         Ok(Self(format!("/{relative}")))
     }
     /// Check a stored path without allocating a normalized path value.
-    pub fn validate(value: &str) -> Result<(), RelativeBookPathError> {
+    pub fn validate(value: &str) -> io::Result<()> {
         if value.is_empty() || value.contains(['\\', ':']) || value.chars().any(char::is_control) {
-            return Err(RelativeBookPathError);
+            return Err(invalid_relative_path("book"));
         }
         let relative = value.strip_prefix('/').unwrap_or(value);
         if relative.is_empty() || relative.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-            return Err(RelativeBookPathError);
+            return Err(invalid_relative_path("book"));
         }
         Ok(())
     }
     /// Check a placement without joining its folder and file name. An empty
     /// folder denotes the library root.
-    pub fn validate_in_folder(folder: &str, file_name: &str) -> Result<(), RelativeBookPathError> {
+    pub fn validate_in_folder(folder: &str, file_name: &str) -> io::Result<()> {
         if !folder.is_empty() {
             Self::validate(folder)?;
         }
         if file_name.starts_with('/') {
-            return Err(RelativeBookPathError);
+            return Err(invalid_relative_path("book"));
         }
         Self::validate(file_name)
     }
@@ -53,11 +47,11 @@ impl RelativeBookPath {
         self.0.rsplit_once('/').map_or(self.0.as_str(), |(_, name)| name)
     }
     /// A path inside this one, such as an MP3 folder's track.
-    pub fn join(&self, relative: &str) -> Result<Self, RelativeBookPathError> {
+    pub fn join(&self, relative: &str) -> io::Result<Self> {
         Self::parse(&format!("{}/{relative}", self.0))
     }
     /// The sibling path named `name`.
-    pub fn with_file_name(&self, name: &str) -> Result<Self, RelativeBookPathError> {
+    pub fn with_file_name(&self, name: &str) -> io::Result<Self> {
         let parent = self.0.rsplit_once('/').map_or("", |(parent, _)| parent);
         Self::parse(&format!("{parent}/{name}"))
     }
@@ -98,34 +92,24 @@ pub struct BookUploadIntent {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RelativeDirPath(String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RelativeDirPathError;
-
-impl fmt::Display for RelativeDirPathError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("directory path must be a non-empty library-relative path without traversal")
-    }
-}
-impl Error for RelativeDirPathError {}
-
 impl RelativeDirPath {
-    pub fn parse(value: &str) -> Result<Self, RelativeDirPathError> {
+    pub fn parse(value: &str) -> io::Result<Self> {
         if value.is_empty() || value.contains(['\\', ':']) || value.chars().any(char::is_control) {
-            return Err(RelativeDirPathError);
+            return Err(invalid_relative_path("directory"));
         }
         let relative = value.strip_prefix('/').unwrap_or(value);
         if relative.is_empty() || relative.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-            return Err(RelativeDirPathError);
+            return Err(invalid_relative_path("directory"));
         }
         Ok(Self(relative.to_owned()))
     }
     pub fn as_str(&self) -> &str {
         &self.0
     }
-    pub fn from_components<'a>(components: impl IntoIterator<Item = &'a str>) -> Result<Self, RelativeDirPathError> {
+    pub fn from_components<'a>(components: impl IntoIterator<Item = &'a str>) -> io::Result<Self> {
         Self::parse(&components.into_iter().collect::<Vec<_>>().join("/"))
     }
-    pub fn join_file(&self, file_name: &str) -> Result<RelativeBookPath, RelativeBookPathError> {
+    pub fn join_file(&self, file_name: &str) -> io::Result<RelativeBookPath> {
         RelativeBookPath::parse(&format!("{}/{}", self.0, file_name))
     }
 }
@@ -171,6 +155,8 @@ mod tests {
 /// The resulting file location and fingerprint after staged bytes are published.
 #[derive(Clone, Debug)]
 pub struct PublishedStagedBook {
+    /// Observed bytes on disk, independent of canonical archive/transfer size.
+    pub physical_size_bytes: Option<u64>,
     pub name: String,
     pub relative_path: String,
     pub published: bool,

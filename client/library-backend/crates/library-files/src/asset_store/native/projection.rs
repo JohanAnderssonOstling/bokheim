@@ -3,8 +3,8 @@ use client_platform_native::filesystem::parent_directory;
 #[cfg(not(target_arch = "wasm32"))]
 use client_platform_runtime::filesystem as fs;
 use fs::OpenOptions;
+pub(crate) use library_model::DirId;
 use std::io::ErrorKind;
-pub(crate) use sync_common::DirId;
 // Native asset-store projections. The shared model owns paths;
 // these snapshots remember which physical paths this device has materialized.
 pub(crate) fn readable_path(handle: &Handle, name: String) -> Result<Option<PathBuf>, AssetStoreError> {
@@ -12,18 +12,16 @@ pub(crate) fn readable_path(handle: &Handle, name: String) -> Result<Option<Path
         return Ok(None);
     }
     if name.starts_with("book/") {
-        return Err(AssetStoreError::operation("native books require explicit paths"));
+        return Err(AssetStoreError::other("native books require explicit paths"));
     }
     let path = handle.assets_root.join(name);
     if fs::is_file(&path) {
         return Ok(Some(path));
     }
-    root_available(handle);
     Ok(None)
 }
 
-/// The same selection drives eviction and its disk-space review. Other files
-/// in an audiobook folder belong to the user and are left in place.
+/// Select book files for eviction, leaving unrelated files in audiobook folders.
 /// Explicit eviction trusts the recorded paths without revalidating content.
 pub(crate) fn book_eviction_files(path: &Path) -> Result<Vec<PathBuf>, AssetStoreError> {
     let metadata = match fs::symlink_metadata(path) {
@@ -37,10 +35,11 @@ pub(crate) fn book_eviction_files(path: &Path) -> Result<Vec<PathBuf>, AssetStor
     if !metadata.is_dir() {
         return Ok(Vec::new());
     }
-    let mut files = audiobook_folder::discover(path)?.into_iter().map(|track| track.path).collect::<Vec<_>>();
-    files.extend([audiobook_folder::discover_nfo(path)?, audiobook_folder::discover_cue(path)?, audiobook_folder::discover_cover(path)?].into_iter().flatten().map(|sidecar| sidecar.path));
+    let mut inventory = audiobook_folder::FolderInventory::read(path)?;
+    let mut files = inventory.tracks()?.into_iter().map(|track| track.path).collect::<Vec<_>>();
+    files.extend([inventory.nfo()?, inventory.cue()?, inventory.cover()?].into_iter().flatten().map(|sidecar| sidecar.path));
     let mapping = path.join(audiobook_folder::PATH_MAPPING_FILE);
-    if fs::try_exists(&mapping)? {
+    if inventory.has_mapping() {
         files.push(mapping);
     }
     Ok(files)
@@ -48,7 +47,7 @@ pub(crate) fn book_eviction_files(path: &Path) -> Result<Vec<PathBuf>, AssetStor
 
 pub(crate) fn evict_book_files(handle: &Handle, relative_paths: &[RelativeBookPath]) -> Result<(), AssetStoreError> {
     if !root_available(handle) {
-        return Err(AssetStoreError::operation("library storage is unavailable"));
+        return Err(AssetStoreError::other("library storage is unavailable"));
     }
     for relative in relative_paths {
         let path = placement_path(handle, relative);
@@ -91,7 +90,7 @@ pub(crate) fn directory_entry_stamp(path: &Path) -> Result<Option<DirectoryEntry
     }
 }
 
-pub(crate) struct PreparedDirectory {
+pub struct PreparedDirectory {
     pub(crate) id: DirId,
     pub(crate) chosen: Option<String>,
     pub(crate) destination: PathBuf,
@@ -117,11 +116,11 @@ impl PreparedDirectory {
         let owned = marker_exists && fs::read_to_string(&marker)?.trim() == id.to_string();
         let chosen = if exists && !owned {
             let occupied = fs::read_dir(parent_directory(&destination)?)?.map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned())).collect::<Result<Vec<_>, _>>()?;
-            let chosen = library_replica::unique_folder_name(name, occupied.iter().chain(sibling_names).map(String::as_str));
+            let chosen = library_model::unique_folder_name(name, occupied.iter().chain(sibling_names).map(String::as_str));
             destination.set_file_name(&chosen);
             exists = record(&destination)?;
             if exists {
-                return Err(AssetStoreError::operation("folder destination changed during inspection"));
+                return Err(AssetStoreError::other("folder destination changed during inspection"));
             }
             Some(chosen)
         } else {
@@ -136,7 +135,7 @@ impl PreparedDirectory {
                     let marker = source.join(".biblos_uuid");
                     record(&marker)?;
                     if fs::read_to_string(&marker)?.trim() != id.to_string() {
-                        return Err(AssetStoreError::operation("folder identity changed before materialization"));
+                        return Err(AssetStoreError::other("folder identity changed before materialization"));
                     }
                     Some(source)
                 } else {
@@ -153,14 +152,29 @@ impl PreparedDirectory {
 }
 
 impl PreparedDirectory {
-    pub(crate) fn publish(&self) -> Result<bool, AssetStoreError> {
+    pub fn renamed_to(&self) -> Option<&str> {
+        self.chosen.as_deref()
+    }
+
+    /// Interactive commands have already chosen a database name. Never create
+    /// a differently named folder and then reject its logical commit.
+    pub fn publish_exact(self) -> Result<(), AssetStoreError> {
+        if self.chosen.is_some() {
+            return Err(AssetStoreError::other("destination folder is occupied; please try again"));
+        }
+        self.publish().map(|_| ())
+    }
+
+    /// Return whether the folder is physically materialized. External changes
+    /// since inspection abort publication so the next batch can inspect again.
+    pub fn publish(self) -> Result<bool, AssetStoreError> {
         for (path, stamp) in &self.inspected {
             if directory_entry_stamp(path)? != *stamp {
-                return Ok(false);
+                return Err(AssetStoreError::other("folder changed after inspection; resume next batch"));
             }
         }
         if self.missing_external {
-            return Ok(true);
+            return Ok(false);
         }
         if let Some(source) = &self.source {
             crate::filesystem::rename_entry(source, &self.destination)?;
@@ -183,10 +197,10 @@ impl PreparedDirectory {
 pub(crate) fn create_directory(handle: &Handle, relative: &str, id: DirId) -> Result<String, AssetStoreError> {
     use std::io::Write;
     let requested = library_path(handle, relative);
-    let parent = requested.parent().ok_or_else(|| AssetStoreError::operation("folder has no parent"))?;
-    let name = requested.file_name().and_then(|name| name.to_str()).ok_or_else(|| AssetStoreError::operation("invalid folder name"))?;
+    let parent = requested.parent().ok_or_else(|| AssetStoreError::other("folder has no parent"))?;
+    let name = requested.file_name().and_then(|name| name.to_str()).ok_or_else(|| AssetStoreError::other("invalid folder name"))?;
     let occupied = fs::read_dir(parent)?.map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned())).collect::<Result<Vec<_>, _>>()?;
-    for chosen in library_replica::folder_name_candidates(name, occupied.iter().map(String::as_str)) {
+    for chosen in library_model::folder_name_candidates(name, occupied.iter().map(String::as_str)) {
         let destination = parent.join(&chosen);
         match fs::create_dir(&destination) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {

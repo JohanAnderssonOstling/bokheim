@@ -3,7 +3,7 @@
 use crate::matching::NormalizedTitle;
 use crate::{
     matching::{author_credits, author_names_compatible_with_title, matching_author_count, matching_edition_author_count, title_qualifiers, title_substring_keys},
-    Classification, ClassificationEvidence, ClassificationMethod, ClassificationScheme, ClassificationSource, EditionIdentityQuery, EditionIdentityResult, EditionIdentityStatus,
+    Classification, ClassificationEvidence, ClassificationMethod, ClassificationScheme, EditionIdentityQuery, EditionIdentityResult, EvidenceScope, IdentityStatus,
 };
 use std::collections::BTreeSet;
 
@@ -55,7 +55,7 @@ pub fn classifications(query: &EditionIdentityQuery, result: &EditionIdentityRes
         ranked.candidates.retain(|c| matching_edition_author_count(query, c) == best);
     }
     let result = &ranked;
-    if result.status != EditionIdentityStatus::Ambiguous || result.query_id != query.query_id || result.candidates_truncated || result.candidates.len() < 2 {
+    if result.status != IdentityStatus::Ambiguous || result.query_id != query.query_id || result.candidates_truncated || result.candidates.len() < 2 {
         return Vec::new();
     }
     let title = title_key(&query.title);
@@ -111,7 +111,7 @@ pub(crate) fn candidate_classifications<'a>(candidates: impl IntoIterator<Item =
             }
         }
     }
-    codes.into_iter().map(|(notation, evidence)| Classification { notation, scheme: ClassificationScheme::LibraryOfCongress, source: ClassificationSource::Work, evidence }).collect()
+    codes.into_iter().map(|(notation, evidence)| Classification { notation, scheme: ClassificationScheme::LibraryOfCongress, source: EvidenceScope::Work, evidence }).collect()
 }
 
 /// Prefer a unique exact title unless known authors conflict. Multiple exact
@@ -122,7 +122,7 @@ pub fn resolved_classifications(query: &EditionIdentityQuery, result: &EditionId
     if !agreed.is_empty() {
         return agreed;
     }
-    if result.status != EditionIdentityStatus::Ambiguous || result.candidates.is_empty() || result.candidates_truncated || result.query_id != query.query_id {
+    if result.status != IdentityStatus::Ambiguous || result.candidates.is_empty() || result.candidates_truncated || result.query_id != query.query_id {
         return vec![];
     }
     let known_authors = |authors: &[String]| author_credits(authors).into_iter().filter(|name| !matches!(name.trim().to_ascii_lowercase().as_str(), "" | "unknown" | "untitled")).collect::<Vec<_>>();
@@ -164,7 +164,7 @@ pub fn resolved_classifications(query: &EditionIdentityQuery, result: &EditionId
         // A single shortened-name donor needs its own classification. A
         // work-only inherited code may belong to an adaptation of that work.
         let mut direct = (*matches[0]).clone();
-        direct.classifications.retain(|code| code.source == ClassificationSource::ExactEdition);
+        direct.classifications.retain(|code| code.source == EvidenceScope::ExactEdition);
         return candidate_classifications(std::iter::once(&direct), ClassificationMethod::VerifiedShortCreditEdition);
     }
     candidate_classifications(
@@ -194,7 +194,7 @@ fn surname_matches(surname: &str, authors: &[String]) -> bool {
 mod tests {
     use super::*;
     use crate::{EditionIdentityMatch, EditionTitleMatch};
-    fn code(value: &str, source: ClassificationSource) -> Classification {
+    fn code(value: &str, source: EvidenceScope) -> Classification {
         Classification { notation: value.into(), scheme: ClassificationScheme::LibraryOfCongress, source, evidence: vec![] }
     }
     fn fixture() -> (EditionIdentityQuery, EditionIdentityResult) {
@@ -222,12 +222,12 @@ mod tests {
                 matched_publisher: year == 2020,
                 matched_book_year: year == 2004,
                 classifications: vec![
-                    code("N5300", ClassificationSource::ExactEdition),
-                    code(if year == 2004 { "N7425 .A646 2004" } else { "N7480 .A773 2010" }, if year == 2004 { ClassificationSource::ExactEdition } else { ClassificationSource::Work }),
+                    code("N5300", EvidenceScope::ExactEdition),
+                    code(if year == 2004 { "N7425 .A646 2004" } else { "N7480 .A773 2010" }, if year == 2004 { EvidenceScope::ExactEdition } else { EvidenceScope::Work }),
                 ],
             })
             .collect();
-        (query, EditionIdentityResult { authority_subjects: None, sibling_subjects: None, query_id: "art".into(), status: EditionIdentityStatus::Ambiguous, matched: None, candidates, candidates_truncated: false })
+        (query, EditionIdentityResult { authority_subjects: None, sibling_subjects: None, query_id: "art".into(), status: IdentityStatus::Ambiguous, matched: None, candidates, candidates_truncated: false })
     }
     #[test]
     fn duplicate_exact_titles_with_different_subjects_still_need_evidence() {

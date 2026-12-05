@@ -1,7 +1,6 @@
 //! Reconcile Bokheim's marks in a PDF while preserving other annotations.
 use crate::{MetadataResult, PdfSourceIdentity};
 use book_model::{Annotation, AnnotationStyle};
-use content_address::BookId;
 use lopdf::{
     content::{Content, Operation},
     dictionary, Document, Object, ObjectId, Stream,
@@ -11,24 +10,17 @@ use std::{
     io::{Read, Seek, Write},
 };
 
-/// A parsed PDF retained while preparing and writing current annotations.
-/// Reusing it avoids loading all document objects a second time.
-pub struct PreparedPdfAnnotationExport {
-    document: Document,
-}
-impl PreparedPdfAnnotationExport {
-    pub fn source_identity(&self) -> Option<PdfSourceIdentity> {
-        crate::pdf_source_identity::from_document(&self.document)
-    }
-
-    pub fn write(self, writer: impl Write, source: PdfSourceIdentity, annotations: &[Annotation]) -> MetadataResult<()> {
-        write_document_annotations(self.document, writer, source, annotations)
-    }
-}
-
-fn write_document_annotations(mut document: Document, mut writer: impl Write, mut source: PdfSourceIdentity, annotations: &[Annotation]) -> MetadataResult<()> {
+/// Load, validate, and rewrite a PDF once, preserving foreign annotations.
+pub fn write_pdf_annotations(mut reader: impl Read + Seek, mut writer: impl Write, mut source: PdfSourceIdentity, annotations: &[Annotation]) -> MetadataResult<()> {
+    let mut document = Document::load_from(&mut reader)?;
     if document.is_encrypted() {
         return Err("encrypted PDFs cannot be rewritten without their password".into());
+    }
+    if crate::pdf_source_identity::from_document(&document).is_some_and(|previous| previous.book_id != source.book_id) {
+        return Err("PDF source identity belongs to another book".into());
+    }
+    if annotations.iter().any(|annotation| annotation.book_id != source.book_id) {
+        return Err("PDF annotations belong to another book".into());
     }
     // Older exports also leave unreferenced annotation objects after deletion.
     // Strip our historical payload from those objects before saving the PDF.
@@ -72,9 +64,6 @@ fn write_document_annotations(mut document: Document, mut writer: impl Write, mu
     }
     for annotation in annotations.iter().filter(|a| !a.deleted && !a.is_external_pdf_annotation()) {
         annotation.validate()?;
-        if annotation.book_id != source.book_id {
-            return Err("annotation belongs to a different PDF".into());
-        }
         let anchor = annotation.anchor.pdf_anchor().ok_or("PDF annotation has no page geometry")?;
         let index = anchor.page_index as usize;
         let page = *pages.get(index).ok_or("annotation page is outside this PDF")?;
@@ -269,18 +258,3 @@ fn coordinates(value: &Object) -> MetadataResult<[f32; 4]> {
     Ok(values.try_into().expect("four coordinates"))
 }
 
-/// Parse once for publication. Annotation discovery belongs to reader rendering;
-/// rewriting retains foreign marks without importing them into the library.
-pub fn prepare_pdf_annotation_export(mut reader: impl Read + Seek + Send + 'static, book: BookId, known: &[Annotation]) -> MetadataResult<PreparedPdfAnnotationExport> {
-    let document = Document::load_from(&mut reader)?;
-    if document.is_encrypted() {
-        return Err("encrypted PDFs cannot be rewritten without their password".into());
-    }
-    if crate::pdf_source_identity::from_document(&document).is_some_and(|source| source.book_id != book) {
-        return Err("PDF source identity belongs to another book".into());
-    }
-    if known.iter().any(|annotation| annotation.book_id != book) {
-        return Err("PDF annotations belong to another book".into());
-    }
-    Ok(PreparedPdfAnnotationExport { document })
-}

@@ -9,12 +9,12 @@
 use ui_text::text;
 
 mod library;
-mod model;
 mod navigation;
+mod preferences;
 mod root;
 mod services;
 mod session;
-mod stores;
+mod ui;
 mod universal;
 
 use book_model::BookFormat;
@@ -23,7 +23,6 @@ pub(crate) const BOOK_IMPORT_EXTENSIONS: [&str; BookFormat::IMPORT_EXTENSIONS.le
 
 use gpui::{App, KeyBinding, Window, actions};
 pub use gpui_component::menu::OpenContextMenu;
-use library::CursorMove;
 use library_backend::{DirectoryImport, DirectoryImportFile, ImportSource};
 
 /// Set by the Android host before opening any settings or libraries.
@@ -51,8 +50,8 @@ pub fn native_windows_available() -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewWindowTarget {
     Book { locator: library_model::BookLocator, title: String },
-    Folder { library_id: sync_common::LibraryId, directory_id: sync_common::DirId, title: String },
-    Subject { library_id: sync_common::LibraryId, location: library_model::BrowseLocation, label: String },
+    Folder { library_id: library_model::LibraryId, directory_id: library_model::DirId, title: String },
+    Subject { library_id: library_model::LibraryId, location: library_model::BrowseLocation, label: String },
 }
 
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
@@ -102,24 +101,21 @@ fn directory_import(selected: gpui::SelectedDirectory) -> DirectoryImport {
 }
 
 pub use navigation::{GlobalRoute, LibraryRoute, Route};
-pub use root::{BrowserRoot, NowPlaying, NowPlayingBook, OpenBookRequested};
+pub use root::{BrowserRoot, OpenBookRequested};
 #[cfg(feature = "kobo")]
 pub use services::SaveKoboAutoRotate;
 #[cfg(not(target_arch = "wasm32"))]
 pub use services::bind_update_worker;
-pub use services::{AppServices, AppStartup, PublishUpdate, UpdateAction, UpdateActionHandler, UpdateControls, UpdateEvent, UpdateView};
-pub use services::{LibraryRemovalHook, LibraryRemovalPreparation, LibraryRemovalService, library_is_being_removed};
+pub use services::{AppServices, PublishUpdate, UpdateAction, UpdateControls, UpdateEvent, UpdateView};
+pub use services::{LibraryRemovalHook, LibraryRemovalPreparation, library_is_being_removed};
 pub use session::{BrowsePageSession, NavigationSession, PaneRequest, ReaderSession, SaveNavigationSession, WindowSession};
-#[cfg(target_arch = "wasm32")]
-pub use universal::sync::SyncEvent;
 /// Switches the selected library to one of its browse views, from the menu in
 /// the phone's view heading.
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(no_json)]
 pub(crate) struct OpenLibraryView(pub(crate) LibraryRoute);
 
-pub use universal::sync::AuthenticationRequest;
-pub use universal::sync::SyncState;
+pub use universal::account_settings::AuthenticationRequest;
 
 /// Release hidden library cover images after displaying a reader. Other
 /// windows and panes keep their displayed artwork and in-flight cover loads.
@@ -139,8 +135,6 @@ actions!(
         PreviousDestination,
         NextDestination,
         OpenLibrarySwitcher,
-        FocusNextSetting,
-        FocusPreviousSetting,
         UndoLibraryAction,
         SelectLoadedItems,
         CopyBooks,
@@ -149,79 +143,38 @@ actions!(
     ]
 );
 
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(no_json)]
-pub(crate) struct ToggleGridSelection(pub(crate) CursorMove);
-
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(no_json)]
-pub(crate) struct MoveSettingRow(pub(crate) i32);
-
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(no_json)]
-pub(crate) struct AdjustSettingValue(pub(crate) i32);
-
-const GRID_SELECTION_KEY_CONTEXT: &str = "BrowseSelection && !BrowseItem && !Input && !PopupMenu && !Dialog";
 const BOOK_CLIPBOARD_KEY_CONTEXT: &str = "BrowseClipboard && !Input && !PopupMenu && !Dialog";
 
 pub fn bind_keys(cx: &mut App) {
     use ui_components::{ShortcutPage::Browse, bind_shortcut};
-    bind_shortcut(cx, Browse, "browse.dismiss", text!(browse::close_settings), &["escape"], DismissSettings, "Browser");
+    bind_shortcut(cx, Browse, "browse.dismiss", text!(common::close), &["escape"], DismissSettings, "Browser");
     bind_shortcut(cx, Browse, "browse.font_decrease", text!(common::decrease_interface_font_size), &["secondary--"], DecreaseUiFontSize, "Browser");
     bind_shortcut(cx, Browse, "browse.font_increase", text!(common::increase_interface_font_size), &["secondary-+", "secondary-=", "secondary-shift-="], IncreaseUiFontSize, "Browser");
     bind_shortcut(cx, Browse, "browse.previous_destination", text!(browse::previous_destination), &["secondary-up"], PreviousDestination, "Browser");
     bind_shortcut(cx, Browse, "browse.next_destination", text!(browse::next_destination), &["secondary-down"], NextDestination, "Browser");
-    // Selection contexts retain precedence over destination navigation.
-    bind_shortcut(cx, Browse, "browse.select_left", text!(browse::toggle_selection_to_the_left), &["secondary-left"], ToggleGridSelection(CursorMove::Left), GRID_SELECTION_KEY_CONTEXT);
-    bind_shortcut(cx, Browse, "browse.select_right", text!(browse::toggle_selection_to_the_right), &["secondary-right"], ToggleGridSelection(CursorMove::Right), GRID_SELECTION_KEY_CONTEXT);
-    bind_shortcut(cx, Browse, "browse.select_up", text!(browse::toggle_selection_above), &["secondary-up"], ToggleGridSelection(CursorMove::Up), GRID_SELECTION_KEY_CONTEXT);
-    bind_shortcut(cx, Browse, "browse.select_down", text!(browse::toggle_selection_below), &["secondary-down"], ToggleGridSelection(CursorMove::Down), GRID_SELECTION_KEY_CONTEXT);
-    bind_shortcut(cx, Browse, "browse.select_all", text!(browse::select_loaded_items), &["secondary-a"], SelectLoadedItems, "(BrowseSelection || Trash) && !BrowseItem && !Input && !PopupMenu && !Dialog");
+    bind_shortcut(cx, Browse, "browse.select_all", text!(browse::select_loaded_items), &["secondary-a"], SelectLoadedItems, "Trash && !BrowseItem && !Input && !PopupMenu && !Dialog");
     bind_shortcut(cx, Browse, "browse.undo", text!(browse::undo_library_action), &["secondary-z"], UndoLibraryAction, "Browser");
     cx.bind_keys([
+        KeyBinding::new("backspace", DismissSettings, Some("BrowseNavigation && !Input && !PopupMenu && !Dialog")),
         KeyBinding::new("secondary-c", CopyBooks, Some(BOOK_CLIPBOARD_KEY_CONTEXT)),
         KeyBinding::new("secondary-x", CutBooks, Some(BOOK_CLIPBOARD_KEY_CONTEXT)),
         KeyBinding::new("secondary-v", PasteBooks, Some(BOOK_CLIPBOARD_KEY_CONTEXT)),
         #[cfg(not(target_os = "android"))]
         KeyBinding::new("back", DismissSettings, Some("Browser")),
-        // Tab retains control-by-control form navigation. Embedded editors
-        // keep their own keys; ordinary settings use the reader's row model.
-        KeyBinding::new("tab", FocusNextSetting, Some(universal::SETTINGS_KEY_CONTEXT)),
-        KeyBinding::new("down", FocusNextSetting, Some("BrowserSettings && (ShortcutSettings || BrowserSettingsHeader)")),
-        KeyBinding::new("shift-tab", FocusPreviousSetting, Some(universal::SETTINGS_KEY_CONTEXT)),
-        KeyBinding::new("up", FocusPreviousSetting, Some("BrowserSettings && (ShortcutSettings || BrowserSettingsHeader)")),
-        KeyBinding::new("down", MoveSettingRow(1), Some(universal::settings::SETTINGS_ROW_KEY_CONTEXT)),
-        KeyBinding::new("up", MoveSettingRow(-1), Some(universal::settings::SETTINGS_ROW_KEY_CONTEXT)),
-        KeyBinding::new("left", AdjustSettingValue(-1), Some(universal::settings::SETTINGS_ROW_KEY_CONTEXT)),
-        KeyBinding::new("right", AdjustSettingValue(1), Some(universal::settings::SETTINGS_ROW_KEY_CONTEXT)),
     ]);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BOOK_CLIPBOARD_KEY_CONTEXT, GRID_SELECTION_KEY_CONTEXT};
+    use super::BOOK_CLIPBOARD_KEY_CONTEXT;
     use gpui::{KeyBindingContextPredicate, KeyContext};
-
-    #[test]
-    fn keyboard_selection_context_excludes_inputs_menus_and_dialogs() {
-        let predicate = KeyBindingContextPredicate::parse(GRID_SELECTION_KEY_CONTEXT).unwrap();
-        let mut contexts = vec![KeyContext::parse("Browser").unwrap()];
-        assert_eq!(predicate.depth_of(&contexts), None);
-        contexts.push(KeyContext::parse("BrowseSelection").unwrap());
-        assert!(predicate.depth_of(&contexts).is_some());
-        for child in ["Input", "PopupMenu", "Dialog"] {
-            contexts.push(KeyContext::parse(child).unwrap());
-            assert_eq!(predicate.depth_of(&contexts), None);
-            contexts.pop();
-        }
-    }
 
     #[test]
     fn book_clipboard_context_keeps_text_editing_and_other_surfaces_separate() {
         let predicate = KeyBindingContextPredicate::parse(BOOK_CLIPBOARD_KEY_CONTEXT).unwrap();
         let mut contexts = vec![KeyContext::parse("Browser").unwrap()];
         assert_eq!(predicate.depth_of(&contexts), None);
-        contexts.push(KeyContext::parse("BrowseSelection BrowseClipboard").unwrap());
+        contexts.push(KeyContext::parse("BrowseClipboard").unwrap());
         assert!(predicate.depth_of(&contexts).is_some());
         for child in ["Input", "PopupMenu", "Dialog"] {
             contexts.push(KeyContext::parse(child).unwrap());

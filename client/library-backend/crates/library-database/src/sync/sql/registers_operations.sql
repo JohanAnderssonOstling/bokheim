@@ -1,9 +1,5 @@
 -- Merge mutable registers and schedule exact publications and recovery.
 
--- name: registers_mark_book_dirty !
--- param: content_hash: &SqlParam<'_>
-INSERT OR IGNORE INTO sync_projection_dirty VALUES('book_projection',:content_hash,'');
-
 -- name: registers_store !
 -- param: state_kind: &SqlParam<'_>
 -- param: state_key: &SqlParam<'_>
@@ -18,12 +14,6 @@ INSERT INTO sync_state_version(state_kind,state_key,state_subkey,changed_at,conf
          VALUES(:state_kind,:state_key,:state_subkey,:changed_at,:conflict_rank,:replica_id,:replica_seq,:body,:book_key)
          ON CONFLICT(state_kind,state_key,state_subkey) DO UPDATE SET changed_at=excluded.changed_at,conflict_rank=excluded.conflict_rank,
          replica_id=excluded.replica_id,replica_seq=excluded.replica_seq,body=excluded.body,book_key=excluded.book_key;
-
--- name: registers_mark_projection_dirty !
--- param: state_kind: &SqlParam<'_>
--- param: state_key: &SqlParam<'_>
--- param: state_subkey: &SqlParam<'_>
-INSERT OR IGNORE INTO sync_projection_dirty VALUES(:state_kind,:state_key,:state_subkey);
 
 -- name: registers_queued ->
 -- param: state_kind: &SqlParam<'_>

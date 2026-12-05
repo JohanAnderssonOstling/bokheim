@@ -1,9 +1,9 @@
+use account_contract::LibraryDefinition;
 use server_account::{AccountTokenKey, PostgresAccountService};
 use server_asset_store::{AssetKind, FsAssetStore};
 use server_postgres::{AssetApplication, PostgresDatabase, PostgresSyncRepository};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use std::{io::Cursor, sync::Arc, time::Duration};
-use sync_common::api::libraries::LibraryNameRequest;
+use std::{future::ready, io::Cursor, sync::Arc, time::Duration};
 use sync_common::{BookId, ConflictRank, LibraryId, OpaquePublication, OpaqueStateEntry, ReplicaId, ReplicaSeq, StateAddress, SyncCursor, SyncExchangeRequest, VersionKey, Versioned};
 use tempfile::TempDir;
 use tokio::{io::AsyncWriteExt, time::timeout};
@@ -51,7 +51,7 @@ impl Fixture {
         let alice_library = LibraryId::new_v4();
         let bob_library = LibraryId::new_v4();
         for (user, library) in [(&alice, alice_library), (&bob, bob_library)] {
-            sync.create_library(user, &LibraryNameRequest { library_id: library, library_name: "Library".into(), storage: Default::default() }).await.unwrap();
+            sync.create_library(user, &LibraryDefinition { library_id: library, library_name: "Library".into(), storage: Default::default() }).await.unwrap();
         }
         let root = TempDir::new().unwrap();
         let store = Arc::new(FsAssetStore::new(root.path().join("books"), root.path().join("thumbnails")));
@@ -87,7 +87,7 @@ impl Fixture {
     }
 
     async fn upload(&self, user: &str, library: LibraryId) {
-        self.assets.put_book(user, &library, &self.hash, 3, Box::new(Cursor::new(b"abc"))).await.unwrap();
+        self.assets.put_book_with_checksum(user, &library, &self.hash, blake3::hash(b"abc").into(), 3, Box::new(Cursor::new(b"abc"))).await.unwrap();
     }
 
     async fn finish(self) {
@@ -102,13 +102,21 @@ impl Fixture {
 async fn cleanup_keeps_shared_and_trashed_books_and_deletes_the_last_owners_files() {
     let f = Fixture::new().await;
     let second_library = LibraryId::new_v4();
-    f.sync.create_library(&f.alice, &LibraryNameRequest { library_id: second_library, library_name: "Second".into(), storage: Default::default() }).await.unwrap();
+    f.sync.create_library(&f.alice, &LibraryDefinition { library_id: second_library, library_name: "Second".into(), storage: Default::default() }).await.unwrap();
     for (user, library) in [(&f.alice, f.alice_library), (&f.alice, second_library), (&f.bob, f.bob_library)] {
         f.lifecycle(user, library, 1, ConflictRank::Update).await;
         f.upload(user, library).await;
         f.assets.put_thumbnail_pair(user, &library, &f.hash, b"cover", b"browse").await.unwrap();
     }
-    assert_eq!(f.store.book_hashes().await.unwrap(), vec![f.hash], "one physical copy across both users and all libraries");
+    let mut hashes = Vec::new();
+    f.store
+        .visit_book_batches(|batch| {
+            hashes.extend(batch);
+            ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(hashes, vec![f.hash], "one physical copy across both users and all libraries");
     assert_eq!(f.assets.collect_unused_assets().await.unwrap().books, 0);
     f.sync.delete_library(&f.alice, &f.alice_library).await.unwrap();
     f.assets.collect_unused_assets().await.unwrap();
@@ -161,7 +169,7 @@ async fn cleanup_and_a_slow_upload_do_not_lose_a_new_owners_file() {
     let bob = f.bob.clone();
     let library = f.bob_library;
     let hash = f.hash;
-    let upload = tokio::spawn(async move { assets.put_book(&bob, &library, &hash, 3, Box::new(reader)).await });
+    let upload = tokio::spawn(async move { assets.put_book_with_checksum(&bob, &library, &hash, blake3::hash(b"abc").into(), 3, Box::new(reader)).await });
     writer.write_all(b"a").await.unwrap();
     timeout(Duration::from_secs(2), async {
         loop {
@@ -206,7 +214,7 @@ async fn an_upload_cannot_publish_after_its_account_is_deleted() {
     let user = f.alice.clone();
     let library = f.alice_library;
     let hash = f.hash;
-    let upload = tokio::spawn(async move { assets.put_book(&user, &library, &hash, 3, Box::new(reader)).await });
+    let upload = tokio::spawn(async move { assets.put_book_with_checksum(&user, &library, &hash, blake3::hash(b"abc").into(), 3, Box::new(reader)).await });
     writer.write_all(b"a").await.unwrap();
     timeout(Duration::from_secs(2), async {
         loop {

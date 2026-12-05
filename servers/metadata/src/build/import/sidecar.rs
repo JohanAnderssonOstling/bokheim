@@ -62,6 +62,17 @@ pub(super) struct SidecarSpec {
 }
 
 impl SidecarSpec {
+    pub(super) fn edition_descriptions() -> Self {
+        Self {
+            name: "edition description",
+            input_name: "editions",
+            builder_version: crate::build::edition_descriptions::VERSION,
+            setting_table: "description_import_setting",
+            input_table: "description_import_input",
+            schema: crate::build::edition_descriptions::SCHEMA,
+        }
+    }
+
     pub(super) fn description(builder_version: i64) -> Self {
         Self { name: "description", input_name: "works", builder_version, setting_table: "description_import_setting", input_table: "description_import_input", schema: DESCRIPTION_SCHEMA }
     }
@@ -77,10 +88,10 @@ pub(super) struct SidecarBuilder<'a> {
 impl<'a> SidecarBuilder<'a> {
     pub(super) fn open(input_path: &Path, output_path: &'a Path, dump_date: &str, record_limit: Option<usize>, spec: SidecarSpec) -> Result<Self, MetadataError> {
         if !valid_dump_date(dump_date) {
-            return Err(MetadataError(format!("{} dump date must use YYYY-MM-DD", spec.name)));
+            return Err(MetadataError::from(format!("{} dump date must use YYYY-MM-DD", spec.name)));
         }
         if output_path.exists() {
-            return Err(MetadataError(format!("output already exists: {}", output_path.display())));
+            return Err(MetadataError::from(format!("output already exists: {}", output_path.display())));
         }
         let building_path = building_path(output_path);
         let resuming = building_path.exists();
@@ -95,14 +106,14 @@ impl<'a> SidecarBuilder<'a> {
             let settings_sql = format!("SELECT builder_version,record_limit,dump_date FROM {} WHERE singleton=1", spec.setting_table);
             let settings = connection
                 .query_row(&settings_sql, (), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, String>(2)?)))
-                .map_err(|failure| MetadataError(format!("unfinished {} sidecar cannot be resumed: {failure}", spec.name)))?;
+                .map_err(|failure| MetadataError::from(format!("unfinished {} sidecar cannot be resumed: {failure}", spec.name)))?;
             if settings != (spec.builder_version, stored_limit, dump_date.to_owned()) {
-                return Err(MetadataError(format!("unfinished {} sidecar uses different builder settings", spec.name)));
+                return Err(MetadataError::from(format!("unfinished {} sidecar uses different builder settings", spec.name)));
             }
             let input_sql = format!("SELECT path,size_bytes,modified_ms FROM {} WHERE singleton=1", spec.input_table);
             let stored_input = connection.query_row(&input_sql, (), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).map_err(error)?;
             if stored_input != input {
-                return Err(MetadataError(format!("cannot resume {} sidecar: {} dump path, size, or modification time changed", spec.name, spec.input_name)));
+                return Err(MetadataError::from(format!("cannot resume {} sidecar: {} dump path, size, or modification time changed", spec.name, spec.input_name)));
             }
             println!("resuming {} sidecar build {}", spec.name, building_path.display());
         } else {
@@ -127,7 +138,7 @@ impl<'a> SidecarBuilder<'a> {
         self.connection.execute_batch("ANALYZE; PRAGMA optimize;").map_err(error)?;
         let integrity: String = self.connection.query_row("PRAGMA integrity_check", (), |row| row.get(0)).map_err(error)?;
         if integrity != "ok" {
-            return Err(MetadataError(format!("{} sidecar integrity check failed: {integrity}", self.name)));
+            return Err(MetadataError::from(format!("{} sidecar integrity check failed: {integrity}", self.name)));
         }
         self.connection.execute("INSERT INTO import_checkpoint(phase,records_read,completed) VALUES(?1,0,1)", [phase]).map_err(error)?;
         Ok(())

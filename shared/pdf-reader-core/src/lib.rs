@@ -3,23 +3,24 @@
 #[cfg(all(feature = "packaged-pdfium", not(target_os = "linux")))]
 compile_error!("the packaged-pdfium feature is only supported by Linux application packages");
 
-use book_model::{BookTextPart, BookTocEntry, PdfAnnotationRect, pdf_toc_target};
+pub use book_model::PdfPageSize;
+use book_model::{BookId, BookTextPart, BookTocEntry, BookLocation, PdfReaderMetadata, PdfStoredAnnotation};
 #[cfg(test)]
 use image::RgbaImage;
 pub use pdf_view_common::{
-    FitWidthAnchor, FitWidthAnchorPager, FitWidthColumn, FitWidthPage, FitWidthPlan, FitWidthPlanError, FitWidthViewport, FitWidthViewportWindow, NormalizedRect, PageSelection as PdfTextSelection, PageTextGeometry, PixelCrop,
+    FitWidthAnchor, FitWidthAnchorPager, FitWidthColumn, FitWidthPage, FitWidthPlan, FitWidthViewport, FitWidthViewportWindow, NormalizedRect, PageSelection as PdfTextSelection, PageTextGeometry, PixelCrop,
     SelectionGranularity, SelectionOptions,
 };
-use pdf_view_common::{PageRotation, PageTransform, PdfStoredAnnotation, TextCharacter, merge_line_rects};
+use pdf_view_common::{PageRotation, PageTransform, TextCharacter, merge_line_rects};
+pub use pdfium_render::prelude::PdfSearchOptions;
 use pdfium_render::prelude::*;
 mod interaction_style;
 mod reading;
 pub use interaction_style::{ReaderInteractionStyle, RgbaColor};
+pub use operation_failure::OperationError as PdfError;
 pub use reading::PdfReadingFragment;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
-use operation_failure::{Classified, Failure, OperationError};
 use std::fs;
 use std::io::SeekFrom;
 use std::io::{Read, Seek};
@@ -36,7 +37,6 @@ mod runtime;
 pub use metadata::{PdfInspection, inspect_reader_metadata, inspect_reader_metadata_with_identity, inspect_reader_with_text, inspect_reader_with_text_visitor};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::PdfDocumentSession;
-pub use pdf_view_common::{PdfReaderMetadata, PdfStoredAnnotationKind};
 #[cfg(not(target_arch = "wasm32"))]
 const PDFIUM_THIRD_PARTY_NOTICES: &str = include_str!(env!("PDFIUM_NOTICES_PATH"));
 const DEFAULT_RENDER_WIDTH: u16 = 1400;
@@ -54,47 +54,6 @@ pub mod browser;
 static PDFIUM: OnceLock<Result<Pdfium, PdfError>> = OnceLock::new();
 
 pub type PdfResult<T> = Result<T, PdfError>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PdfError {
-    message: String,
-    failure: Option<Failure>,
-}
-
-impl PdfError {
-    fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), failure: None }
-    }
-}
-
-impl fmt::Display for PdfError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for PdfError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.failure.as_ref().map(|failure| failure as _) }
-}
-impl Classified for PdfError {
-    fn failure(&self) -> Option<Failure> { self.failure }
-}
-impl PdfError {
-    fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
-        let error = OperationError::from_error(error);
-        Self { message: error.to_string(), failure: error.failure() }
-    }
-    fn context(mut self, context: impl fmt::Display) -> Self {
-        self.message = format!("{context}: {}", self.message);
-        self
-    }
-}
-
-impl From<std::io::Error> for PdfError {
-    fn from(error: std::io::Error) -> Self {
-        Self::from_error(&error)
-    }
-}
 
 #[cfg(target_arch = "wasm32")]
 pub struct PdfDocumentSession {
@@ -118,11 +77,11 @@ const MAX_ANALYSIS_CACHE_PAGES: usize = 128;
 const MAX_PAGE_ANNOTATION_BYTES: usize = 512 * 1024;
 
 struct PageAnalysis {
-    text: Arc<PdfPageTextLayout>,
+    text: Arc<PageTextGeometry>,
     images: Vec<NormalizedRect>,
     trim_bounds: OnceLock<Option<NormalizedRect>>,
     geometry: [OnceLock<PdfPageGeometry>; 2],
-    cropped_text: OnceLock<Arc<PdfPageTextLayout>>,
+    cropped_text: OnceLock<Arc<PageTextGeometry>>,
     embedded_annotations: OnceLock<Arc<[PdfStoredAnnotation]>>,
 }
 
@@ -132,9 +91,9 @@ impl PageAnalysis {
         // charge must remain constant while the OnceLocks are populated.
         MAX_PAGE_ANNOTATION_BYTES
             + size_of::<Self>()
-            + 2 * size_of_val(self.text.geometry.characters())
+            + 2 * size_of_val(self.text.characters())
             + self.images.capacity() * size_of::<NormalizedRect>()
-            + 2 * (self.text.geometry.characters().len() + self.images.len()) * size_of::<(f32, f32)>()
+            + 2 * (self.text.characters().len() + self.images.len()) * size_of::<(f32, f32)>()
     }
 }
 
@@ -307,7 +266,7 @@ fn extract_search_page(document: &runtime::Document, index: usize, with_bounds: 
         let Some(unicode) = character.unicode_char() else { continue };
         value.push(unicode);
         if with_bounds {
-            bounds.push(character.tight_bounds().ok().and_then(|rect| coordinates.normalize(rect)).map(|rect| PdfAnnotationRect::new(rect.left(), rect.top(), rect.width(), rect.height())));
+            bounds.push(character.tight_bounds().ok().and_then(|rect| coordinates.normalize(rect)));
         }
     }
     Ok(BookTextPart { document: index.to_string(), text: value, bounds })
@@ -345,6 +304,18 @@ pub fn visit_page_text<R: Read + Seek + Send + 'static, V: PdfPageTextVisitor>(r
         let document = load_document(reader)?;
         let count = visit_document_page_text(&document, &pages, max_text_bytes, &mut visitor)?;
         Ok((count, visitor))
+    })
+}
+
+/// Read navigation and selected page text without collecting document-wide page dimensions.
+pub fn visit_page_text_with_outline<R: Read + Seek + Send + 'static, V: PdfPageTextVisitor>(reader: R, pages: Vec<usize>, max_text_bytes: usize, mut visitor: V) -> PdfResult<(Vec<BookTocEntry>, V)> {
+    runtime::run(move || {
+        let document = load_document(reader)?;
+        let outline = document_outline(&document);
+        if visit_document_page_text(&document, &pages, max_text_bytes, &mut visitor)? == 0 {
+            return Err(PdfError::new("the PDF has no pages"));
+        }
+        Ok((outline, visitor))
     })
 }
 
@@ -489,7 +460,7 @@ impl LocalDocumentSession {
             .page_sizes()
             .map_err(|error| PdfError::from_error(&error).context("reading PDF page dimensions"))?
             .into_iter()
-            .map(|size| PdfPageInfo { width_points: size.width().value, height_points: size.height().value })
+            .map(|size| PdfPageSize { width_points: size.width().value, height_points: size.height().value })
             .collect::<Vec<_>>();
         profile_pdf_phase("page_geometry", 0, started);
         if pages.is_empty() {
@@ -584,18 +555,14 @@ impl LocalDocumentSession {
             recolor_around_images(&mut rgba, raster_crop, &analysis.images, paper, ink);
         }
         let text_layout = if trim_margins {
-            analysis
-                .cropped_text
-                .get_or_init(|| {
-                    let mut layout = (*analysis.text).clone();
-                    layout.apply_normalized_crop(geometry.crop);
-                    Arc::new(layout)
-                })
-                .clone()
+            analysis.cropped_text.get_or_init(|| Arc::new(crop_text_layout(&analysis.text, geometry.crop))).clone()
         } else {
             analysis.text.clone()
         };
-        Ok(RenderedPdfPage { rgba, pixel_width: raster_crop.width(), pixel_height: raster_crop.height(), crop, raster_crop, page_crop: geometry.crop, text_layout, break_avoidance: geometry.break_avoidance, embedded_annotations })
+        Ok(RenderedPdfPage {
+            parts: RenderedPdfPageParts { pixels: rgba, pixel_width: raster_crop.width(), pixel_height: raster_crop.height(), crop, raster_crop, page_crop: geometry.crop, text_layout, break_avoidance: geometry.break_avoidance },
+            embedded_annotations,
+        })
     }
 
     pub fn search(&self, query: &str) -> PdfResult<Vec<PdfSearchHit>> {
@@ -612,13 +579,17 @@ impl LocalDocumentSession {
     /// chunk of pages at a time rather than holding the session for the whole
     /// document.
     pub fn search_page(&self, page_index: usize, query: &str) -> PdfResult<Vec<PdfSearchHit>> {
+        self.search_page_with_options(page_index, query, PdfSearchOptions::new())
+    }
+
+    pub fn search_page_with_options(&self, page_index: usize, query: &str, options: PdfSearchOptions) -> PdfResult<Vec<PdfSearchHit>> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
         let page = self.document.pages().get(page_index as i32).map_err(|_| PdfError::new(format!("PDF page {} does not exist", page_index + 1)))?;
         let coordinates = PdfPageCoordinates::new(&page);
         let text = page.text().map_err(|error| PdfError::from_error(&error).context(format!("extracting text from page {}", page_index + 1)))?;
-        let search = text.search(query, &PdfSearchOptions::new()).map_err(|error| PdfError::from_error(&error).context(format!("searching page {}", page_index + 1)))?;
+        let search = text.search(query, &options).map_err(|error| PdfError::from_error(&error).context(format!("searching page {}", page_index + 1)))?;
         let mut hits = Vec::new();
         search.iter(PdfSearchDirection::SearchForward).for_each(|segments| {
             segments.iter().for_each(|segment| {
@@ -649,7 +620,7 @@ fn suppress_bokheim_annotation_rendering(page: &mut PdfPage<'_>) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdfDocumentInfo {
     source_name: String,
-    pages: Vec<PdfPageInfo>,
+    pages: Vec<PdfPageSize>,
     outline: Vec<BookTocEntry>,
     right_to_left: bool,
 }
@@ -667,11 +638,11 @@ impl PdfDocumentInfo {
         self.pages.len()
     }
 
-    pub fn page(&self, page_index: usize) -> Option<&PdfPageInfo> {
+    pub fn page(&self, page_index: usize) -> Option<&PdfPageSize> {
         self.pages.get(page_index)
     }
 
-    pub fn pages(&self) -> &[PdfPageInfo] {
+    pub fn pages(&self) -> &[PdfPageSize] {
         &self.pages
     }
 
@@ -756,7 +727,7 @@ fn outline_entries(first: PdfBookmark<'_>, depth: usize, remaining: &mut usize) 
         match (bookmark.title().map(|title| title.trim().to_owned()).filter(|title| !title.is_empty()), bookmark_page(&bookmark)) {
             (Some(title), Some(page_index)) => {
                 *remaining -= 1;
-                entries.push(BookTocEntry { title, target: pdf_toc_target(page_index), children });
+                entries.push(BookTocEntry { title, target: BookLocation::Page(page_index.try_into().expect("publication page index fits u32")), children });
             }
             _ => entries.extend(children),
         }
@@ -775,26 +746,6 @@ fn document_outline(document: &runtime::Document) -> Vec<BookTocEntry> {
 fn bookmark_page(bookmark: &PdfBookmark<'_>) -> Option<usize> {
     let page_index = bookmark.destination().and_then(|destination| destination.page_index().ok()).or_else(|| bookmark.action()?.as_local_destination_action()?.destination().ok()?.page_index().ok())?;
     Some(page_index as usize)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PdfPageInfo {
-    width_points: f32,
-    height_points: f32,
-}
-
-impl PdfPageInfo {
-    pub fn width_points(&self) -> f32 {
-        self.width_points
-    }
-
-    pub fn height_points(&self) -> f32 {
-        self.height_points
-    }
-
-    pub fn aspect_ratio(&self) -> f32 {
-        self.width_points / self.height_points.max(1.0)
-    }
 }
 
 /// Stable geometry in the original, normalized PDF coordinate system.
@@ -821,19 +772,19 @@ fn crop_rect(crop: NormalizedRect, rect: NormalizedRect) -> Option<NormalizedRec
     let top = rect.top().max(crop.top());
     let right = rect.right().min(crop.right());
     let bottom = rect.bottom().min(crop.bottom());
-    (left < right && top < bottom).then(|| NormalizedRect::new((left - crop.left()) / crop.width(), (top - crop.top()) / crop.height(), (right - left) / crop.width(), (bottom - top) / crop.height()))
+    (left < right && top < bottom).then(|| NormalizedRect::clamped((left - crop.left()) / crop.width(), (top - crop.top()) / crop.height(), (right - left) / crop.width(), (bottom - top) / crop.height()))
 }
 
 fn analyzed_geometry(page: &PdfPage<'_>, analysis: &PageAnalysis, trim_margins: bool) -> PdfPageGeometry {
     analysis.geometry[usize::from(trim_margins)]
         .get_or_init(|| {
             let crop = if trim_margins {
-                analysis.trim_bounds.get_or_init(|| content_bounds(&analyze_page_elements(page, &analysis.text), RepeatingPageBands::default())).unwrap_or(NormalizedRect::new(0.0, 0.0, 1.0, 1.0))
+                analysis.trim_bounds.get_or_init(|| content_bounds(&analyze_page_elements(page, &analysis.text), RepeatingPageBands::default())).unwrap_or(NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0))
             } else {
-                NormalizedRect::new(0.0, 0.0, 1.0, 1.0)
+                NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0)
             };
             let text_bands =
-                merge_line_rects(analysis.text.geometry.characters().iter().filter(|character| !character.character().is_control() && !character.character().is_whitespace()).filter_map(|character| crop_rect(crop, character.bounds())));
+                merge_line_rects(analysis.text.characters().iter().filter(|character| !character.character().is_control() && !character.character().is_whitespace()).filter_map(|character| crop_rect(crop, character.bounds())));
             let bands = text_bands.into_iter().chain(analysis.images.iter().filter_map(|bounds| crop_rect(crop, *bounds))).map(|bounds| ((bounds.top() - 0.002).max(0.0), (bounds.bottom() + 0.002).min(1.0)));
             PdfPageGeometry { crop, break_avoidance: sorted_vertical_bands(bands).into() }
         })
@@ -854,18 +805,12 @@ fn raster_dimensions(requested_width: u32, aspect: f64, tiled: bool) -> PdfResul
 
 #[derive(Clone, Debug)]
 pub struct RenderedPdfPage {
-    rgba: Vec<u8>,
-    pixel_width: u32,
-    pixel_height: u32,
-    crop: PixelCrop,
-    raster_crop: PixelCrop,
-    page_crop: NormalizedRect,
-    text_layout: Arc<PdfPageTextLayout>,
-    break_avoidance: Arc<[(f32, f32)]>,
+    parts: RenderedPdfPageParts,
     embedded_annotations: Arc<[PdfStoredAnnotation]>,
 }
 
 /// Owned page data in the pixel order of the rendering operation that produced it.
+#[derive(Clone, Debug)]
 pub struct RenderedPdfPageParts {
     pub pixels: Vec<u8>,
     pub pixel_width: u32,
@@ -873,7 +818,7 @@ pub struct RenderedPdfPageParts {
     pub crop: PixelCrop,
     pub raster_crop: PixelCrop,
     pub page_crop: NormalizedRect,
-    pub text_layout: Arc<PdfPageTextLayout>,
+    pub text_layout: Arc<PageTextGeometry>,
     pub break_avoidance: Arc<[(f32, f32)]>,
 }
 
@@ -893,75 +838,39 @@ impl RenderedPdfBgraPage {
 
 impl RenderedPdfPage {
     pub fn rgba(&self) -> &[u8] {
-        &self.rgba
+        &self.parts.pixels
     }
 
     pub fn pixel_width(&self) -> u32 {
-        self.pixel_width
+        self.parts.pixel_width
     }
 
     pub fn pixel_height(&self) -> u32 {
-        self.pixel_height
+        self.parts.pixel_height
     }
 
     pub fn byte_len(&self) -> usize {
-        self.rgba.len()
+        self.parts.pixels.len()
     }
 
     pub fn crop(&self) -> PixelCrop {
-        self.crop
+        self.parts.crop
     }
 
     pub fn break_avoidance(&self) -> &[(f32, f32)] {
-        &self.break_avoidance
+        &self.parts.break_avoidance
     }
 
     pub fn into_parts(self) -> RenderedPdfPageParts {
-        RenderedPdfPageParts {
-            pixels: self.rgba,
-            pixel_width: self.pixel_width,
-            pixel_height: self.pixel_height,
-            crop: self.crop,
-            raster_crop: self.raster_crop,
-            page_crop: self.page_crop,
-            text_layout: self.text_layout,
-            break_avoidance: self.break_avoidance,
-        }
+        self.parts
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct PdfPageTextLayout {
-    page_index: usize,
-    geometry: PageTextGeometry,
-}
-
-impl PdfPageTextLayout {
-    pub fn select(&self, start: (f32, f32), end: (f32, f32)) -> Option<PdfTextSelection> {
-        let _ = self.page_index;
-        self.geometry.select(start, end)
-    }
-
-    pub fn select_with_options(&self, start: (f32, f32), end: (f32, f32), options: SelectionOptions) -> Option<PdfTextSelection> {
-        let _ = self.page_index;
-        self.geometry.select_with_options(start, end, options)
-    }
-
-    pub fn select_from_source_index_with_options(&self, anchor_source_index: usize, end: (f32, f32), options: SelectionOptions) -> Option<PdfTextSelection> {
-        let _ = self.page_index;
-        self.geometry.select_from_source_index_with_options(anchor_source_index, end, options)
-    }
-
-    pub fn geometry(&self) -> &PageTextGeometry {
-        &self.geometry
-    }
-
-    fn apply_normalized_crop(&mut self, crop: NormalizedRect) {
-        self.geometry = PageTextGeometry::new(self.geometry.characters().iter().filter_map(|character| {
-            let bounds = crop_rect(crop, character.bounds()).or_else(|| character.character().is_whitespace().then_some(NormalizedRect::default()))?;
-            Some(TextCharacter::new(character.source_index(), character.character(), bounds))
-        }));
-    }
+fn crop_text_layout(layout: &PageTextGeometry, crop: NormalizedRect) -> PageTextGeometry {
+    PageTextGeometry::new(layout.characters().iter().filter_map(|character| {
+        let bounds = crop_rect(crop, character.bounds()).or_else(|| character.character().is_whitespace().then_some(NormalizedRect::default()))?;
+        Some(TextCharacter::new(character.source_index(), character.character(), bounds))
+    }))
 }
 
 /// The text a search result shows: the matched line with one line either side,
@@ -1168,7 +1077,7 @@ pub fn pdfium_third_party_notices() -> &'static str {
     }
 }
 
-fn extract_text_layout(page: &PdfPage<'_>, page_index: usize) -> PdfResult<PdfPageTextLayout> {
+fn extract_text_layout(page: &PdfPage<'_>, page_index: usize) -> PdfResult<PageTextGeometry> {
     let coordinates = PdfPageCoordinates::new(page);
     let text = page.text().map_err(|error| PdfError::from_error(&error).context(format!("extracting text from page {}", page_index + 1)))?;
     let characters = text
@@ -1191,12 +1100,12 @@ fn extract_text_layout(page: &PdfPage<'_>, page_index: usize) -> PdfResult<PdfPa
             Some(TextCharacter::new(character.index(), unicode, bounds))
         })
         .collect::<Vec<_>>();
-    Ok(PdfPageTextLayout { page_index, geometry: PageTextGeometry::new(characters) })
+    Ok(PageTextGeometry::new(characters))
 }
 
-fn analyze_page_elements(page: &PdfPage<'_>, text_layout: &PdfPageTextLayout) -> PageElements {
+fn analyze_page_elements(page: &PdfPage<'_>, text_layout: &PageTextGeometry) -> PageElements {
     let coordinates = PdfPageCoordinates::new(page);
-    let text_lines = text_lines(text_layout.geometry());
+    let text_lines = text_lines(text_layout);
     let mut graphics = Vec::new();
     for object in page.objects().iter() {
         collect_graphic_bounds(&object, PdfMatrix::IDENTITY, coordinates, &mut graphics);
@@ -1285,7 +1194,7 @@ fn content_bounds(elements: &PageElements, bands: RepeatingPageBands) -> Option<
     if right <= left || bottom <= top {
         return None;
     }
-    bounds = NormalizedRect::new(left, top, right - left, bottom - top);
+    bounds = NormalizedRect::clamped(left, top, right - left, bottom - top);
     Some(bounds)
 }
 
@@ -1328,7 +1237,7 @@ impl PdfPageCoordinates {
         if right <= left || top <= bottom {
             return None;
         }
-        self.transform.full_rect_to_display(NormalizedRect::new(
+        self.transform.full_rect_to_display(NormalizedRect::clamped(
             (left - self.bounds.left().value) / self.bounds.width().value.max(1.0),
             (self.bounds.top().value - top) / self.bounds.height().value.max(1.0),
             (right - left) / self.bounds.width().value.max(1.0),
@@ -1391,7 +1300,7 @@ mod tests {
             let session = PdfDocumentSession::from_bytes("direction", bytes.clone())?;
             assert_eq!(session.info().right_to_left(), expected, "{name}");
             let (reader, metadata, _) = inspect_reader_metadata(Cursor::new(bytes))?;
-            let hash = metadata.book_id.clone();
+            let hash = metadata.book_id;
             let cached = PdfDocumentSession::from_reader_with_metadata("cached-direction", reader, &hash, Some(metadata))?;
             assert_eq!(cached.info().right_to_left(), expected, "cached {name}");
         }
@@ -1421,14 +1330,16 @@ mod tests {
             white,
             Arc::new(RenderedPdfPage {
                 embedded_annotations: Arc::from([]),
-                rgba: vec![255; 4],
-                pixel_width: 1,
-                pixel_height: 1,
-                crop: PixelCrop::full(1, 1),
-                raster_crop: PixelCrop::full(1, 1),
-                page_crop: NormalizedRect::new(0.0, 0.0, 1.0, 1.0),
-                text_layout: Arc::new(PdfPageTextLayout::default()),
-                break_avoidance: Arc::from([]),
+                parts: RenderedPdfPageParts {
+                    pixels: vec![255; 4],
+                    pixel_width: 1,
+                    pixel_height: 1,
+                    crop: PixelCrop::full(1, 1),
+                    raster_crop: PixelCrop::full(1, 1),
+                    page_crop: NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0),
+                    text_layout: Arc::new(PageTextGeometry::default()),
+                    break_avoidance: Arc::from([]),
+                },
             }),
         );
         assert!(cache.get(white).is_some());
@@ -1450,7 +1361,7 @@ mod tests {
         let crop = PixelCrop::new(8, 4, 2, 1, 4, 2);
         let original = [12, 34, 56, 255].repeat(8);
         let mut pixels = original.clone();
-        let images = [NormalizedRect::new(0.125, 0.25, 0.5, 0.25), NormalizedRect::new(0.5, 0.25, 0.375, 0.5), NormalizedRect::new(0.0, 0.0, 0.125, 0.25)];
+        let images = [NormalizedRect::clamped(0.125, 0.25, 0.5, 0.25), NormalizedRect::clamped(0.5, 0.25, 0.375, 0.5), NormalizedRect::clamped(0.0, 0.0, 0.125, 0.25)];
         recolor_around_images(&mut pixels, crop, &images, [24, 30, 36], [230, 235, 240]);
         assert_eq!(&pixels[..16], &original[..16], "overlapping image bounds preserve the first row");
         assert_ne!(&pixels[16..24], &original[16..24], "uncovered pixels follow the theme");
@@ -1461,7 +1372,7 @@ mod tests {
     fn full_page_scans_keep_their_original_colors() {
         let original = vec![255, 255, 255, 255, 0, 0, 0, 255];
         let mut pixels = original.clone();
-        recolor_around_images(&mut pixels, PixelCrop::full(2, 1), &[NormalizedRect::new(0.0, 0.0, 1.0, 1.0)], [24, 30, 36], [230, 235, 240]);
+        recolor_around_images(&mut pixels, PixelCrop::full(2, 1), &[NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0)], [24, 30, 36], [230, 235, 240]);
         assert_eq!(pixels, original);
     }
 
@@ -1584,15 +1495,15 @@ mod tests {
             assert_eq!(fragments[0].text, "First searchable page");
             let first = document.analysis.borrow_mut().get(0).unwrap();
             let rendered = document.render_page_pixels(0, Some(320), false, false, None, None)?;
-            assert!(Arc::ptr_eq(&first.text, &rendered.text_layout), "TTS-first extraction is also used by rendering");
+            assert!(Arc::ptr_eq(&first.text, &rendered.parts.text_layout), "TTS-first extraction is also used by rendering");
             document.render_page_pixels(1, Some(320), true, false, None, None)?;
             let second = document.analysis.borrow_mut().get(1).unwrap();
             // A sentinel cached layout proves narration uses cached geometry
             // rather than re-extracting the PDF page's original text.
             let text = "Cached narration";
-            let geometry = PageTextGeometry::new(text.chars().enumerate().map(|(index, ch)| TextCharacter::new(index, ch, NormalizedRect::new(0.1 + index as f32 * 0.015, 0.2, 0.015, 0.02))));
+            let geometry = PageTextGeometry::new(text.chars().enumerate().map(|(index, ch)| TextCharacter::new(index, ch, NormalizedRect::clamped(0.1 + index as f32 * 0.015, 0.2, 0.015, 0.02))));
             let cached = Arc::new(PageAnalysis {
-                text: Arc::new(PdfPageTextLayout { page_index: 1, geometry }),
+                text: Arc::new(geometry),
                 images: second.images.clone(),
                 trim_bounds: OnceLock::new(),
                 geometry: [OnceLock::new(), OnceLock::new()],
@@ -1647,7 +1558,7 @@ mod tests {
                         assert_eq!(cover.pixel_width(), 320);
                         let (reader, metadata, _) = inspect_reader_metadata(Cursor::new(bytes.clone()))?;
                         assert_eq!(metadata.pages.len(), 2);
-                        let book_id = metadata.book_id.clone();
+                        let book_id = metadata.book_id;
                         let session = PdfDocumentSession::from_reader_with_metadata("concurrent", reader, &book_id, Some(metadata))?;
                         assert!(!session.search_page(0, "searchable")?.is_empty());
                         session.render_page(0, Some(320))?;
@@ -1691,16 +1602,16 @@ mod tests {
         let bytes = fs::read(&path).map_err(|e| PdfError::from_error(&e))?;
         let (reader, metadata, _) = inspect_reader_metadata(Cursor::new(bytes.clone()))?;
         assert_eq!(reader.position(), 0);
-        assert_eq!(metadata.book_id, blake3::hash(&bytes).to_hex().to_string());
+        assert_eq!(metadata.book_id, BookId::from_initial_content(blake3::hash(&bytes).into()));
         assert_eq!(metadata.pages.len(), 2);
-        let book_id = metadata.book_id.clone();
+        let book_id = metadata.book_id;
         let expected = PdfDocumentSession::from_bytes("fixture", bytes.clone())?;
         let cached = PdfDocumentSession::from_reader_with_metadata("fixture", reader, &book_id, Some(metadata.clone()))?;
         assert_eq!(cached.info().pages(), expected.info().pages());
         assert_eq!(cached.info().outline(), expected.info().outline());
-        assert_eq!(cached.render_page(0, Some(320))?.rgba, expected.render_page(0, Some(320))?.rgba);
+        assert_eq!(cached.render_page(0, Some(320))?.rgba(), expected.render_page(0, Some(320))?.rgba());
         let mut wrong = metadata.clone();
-        wrong.book_id = "0".repeat(64);
+        wrong.book_id = BookId::from_bytes([0x00; 32]);
         wrong.pages[0].width = 999.0;
         let fallback = PdfDocumentSession::from_reader_with_metadata("fixture", Cursor::new(bytes), &book_id, Some(wrong))?;
         assert_eq!(fallback.info(), expected.info());
@@ -1782,7 +1693,7 @@ mod tests {
             let session = LocalDocumentSession::from_document("word-boundaries".into(), document)?;
             for trim in [false, true] {
                 let rendered = session.render_page_with_margin_trim(0, Some(320), trim)?;
-                let geometry = rendered.text_layout.geometry();
+                let geometry = &rendered.parts.text_layout;
                 let point = |value| {
                     let bounds = geometry.characters().iter().find(|character| character.character() == value).unwrap().bounds();
                     (bounds.left() + bounds.width() / 2.0, bounds.top() + bounds.height() / 2.0)
@@ -1828,7 +1739,7 @@ mod tests {
                     let page = session.document.pages().get(0).unwrap();
                     let layout = extract_text_layout(&page, 0)?;
                     let config = PdfRenderConfig::new().set_target_size(20000, 20000);
-                    for character in layout.geometry.characters().iter().filter(|character| !character.character().is_whitespace()) {
+                    for character in layout.characters().iter().filter(|character| !character.character().is_whitespace()) {
                         // Compare against PDFium's own page-to-device transform,
                         // independent of our crop and rotation calculations.
                         let raw = page.text().unwrap().chars().get(character.source_index()).unwrap().tight_bounds().unwrap();
@@ -1840,7 +1751,7 @@ mod tests {
                         assert!(center.1 >= bounds.top() - 0.0001 && center.1 <= bounds.bottom() + 0.0001, "vertical text alignment: rotation={rotation:?}");
                     }
                     let hit = session.search_page(0, "Visible")?.remove(0).bounds;
-                    let first = layout.geometry.characters()[0].bounds();
+                    let first = layout.characters()[0].bounds();
                     assert!(hit.left() <= first.right() && hit.right() >= first.left());
                     assert!(hit.top() <= first.bottom() && hit.bottom() >= first.top());
                     let geometry = session.page_geometry(0, true)?;
@@ -1886,7 +1797,7 @@ mod tests {
                     let display = session.render_page_for_display(PageRenderKey::with_margin_trim(page_index, width as u16, true))?;
                     let display = display.into_parts();
                     assert_eq!((display.pixel_width, display.pixel_height, display.crop), (crop.width(), crop.height(), crop));
-                    assert_eq!(display.text_layout.geometry, cropped.text_layout.geometry);
+                    assert_eq!(display.text_layout, cropped.parts.text_layout);
                     for (display, rgba) in display.pixels.chunks_exact(4).zip(reference.chunks_exact(4)) {
                         assert_eq!(display, [rgba[2], rgba[1], rgba[0], rgba[3]]);
                     }
@@ -2044,11 +1955,4 @@ mod tests {
         fs::remove_file(path).map_err(|error| PdfError::from_error(&error))?;
         Ok(())
     }
-}
-
-impl From<String> for PdfError {
-    fn from(message: String) -> Self { Self::new(message) }
-}
-impl From<&str> for PdfError {
-    fn from(message: &str) -> Self { Self::new(message) }
 }

@@ -1,42 +1,25 @@
 //! Android notification controls act on the speech worker directly, then notify
 //! the reader so its dock and highlighting follow the same playback state.
-use crate::SpeechError;
-use super::{Command, Shared, SpeechControl, SpeechEvent, SpeechEvents, SpeechFailure, recover_lock};
+use super::{Command, Shared, SpeechClient, SpeechEvent, SpeechFailure, recover_lock};
+use crate::{MediaMetadata, SpeechError};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::Ordering};
 
 type Bridge = dyn Fn(&str) -> Result<(), SpeechError> + Send + Sync;
 static BRIDGE: OnceLock<Box<Bridge>> = OnceLock::new();
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Session>>>> = OnceLock::new();
 
 struct Session {
     shared: Weak<Shared>,
-    commands: mpsc::Sender<Command>,
-    events: SpeechEvents,
-    owner: u64,
-    title: Mutex<String>,
-    metadata: Mutex<MediaMetadata>,
-    active: AtomicBool,
+    client: Arc<SpeechClient>,
     last_state: Mutex<Option<NotificationState>>,
-}
-
-#[derive(Clone, Default, PartialEq)]
-pub(super) struct MediaMetadata {
-    pub author: String,
-    pub chapter: String,
-    pub cover: Vec<u8>,
 }
 
 #[derive(PartialEq)]
 struct NotificationState {
-    title: String,
-    metadata: MediaMetadata,
+    metadata: Arc<MediaMetadata>,
     paused: bool,
     preparing: bool,
     rate: u32,
@@ -44,12 +27,9 @@ struct NotificationState {
 
 impl Session {
     fn state(&self) -> Option<NotificationState> {
-        if !self.active.load(Ordering::Acquire) {
-            return None;
-        }
         let shared = self.shared.upgrade()?;
-        let preparing = shared.lock(&shared.player).as_ref().is_none_or(|player| player.empty());
-        Some(NotificationState { title: recover_lock(&self.title).clone(), metadata: recover_lock(&self.metadata).clone(), paused: shared.paused.load(Ordering::Acquire), preparing, rate: shared.rate.load(Ordering::Acquire) })
+        let preparing = shared.lock(&shared.output).upgrade().is_none_or(|output| output.empty());
+        Some(NotificationState { metadata: recover_lock(&self.client.metadata).clone(), paused: shared.paused.load(Ordering::Acquire), preparing, rate: shared.lock(&self.client.settings).rate.to_bits() })
     }
 }
 
@@ -65,52 +45,42 @@ pub fn initialize(dispatch: impl Fn(&str) -> Result<(), SpeechError> + Send + Sy
     let _ = BRIDGE.set(Box::new(dispatch));
 }
 
-pub(super) fn register(shared: &Arc<Shared>, commands: mpsc::Sender<Command>, events: SpeechEvents, owner: u64) -> u64 {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    recover_lock(sessions()).insert(
-        id,
-        Arc::new(Session { shared: Arc::downgrade(shared), commands, events, owner, title: Mutex::new("Read aloud".into()), metadata: Mutex::new(MediaMetadata::default()), active: AtomicBool::new(false), last_state: Mutex::new(None) }),
-    );
-    id
-}
-
-pub(super) fn set_title(id: u64, title: &str) {
-    if let Some(session) = session(id) {
-        *recover_lock(&session.title) = title.into();
-        changed(id);
-    }
-}
-
-pub(super) fn set_metadata(id: u64, metadata: MediaMetadata) {
-    if let Some(session) = session(id) {
-        *recover_lock(&session.metadata) = metadata;
-        changed(id);
-    }
-}
-
-pub(super) fn start(id: u64) -> Result<(), SpeechError> {
-    let session = session(id).ok_or("Speech session has ended")?;
-    if session.active.swap(true, Ordering::AcqRel) {
+pub(super) fn start(shared: &Arc<Shared>, client: Arc<SpeechClient>) -> Result<(), SpeechError> {
+    let id = client.id;
+    if session(id).is_some() {
         changed(id);
         return Ok(());
     }
-    *recover_lock(&session.last_state) = None;
+    recover_lock(sessions()).insert(id, Arc::new(Session { shared: Arc::downgrade(shared), client, last_state: Mutex::new(None) }));
     let result = match BRIDGE.get() {
         Some(dispatch) => dispatch(&json!({"command":"start", "id":id}).to_string()),
         None => Err("Android speech service is unavailable".into()),
     };
     if result.is_err() {
-        session.active.store(false, Ordering::Release);
+        remove(id);
     }
     result
 }
 
 pub(super) fn stop(id: u64) {
-    if let Some(session) = session(id) {
-        session.active.store(false, Ordering::Release);
+    end(id, "stop");
+}
+
+pub(super) fn detach(id: u64) {
+    end(id, "detach");
+}
+
+fn end(id: u64, command: &str) {
+    if recover_lock(sessions()).remove(&id).is_some() {
         if let Some(dispatch) = BRIDGE.get() {
-            let _ = dispatch(&json!({"command":"stop", "id":id}).to_string());
+            let _ = dispatch(&json!({"command":command, "id":id}).to_string());
         }
+    }
+}
+
+pub(super) fn chapter_finished(id: u64, chapter: usize) {
+    if let Some(dispatch) = BRIDGE.get() {
+        let _ = dispatch(&json!({"command":"sleepChapterFinished", "id":id, "chapter":chapter}).to_string());
     }
 }
 
@@ -120,7 +90,7 @@ pub(super) fn remove(id: u64) {
 
 pub fn failed(id: u64, generation: u64, message: SpeechError) {
     if let Some(session) = session(id) {
-        let _ = session.events.try_send(SpeechEvent::Failed { generation, failure: SpeechFailure::AudioOutput, message });
+        let _ = session.client.try_send(SpeechEvent::Failed { generation, failure: SpeechFailure::AudioOutput, message });
     }
 }
 
@@ -129,20 +99,20 @@ pub fn snapshot(id: u64) -> Option<String> {
     let session = session(id)?;
     let state = session.state()?;
     Some(
-        json!({"id":id, "title":state.title, "author":state.metadata.author, "chapter":state.metadata.chapter, "cover":state.metadata.cover, "paused":state.paused, "preparing":state.preparing,
+        json!({"id":id, "title":if state.metadata.title.is_empty() { "Read aloud" } else { &state.metadata.title }, "author":state.metadata.author, "chapter":state.metadata.chapter, "chapterKey":state.metadata.chapter_key, "coverBase64":STANDARD.encode(&state.metadata.cover), "paused":state.paused, "preparing":state.preparing,
         "rate":f32::from_bits(state.rate)})
         .to_string(),
     )
 }
 
-fn changed(id: u64) {
+pub(super) fn changed(id: u64) {
     if let Some(dispatch) = BRIDGE.get() {
         changed_with(id, dispatch.as_ref());
     }
 }
 
 pub(super) fn changed_for(shared: &Shared) {
-    let id = recover_lock(sessions()).iter().find(|(_, session)| session.active.load(Ordering::Acquire) && std::ptr::eq(session.shared.as_ptr(), shared)).map(|(&id, _)| id);
+    let id = recover_lock(sessions()).iter().find(|(_, session)| std::ptr::eq(session.shared.as_ptr(), shared)).map(|(&id, _)| id);
     if let Some(id) = id {
         changed(id);
     }
@@ -163,47 +133,28 @@ fn changed_with(id: u64, dispatch: &Bridge) {
 }
 
 /// Pause/stop take effect immediately even when the reader is in the background.
-/// Item changes carry both generations so stale PCM cannot update the reader.
+/// Selection publishes the new generation before any replacement audio is queued.
 pub fn control(id: u64, action: &str) -> bool {
     let Some(session) = session(id) else { return false };
-    if !session.active.load(Ordering::Acquire) {
-        return false;
-    }
     let Some(shared) = session.shared.upgrade() else { return false };
-    let owner = shared.lock(&shared.owner);
-    if *owner != session.owner {
+    let mut owner = shared.lock(&shared.route);
+    if owner.as_ref().map(|client| client.id) != Some(session.client.id) {
         return false;
     }
-    let generation = shared.generation.load(Ordering::Acquire);
-    let command = match action {
-        "pause" => {
-            shared.paused.store(true, Ordering::Release);
-            if let Some(player) = shared.lock(&shared.player).as_ref() {
-                player.pause();
-            }
-            shared.update_output(&session.commands);
-            SpeechControl::Pause
-        }
-        "resume" => {
-            shared.paused.store(false, Ordering::Release);
-            let _ = session.commands.send(Command::Wake);
-            if let Some(player) = shared.lock(&shared.player).as_ref() {
-                player.play();
-            }
-            shared.update_output(&session.commands);
-            SpeechControl::Resume
+    let event = match action {
+        "pause" | "resume" => {
+            let paused = action == "pause";
+            shared.set_paused(paused, &session.client);
+            SpeechEvent::TransportChanged { generation: session.client.generation.load(Ordering::Acquire) }
         }
         "stop" => {
             shared.paused.store(true, Ordering::Release);
-            let stopped = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let stopped = shared.invalidate_audio();
+            session.client.generation.store(stopped, Ordering::Release);
             shared.count.store(0, Ordering::Release);
-            if let Some(player) = shared.lock(&shared.player).as_ref() {
-                player.stop();
-                player.pause();
-            }
-            let _ = session.commands.send(Command::Stop { generation: stopped });
-            session.active.store(false, Ordering::Release);
-            SpeechControl::Stop
+            let _ = shared.commands.send(Command::Stop { generation: stopped });
+            remove(id);
+            SpeechEvent::Stopped { generation: stopped }
         }
         "back" | "forward" => {
             let current = shared.cursor.load(Ordering::Acquire);
@@ -213,50 +164,48 @@ pub fn control(id: u64, action: &str) -> bool {
             }
             let index = if action == "back" { current.checked_sub(1) } else { current.checked_add(1).filter(|index| *index < count) };
             let Some(index) = index else { return true };
-            let next_generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            shared.cursor.store(index, Ordering::Release);
-            if let Some(player) = shared.lock(&shared.player).as_ref() {
-                player.stop();
-                player.pause();
-            }
-            // Publish the item/generation before the worker can emit its next chunk.
-            let _ = session.events.try_send(SpeechEvent::Remote { generation, command: SpeechControl::Item { generation: next_generation, index } });
+            let sent = session.client.restart(&shared, index, true);
             changed(id);
-            return session.commands.send(Command::Skip { generation: next_generation, index }).is_ok();
+            return sent;
         }
         _ => return false,
     };
     changed(id);
-    session.events.try_send(SpeechEvent::Remote { generation, command }).is_ok()
+    let delivered = session.client.try_send(event).is_ok();
+    if action == "stop" {
+        owner.take();
+    }
+    delivered
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::NEXT_CLIENT;
     use super::*;
-    use crate::{Pauses, Voice};
-    use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use crate::SpeechSettings;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize},
+        mpsc,
+    };
 
     fn fixture() -> (u64, Arc<Shared>, mpsc::Receiver<Command>, async_channel::Receiver<SpeechEvent>) {
+        let (commands, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
+            commands,
             generation: AtomicU64::new(7),
             paused: AtomicBool::new(false),
             cursor: AtomicUsize::new(3),
             count: AtomicUsize::new(6),
-            rate: AtomicU32::new(1.0_f32.to_bits()),
             end: AtomicUsize::new(usize::MAX),
-            pauses: Mutex::new(Pauses::NATURAL),
-            voice: Mutex::new(Voice::Alba),
-            device_voice: Mutex::new(None),
-            language: Mutex::new("en".into()),
-            player: Mutex::new(None),
-            output: Mutex::new(None),
-            owner: Mutex::new(1),
+            output: Mutex::new(Weak::new()),
+            gain: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             route: Mutex::new(None),
         });
-        let (commands, receiver) = mpsc::channel();
         let (events, received) = async_channel::unbounded();
-        let id = register(&shared, commands, events.into(), 1);
-        session(id).unwrap().active.store(true, Ordering::Release);
+        let id = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
+        let client = Arc::new(SpeechClient { id, generation: AtomicU64::new(7), settings: Mutex::new(SpeechSettings::default()), metadata: Mutex::default(), events });
+        *shared.route.lock().unwrap() = Some(client.clone());
+        recover_lock(sessions()).insert(id, Arc::new(Session { shared: Arc::downgrade(&shared), client, last_state: Mutex::new(None) }));
         (id, shared, receiver, received)
     }
 
@@ -267,7 +216,7 @@ mod tests {
         assert!(shared.paused.load(Ordering::Acquire));
         assert!(control(id, "resume"));
         assert!(!shared.paused.load(Ordering::Acquire));
-        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::Remote { generation: 7, command: SpeechControl::Pause }));
+        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::TransportChanged { generation: 7 }));
         assert!(control(id, "stop"));
         assert!(snapshot(id).is_none());
         assert!(!control(id, "resume"));
@@ -277,7 +226,7 @@ mod tests {
     #[test]
     fn controls_from_a_previous_reader_cannot_change_the_active_readers_audio() {
         let (id, shared, commands, events) = fixture();
-        *shared.owner.lock().unwrap() = 2;
+        shared.route.lock().unwrap().take();
         for action in ["pause", "resume", "stop", "back", "forward"] {
             assert!(!control(id, action));
         }
@@ -295,8 +244,8 @@ mod tests {
         let (id, shared, commands, events) = fixture();
         assert!(control(id, "forward"));
         assert_eq!(shared.generation.load(Ordering::Acquire), 8);
-        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::Remote { generation: 7, command: SpeechControl::Item { generation: 8, index: 4 } }));
-        assert!(matches!(commands.try_recv().unwrap(), Command::Skip { generation: 8, index: 4 }));
+        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::Selected { generation: 8, index: 4 }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::Read { generation: 8, start: 4, .. }));
         remove(id);
         assert!(!control(id, "pause"));
     }
@@ -308,8 +257,8 @@ mod tests {
         assert!(control(id, "back"));
         assert!(shared.paused.load(Ordering::Acquire));
         assert_eq!(shared.cursor.load(Ordering::Acquire), 2);
-        assert!(matches!(commands.try_recv().unwrap(), Command::Skip { index: 2, .. }));
-        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::Remote { command: SpeechControl::Item { index: 2, .. }, .. }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::Read { start: 2, .. }));
+        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::Selected { index: 2, .. }));
         shared.cursor.store(0, Ordering::Release);
         let generation = shared.generation.load(Ordering::Acquire);
         assert!(control(id, "back"));
@@ -330,19 +279,19 @@ mod tests {
         assert_eq!(shared.count.load(Ordering::Acquire), 0);
         assert!(shared.paused.load(Ordering::Acquire));
         assert!(snapshot(id).is_none());
-        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::Remote { generation: 7, command: SpeechControl::Stop }));
+        assert!(matches!(events.try_recv().unwrap(), SpeechEvent::Stopped { generation: 8 }));
         remove(id);
     }
 
     #[test]
     fn notification_metadata_survives_pause_and_is_removed_when_stopped() {
         let (id, shared, _commands, _events) = fixture();
-        set_metadata(id, MediaMetadata { author: "Author".into(), chapter: "Chapter 2 · Garden".into(), cover: vec![1, 2, 3] });
+        *session(id).unwrap().client.metadata.lock().unwrap() = Arc::new(MediaMetadata { title: "A book".into(), author: "Author".into(), chapter: "Chapter 2 · Garden".into(), chapter_key: 2, cover: vec![1, 2, 3].into() });
         shared.paused.store(true, Ordering::Release);
         let state: serde_json::Value = serde_json::from_str(&snapshot(id).unwrap()).unwrap();
         assert_eq!(state["author"], "Author");
         assert_eq!(state["chapter"], "Chapter 2 · Garden");
-        assert_eq!(state["cover"], json!([1, 2, 3]));
+        assert_eq!(state["coverBase64"], "AQID");
         assert_eq!(state["paused"], true);
         assert!(control(id, "stop"));
         assert!(snapshot(id).is_none());
@@ -364,13 +313,13 @@ mod tests {
         shared.paused.store(true, Ordering::Release);
         changed_with(id, &dispatch);
         assert_eq!(sent.lock().unwrap().len(), 2);
-        *session(id).unwrap().title.lock().unwrap() = "Another title".into();
+        Arc::make_mut(&mut session(id).unwrap().client.metadata.lock().unwrap()).title = "Another title".into();
         changed_with(id, &dispatch);
         assert_eq!(sent.lock().unwrap().len(), 3);
-        shared.rate.store(1.5f32.to_bits(), Ordering::Release);
+        session(id).unwrap().client.settings.lock().unwrap().rate = 1.5;
         changed_with(id, &dispatch);
         assert_eq!(sent.lock().unwrap().len(), 4);
-        session(id).unwrap().active.store(false, Ordering::Release);
+        remove(id);
         changed_with(id, &dispatch);
         assert_eq!(sent.lock().unwrap().len(), 4);
         remove(id);

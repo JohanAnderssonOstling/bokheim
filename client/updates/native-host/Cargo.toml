@@ -1,5 +1,5 @@
 [package]
-name = "linux-update-host"
+name = "native-update-host"
 version = "0.1.0"
 edition = "2021"
 publish = false

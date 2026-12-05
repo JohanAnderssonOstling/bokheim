@@ -3,6 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::catalog::for_language;
 use crate::{DictionaryImport, DictionarySource, ImportReader};
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -158,7 +159,7 @@ async fn removing_a_curated_pack_persists_after_reopening() {
     let root = tempfile::tempdir().unwrap();
     let context = TestStorage::new(root.path().to_owned());
     let backend = Arc::new(DictionaryStore::new(context.clone()));
-    let spec = dictionary_catalog::for_language("de").unwrap();
+    let spec = for_language("de").unwrap();
     let mut index = b"Haus\0".to_vec();
     index.extend_from_slice(&0u32.to_be_bytes());
     index.extend_from_slice(&4u32.to_be_bytes());
@@ -182,7 +183,7 @@ async fn recommendation_languages_are_request_local_and_never_install_dictionari
     let backend = Arc::new(DictionaryStore::new(TestStorage::new(root.path().to_owned())));
     for language in ["de-DE", "sv-SE"] {
         let snapshot = backend.downloads(&[language.into()]).await.unwrap();
-        assert_eq!(snapshot.recommended, vec![dictionary_catalog::for_language(language).unwrap().id.clone()]);
+        assert_eq!(snapshot.recommended, vec![for_language(language).unwrap().id.clone()]);
         assert!(snapshot.active.is_none());
         assert!(snapshot.error.is_none());
     }

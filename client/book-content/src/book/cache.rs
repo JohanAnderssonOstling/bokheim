@@ -1,24 +1,12 @@
 //! Complete prepared text, independent of its original container and transport.
 
-use super::{ReadingBook, ResourceSource};
+use super::PreparedText;
 use crate::{BookTocEntry, PreparedResources};
-use futures_util::future::BoxFuture;
-use std::{
-    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    sync::Arc,
-};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 const MAGIC: &[u8; 8] = b"BKHTXT\x02\0";
 const HEADER_BYTES: usize = MAGIC.len() + blake3::OUT_LEN;
 const BUFFER_BYTES: usize = 64 * 1024;
-
-pub type ResourceFetch = Arc<dyn Fn(String) -> BoxFuture<'static, io::Result<Vec<u8>>> + Send + Sync>;
-
-pub(super) struct CachedResources {
-    pub(super) cfi_bases: Option<Vec<Option<String>>>,
-    pub(super) languages: Vec<String>,
-    pub(super) fetch: ResourceFetch,
-}
 
 type CachedText = (PreparedResources, Vec<u64>, Vec<BookTocEntry>, Option<Vec<Option<String>>>, Vec<String>);
 
@@ -39,7 +27,7 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-impl ReadingBook {
+impl PreparedText {
     /// Stream complete prepared text into a private, seekable staging file.
     /// Returns false without writing when preparation skipped a resource.
     /// Publication and durability remain the caller's responsibility.
@@ -47,7 +35,7 @@ impl ReadingBook {
         if !self.cache_complete {
             return Ok(false);
         }
-        let data = (&self.resources, &self.document_weights, &self.toc, self.publication_cfi_bases(), self.languages());
+        let data = (&self.resources, &self.document_weights, &self.toc, &self.cfi_bases, &self.languages);
         let start = writer.stream_position()?;
         writer.write_all(&[0; HEADER_BYTES])?;
         // Buffer before hashing so small serializer writes become bounded
@@ -70,8 +58,8 @@ impl ReadingBook {
 
     /// Restore text from an immutable cache file without opening the original
     /// container. Verify the checksum before decoding, reusing one bounded buffer
-    /// for both passes. The fetcher is only called for absent resources like images.
-    pub fn read_cache<R: Read + Seek + ?Sized>(reader: &mut R, fetch: ResourceFetch) -> io::Result<Self> {
+    /// for both passes. Resource access is attached by the opened book's owner.
+    pub fn read_cache<R: Read + Seek + ?Sized>(reader: &mut R) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid prepared text cache");
         let mut payload = BufReader::with_capacity(BUFFER_BYTES, reader);
         let mut header = [0; HEADER_BYTES];
@@ -102,6 +90,6 @@ impl ReadingBook {
         {
             return Err(invalid());
         }
-        Ok(Self { resources, document_weights, toc, source: ResourceSource::Cached(Arc::new(CachedResources { cfi_bases, languages, fetch })), cache_complete: true })
+        Ok(Self { resources, document_weights, toc, cfi_bases, languages, cache_complete: true })
     }
 }

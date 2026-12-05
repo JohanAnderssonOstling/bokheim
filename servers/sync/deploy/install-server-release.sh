@@ -112,18 +112,18 @@ fi
 # Check the public route as well as the internal health endpoint. No provider call.
 audiobook_status=$(curl --proto '=https' --tlsv1.2 --silent --show-error --max-time 15 \
     --output /dev/null --write-out '%{http_code}' -H 'Content-Type: application/json' \
-    --data '{}' "https://${BOKHEIM_METADATA_DOMAIN:-meta.bokheim.se}/v3/books")
-if [[ ${audiobook_status} != 422 ]]; then
-    echo "public books endpoint verification failed: expected 422, got ${audiobook_status}" >&2
+    --data '{}' "https://${BOKHEIM_METADATA_DOMAIN:-meta.bokheim.se}/v4/books")
+if [[ ${audiobook_status} != 415 ]]; then
+    echo "public books endpoint verification failed: expected 415, got ${audiobook_status}" >&2
     exit 1
 fi
 
-# Browser clients must be able to preflight the JSON POST too.
+# Browser clients must be able to preflight the protobuf POST too.
 preflight=$(curl --proto '=https' --tlsv1.2 --silent --show-error --max-time 15 \
     --dump-header - --output /dev/null -X OPTIONS \
     -H 'Origin: https://app.bokheim.se' -H 'Access-Control-Request-Method: POST' \
     -H 'Access-Control-Request-Headers: content-type' \
-    "https://${BOKHEIM_METADATA_DOMAIN:-meta.bokheim.se}/v3/books")
+    "https://${BOKHEIM_METADATA_DOMAIN:-meta.bokheim.se}/v4/books")
 if ! grep -Eqi '^access-control-allow-origin:[[:space:]]*\*' <<<"${preflight}"; then
     echo "public books endpoint is missing browser CORS support" >&2
     exit 1

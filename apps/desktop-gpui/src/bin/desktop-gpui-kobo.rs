@@ -160,7 +160,8 @@ fn main() -> Result<(), String> {
     Application::new_inaccessible(platform.clone()).with_assets(ui_components::Assets).run(move |cx| {
         cx.set_global(ui_components::kobo::DeviceProfile(profile));
         cx.set_reduce_motion(true);
-        window_opened.set(desktop_gpui::open_ui(backend_context, desktop_gpui::UiLaunchOptions { kobo_auto_rotate: Some(auto_rotate), ..desktop_gpui::UiLaunchOptions::KOBO }, None, cx).is_some());
+        window_opened
+            .set(desktop_gpui::open_ui(backend_context, desktop_gpui::UiLaunchOptions { kobo_auto_rotate: Some(auto_rotate), ..desktop_gpui::UiLaunchOptions::KOBO }, None, cx).map(|(_, backend)| backend.start_background()).is_some());
     });
 
     if let Some(error) = platform.take_error() {

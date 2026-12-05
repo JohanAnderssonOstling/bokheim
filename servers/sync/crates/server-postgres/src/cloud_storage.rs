@@ -1,7 +1,8 @@
 //! Account-wide asset retention, independent of library metadata lifecycle.
 
-use crate::{assets, PostgresSyncRepository, SyncError};
-use sync_common::{LibraryId, BookId, api::libraries::LibraryCloudStorage};
+use crate::{PostgresSyncRepository, SyncError, assets};
+use account_contract::LibraryCloudStorage;
+use sync_common::{BookId, LibraryId};
 
 fn internal(error: impl std::fmt::Display) -> SyncError { SyncError::Internal(error.to_string()) }
 

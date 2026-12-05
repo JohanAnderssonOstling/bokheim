@@ -2,7 +2,7 @@ use crate::failure::{failure, failure_details, input, tracking};
 use crate::reader_profiles::{ProfileTarget, ReaderProfiles, readest_hash};
 use crate::{foliate, markdown, plan, readest, reconcile};
 use book_content::{Book, BookFormat as ContentFormat, BookToc};
-use book_inspection::{PdfSourceIdentity, PreparedPdfAnnotationExport, prepare_pdf_annotation_export};
+use book_inspection::{PdfSourceIdentity, write_pdf_annotations};
 use book_model::Annotation;
 use client_platform_native::file_fingerprint::file_fingerprint;
 use client_platform_runtime::executor::run_blocking;
@@ -10,8 +10,7 @@ use client_platform_runtime::filesystem::{self as fs, temporary::NamedTempFile};
 use content_address::{ContentHash, hash_file};
 use library_database::DatabaseClient;
 use library_files::AssetStore;
-use library_model::AnnotationExportFailureKind;
-use library_model::*;
+use library_model::{AnnotationExportFailureKind, LibraryId, *};
 use md5::{Digest, Md5};
 use std::{
     collections::HashMap,
@@ -19,12 +18,11 @@ use std::{
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use sync_common::LibraryId;
 
 /// Export locally, preserving external annotations in structured destinations.
 /// Existing annotations never enter the library or its upload queue.
 pub async fn export(database: &DatabaseClient, assets: &AssetStore, library: LibraryId, options: AnnotationExportOptions) -> io::Result<AnnotationExportReport> {
-    let mut books = database.annotation_export_snapshot().await.map_err(io::Error::other)?;
+    let mut books = database.run(move |database| database.annotation_export_snapshot()).await.map_err(io::Error::other)?;
     let plan = plan(library, &books, &options)?;
     export_with_profiles(database, assets, library, options, &mut books, plan, None).await
 }
@@ -107,24 +105,22 @@ pub(crate) async fn export_with_profiles(
     let exported_at = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis().try_into().map_err(io::Error::other)?;
     // Read structured destinations once to preserve records owned by readers.
     let mut inputs = HashMap::new();
-    if options.conflict == AnnotationExportConflict::Replace || options.install_readers {
-        for item in &plan.items {
-            if !matches!(item.format, AnnotationExportFormat::Foliate | AnnotationExportFormat::Readest) {
-                continue;
+    for item in &plan.items {
+        if !matches!(item.format, AnnotationExportFormat::Foliate | AnnotationExportFormat::Readest) {
+            continue;
+        }
+        if inputs.contains_key(&item.path) || preparation_errors.contains_key(&item.path) {
+            continue;
+        }
+        let book = books.iter().find(|book| book.book_id == item.book_id).expect("planned book");
+        let placement = book.placements.iter().find(|placement| placement.directory_id == item.directory_id).expect("planned placement");
+        let result = prepare_json(database, assets, &root, book, placement, item, profiles.get(&item.path), exported_at).await;
+        match result {
+            Ok(input) => {
+                inputs.insert(item.path.clone(), input);
             }
-            if inputs.contains_key(&item.path) || preparation_errors.contains_key(&item.path) {
-                continue;
-            }
-            let book = books.iter().find(|book| book.book_id == item.book_id).expect("planned book");
-            let placement = book.placements.iter().find(|placement| placement.directory_id == item.directory_id).expect("planned placement");
-            let result = prepare_json(database, assets, &root, book, placement, item, profiles.get(&item.path), exported_at).await;
-            match result {
-                Ok(input) => {
-                    inputs.insert(item.path.clone(), input);
-                }
-                Err(error) => {
-                    preparation_errors.insert(item.path.clone(), error);
-                }
+            Err(error) => {
+                preparation_errors.insert(item.path.clone(), error);
             }
         }
     }
@@ -168,13 +164,9 @@ pub(crate) async fn export_with_profiles(
                         }
                         let path = item.path.clone();
                         let root = root.clone();
-                        let conflict = if profiles.contains_key(&item.path) { AnnotationExportConflict::Replace } else { options.conflict };
-                        run_blocking(move || publish_document(&path, &root, &bytes, conflict)).await.map_err(io::Error::other).and_then(|result| result).map(|path| match path {
-                            Some(path) => {
-                                item.path = path;
-                                AnnotationExportOutcome::Written
-                            }
-                            None => AnnotationExportOutcome::Skipped,
+                        run_blocking(move || publish_document(&path, &root, &bytes)).await.map_err(io::Error::other).and_then(|result| result).map(|path| {
+                            item.path = path;
+                            AnnotationExportOutcome::Written
                         })
                     }
                     .await
@@ -218,7 +210,8 @@ async fn prepare_json(
     let read_path = path.clone();
     let Some(bytes) = run_blocking(move || read_destination(&read_path)).await.map_err(io::Error::other)?? else { return Ok(None) };
     let mut history = book.clone();
-    history.annotations = database.annotation_history(book.book_id).await.map_err(io::Error::other)?;
+    let owned_book_id = book.book_id;
+    history.annotations = database.run(move |database| database.annotation_history(owned_book_id)).await.map_err(io::Error::other)?;
     let (history, identifier) = epub_book(assets, history, placement, item.format).await?;
     let expected = if item.format == AnnotationExportFormat::Foliate { foliate(&history, identifier.as_deref())? } else { readest(&history, exported_at)? };
     let mut expected = serde_json::from_slice(&expected).map_err(io::Error::other)?;
@@ -254,7 +247,11 @@ async fn markdown_document(assets: &AssetStore, library: LibraryId, book: Annota
 
 async fn epub_document(assets: &AssetStore, book: AnnotationExportBook, placement: &AnnotationExportPlacement, format: AnnotationExportFormat, exported_at: u64) -> io::Result<Vec<u8>> {
     let (book, identifier) = epub_book(assets, book, placement, format).await?;
-    if format == AnnotationExportFormat::Readest { readest(&book, exported_at) } else { foliate(&book, identifier.as_deref()) }
+    if format == AnnotationExportFormat::Readest {
+        readest(&book, exported_at)
+    } else {
+        foliate(&book, identifier.as_deref())
+    }
 }
 
 async fn epub_book(assets: &AssetStore, book: AnnotationExportBook, placement: &AnnotationExportPlacement, format: AnnotationExportFormat) -> io::Result<(AnnotationExportBook, Option<String>)> {
@@ -307,27 +304,30 @@ async fn write_pdf(database: &DatabaseClient, assets: &AssetStore, root: &Path, 
     }
     let _lease = assets.try_exclusive_lease(&book.book_id).map_err(io::Error::other)?.ok_or_else(|| failure(AnnotationExportFailureKind::Busy, "PDF is being updated; retry the export"))?;
     let source = PdfSourceIdentity { book_id: book.book_id, canonical_hash: book.canonical_hash };
-    let known = database.annotation_history(book.book_id).await.map_err(io::Error::other)?;
-    let read_path = path.clone();
-    let (observed_hash, prepared, annotations) = run_blocking(move || -> io::Result<_> {
-        let observed_hash = checksum(&read_path)?;
-        let prepared = prepare_pdf_annotation_export(fs::open(&read_path)?, source.book_id, &known).map_err(input)?;
-        Ok((observed_hash, prepared, known))
-    })
-    .await
-    .map_err(io::Error::other)??;
-
-    // Include tombstones so previously exported Bokheim marks can be removed.
-    book.annotations = annotations.iter().filter(|annotation| !annotation.deleted).cloned().collect();
+    let owned_book_id = book.book_id;
+    let known = database.run(move |database| database.annotation_history(owned_book_id)).await.map_err(io::Error::other)?;
     let stage_path = path.clone();
-    let staged = run_blocking(move || stage_pdf(&stage_path, observed_hash, prepared, source, &annotations)).await.map_err(io::Error::other)??;
+    let (staged, annotations) = run_blocking(move || -> io::Result<_> { Ok((stage_pdf(&stage_path, source, &known)?, known)) }).await.map_err(io::Error::other)??;
+    // Include tombstones when rewriting so previously exported marks are removed.
+    book.annotations = annotations.into_iter().filter(|annotation| !annotation.deleted).collect();
 
-    if !assets.root_available() || !database.book_paths(&book.book_id).await.map_err(io::Error::other)?.contains(&relative) {
+    if !assets.root_available()
+        || !database
+            .run({
+                let hash = *(&book.book_id);
+                move |database| database.book_paths(&hash)
+            })
+            .await
+            .map_err(io::Error::other)?
+            .contains(&relative)
+    {
         return Err(failure(AnnotationExportFailureKind::Changed, "PDF placement changed during export"));
     }
     let (checksum, size, fingerprint) = run_blocking(move || staged.publish()).await.map_err(io::Error::other)??;
     assets.remember_local_content(book.book_id, checksum).map_err(tracking)?;
-    database.record_local_annotation_export(book.book_id, placement.directory_id, checksum, fingerprint, size).await.map_err(tracking)?;
+    let owned_book = book.book_id;
+    let owned_directory = placement.directory_id;
+    database.run(move |database| database.record_local_annotation_export(owned_book, owned_directory, checksum, fingerprint, size)).await.map_err(tracking)?;
     for current in &mut book.placements {
         if current.directory_id == placement.directory_id {
             current.local_hash = Some(checksum);
@@ -343,7 +343,8 @@ struct StagedPdf {
     checksum: ContentHash,
     size: u64,
 }
-fn stage_pdf(path: &Path, previous_hash: ContentHash, prepared: PreparedPdfAnnotationExport, source: PdfSourceIdentity, annotations: &[Annotation]) -> io::Result<StagedPdf> {
+fn stage_pdf(path: &Path, source: PdfSourceIdentity, annotations: &[Annotation]) -> io::Result<StagedPdf> {
+    let previous_hash = checksum(path)?;
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() || metadata.permissions().readonly() {
         return Err(failure(AnnotationExportFailureKind::InvalidData, "PDF is not a writable regular file"));
@@ -351,7 +352,7 @@ fn stage_pdf(path: &Path, previous_hash: ContentHash, prepared: PreparedPdfAnnot
     let mut temporary = NamedTempFile::new_in(path.parent().ok_or_else(|| failure(AnnotationExportFailureKind::InvalidData, "PDF has no parent folder"))?)?;
     let checksum = {
         let mut writer = HashingWriter { inner: BufWriter::new(temporary.as_file_mut()), hash: blake3::Hasher::new() };
-        prepared.write(&mut writer, source, annotations).map_err(input)?;
+        write_pdf_annotations(fs::open(path)?, &mut writer, source, annotations).map_err(input)?;
         writer.flush()?;
         writer.hash.finalize().into()
     };
@@ -388,7 +389,7 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-fn publish_document(path: &Path, root: &Path, bytes: &[u8], conflict: AnnotationExportConflict) -> io::Result<Option<PathBuf>> {
+fn publish_document(path: &Path, root: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let path = outside_library(path, root)?;
     let parent = path.parent().ok_or_else(|| failure(AnnotationExportFailureKind::InvalidData, "export file has no parent folder"))?;
     fs::create_dir_all(parent)?;
@@ -396,27 +397,15 @@ fn publish_document(path: &Path, root: &Path, bytes: &[u8], conflict: Annotation
     let mut temporary = NamedTempFile::new_in(parent)?;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
-    let mut candidate = path.clone();
-    let mut index = 2;
     loop {
-        if fs::symlink_metadata(&candidate).is_ok() {
-            match conflict {
-                AnnotationExportConflict::Skip => return Ok(None),
-                AnnotationExportConflict::Replace => {
-                    if fs::symlink_metadata(&candidate)?.file_type().is_symlink() || !candidate.is_file() {
-                        return Err(failure(AnnotationExportFailureKind::InvalidData, "export destination is not a regular file"));
-                    }
-                    temporary.persist(&candidate).map_err(|error| error.error)?;
-                    break;
-                }
-                AnnotationExportConflict::KeepBoth => {
-                    candidate = numbered(&path, index);
-                    index += 1;
-                    continue;
-                }
+        if fs::symlink_metadata(&path).is_ok() {
+            if fs::symlink_metadata(&path)?.file_type().is_symlink() || !path.is_file() {
+                return Err(failure(AnnotationExportFailureKind::InvalidData, "export destination is not a regular file"));
             }
+            temporary.persist(&path).map_err(|error| error.error)?;
+            break;
         }
-        match temporary.persist_noclobber(&candidate) {
+        match temporary.persist_noclobber(&path) {
             Ok(_) => break,
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                 temporary = error.file;
@@ -425,12 +414,7 @@ fn publish_document(path: &Path, root: &Path, bytes: &[u8], conflict: Annotation
         }
     }
     sync_folder(parent).map_err(tracking)?;
-    Ok(Some(candidate))
-}
-fn numbered(path: &Path, index: usize) -> PathBuf {
-    let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("Annotations.md");
-    let (stem, extension) = ["foliate.json", "readest.json"].into_iter().find_map(|extension| name.strip_suffix(&format!(".{extension}")).map(|stem| (stem, extension))).unwrap_or_else(|| name.rsplit_once('.').unwrap_or((name, "")));
-    path.with_file_name(if extension.is_empty() { format!("{stem} ({index})") } else { format!("{stem} ({index}).{extension}") })
+    Ok(path)
 }
 
 /// Resolve existing ancestors, including symlinks, before accepting a new path.

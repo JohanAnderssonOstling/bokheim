@@ -9,17 +9,16 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use gpui::ExternalFiles;
 use gpui::prelude::*;
-use gpui::{App, ApplicationDrag, Entity, ExternalDragPayload, ExternalPaths, Pixels, Point, SharedString, WindowId, div, px};
-use gpui_component::Theme;
-use library_model::{BookCardRow, BookSource};
-use sync_common::DirId;
+use gpui::{App, ApplicationDrag, ExternalDragPayload, ExternalPaths, Pixels, Point, SharedString, WeakEntity, WindowId};
+use library_model::{BookCardRow, BookSource, DirId};
 use ui_components as components;
 use uuid::Uuid;
 
-use super::cards::{CardEvent, CardEvents};
-use super::folder_actions::{FolderTargets, describe};
-use super::listing::BrowseItem;
-use crate::library::widgets::{BookCardView, PaginatorDragPreview, PaginatorState};
+use super::events::{BrowseEvent, BrowseEvents};
+use super::folder_actions::{FolderTargets, describe, targets_from_items};
+use super::listing::{BrowseItem, BrowseItems, resolve_items};
+use crate::library::services::LibraryContext;
+use crate::library::widgets::{Paginator, PaginatorDragPreview, PaginatorState};
 
 /// A drop into a folder, regardless of where the drag began.
 #[derive(Clone)]
@@ -47,7 +46,7 @@ pub(super) struct LibraryDrag {
 
 impl LibraryDrag {
     pub(super) fn accepts(&self, library_id: Uuid, destination: DirId) -> bool {
-        if self.targets.is_empty() || self.targets.folders.contains(&sync_common::ROOT_DIR_ID) {
+        if self.targets.is_empty() || self.targets.folders.contains(&library_model::ROOT_DIR_ID) {
             return false;
         }
         if self.library_id == library_id {
@@ -108,19 +107,20 @@ fn accepts_drop(dragged: &dyn Any, library_id: Uuid, destination: DirId) -> bool
 }
 
 /// Registers the same hint and event handling for either GPUI payload type.
-fn bind_folder_drop<T: FolderDrag, E: InteractiveElement>(element: E, library_id: Uuid, destination: DirId, name: SharedString, events: CardEvents) -> E {
+fn bind_folder_drop<T: FolderDrag, E: InteractiveElement>(element: E, library_id: Uuid, destination: DirId, name: SharedString, events: BrowseEvents) -> E {
+    let hint_name = name.clone();
     element
         // Nested targets are drawn after their parent, so the innermost
         // target has the last word about where the drag would land.
         .drag_over::<T>(move |style, dragged, window, cx| {
-            cx.set_global(DropHint(Some(Hint { window: window.window_handle().window_id(), library_id, destination, name: name.clone(), valid: dragged.accepts(library_id, destination) })));
+            cx.set_global(DropHint(Some(Hint { window: window.window_handle().window_id(), library_id, destination, name: hint_name.clone(), valid: dragged.accepts(library_id, destination) })));
             style
         })
-        .on_drop::<T>(move |dragged, window, cx| events(CardEvent::DropOnto(destination, dragged.contents()), window, cx))
+        .on_drop::<T>(move |dragged, window, cx| events(BrowseEvent::DropOnto(destination, name.clone(), dragged.contents()), window, cx))
 }
 
 /// Query pages import cross-library items into root, and also accept external files.
-pub(super) fn import_drop_target<E: InteractiveElement>(element: E, library_id: Uuid, destination: DirId, name: SharedString, events: CardEvents) -> E {
+pub(super) fn import_drop_target<E: InteractiveElement>(element: E, library_id: Uuid, destination: DirId, name: SharedString, events: BrowseEvents) -> E {
     #[cfg(target_arch = "wasm32")]
     let element = bind_folder_drop::<ExternalFiles, _>(element, library_id, destination, name.clone(), events.clone());
     let element = bind_folder_drop::<BrowseDrag, _>(element, library_id, destination, name.clone(), events.clone());
@@ -139,7 +139,7 @@ pub(super) fn import_drop_target<E: InteractiveElement>(element: E, library_id: 
 
 /// Chips, breadcrumbs and open space all accept files to import or library
 /// items to move/copy, with the same destination and highlight behavior.
-pub(super) fn folder_drop_target<E: ParentElement + InteractiveElement + Styled>(element: E, library_id: Uuid, destination: DirId, name: SharedString, highlight: bool, events: CardEvents, theme: components::BrowserTheme) -> E {
+pub(super) fn folder_drop_target<E: ParentElement + InteractiveElement + Styled>(element: E, library_id: Uuid, destination: DirId, name: SharedString, highlight: bool, events: BrowseEvents, theme: components::BrowserTheme) -> E {
     #[cfg(target_arch = "wasm32")]
     let element = bind_folder_drop::<ExternalFiles, _>(element, library_id, destination, name.clone(), events.clone());
     let element = bind_folder_drop::<BrowseDrag, _>(element, library_id, destination, name.clone(), events.clone());
@@ -175,7 +175,7 @@ impl gpui::Global for DropHint {}
 ///
 /// Measured appearances retain the source items' layout and dimensions.
 struct DragPreview {
-    items: Vec<DragPreviewItem>,
+    snapshot: PaginatorDragPreview,
     label: SharedString,
     /// Where inside the dragged element the drag began. GPUI paints this view
     /// at `pointer - cursor_offset`; the small nudge keeps the ghost clear of
@@ -183,48 +183,16 @@ struct DragPreview {
     grab: Point<Pixels>,
 }
 
-#[derive(Clone)]
-pub(super) enum DragPreviewItem {
-    Snapshot(PaginatorDragPreview),
-    Book(Entity<BookCardView>),
-    Folder { icon: components::NavigationIcon, label: SharedString, path: Option<SharedString> },
-}
-
 impl gpui::Render for DragPreview {
     fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = components::browser_theme(cx);
-        let preview = if self.items.is_empty() {
-            components::drag_preview(self.label.clone(), theme).into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_start()
-                .bg(theme.page_bg.opacity(0.8))
-                .gap(px(components::SPACE_XS))
-                .children(self.items.iter().map(|item| match item {
-                    DragPreviewItem::Snapshot(preview) => preview.render(window, cx).into_any_element(),
-                    DragPreviewItem::Book(book) => div().w(px(components::BOOK_CARD_WIDTH)).flex_none().child(book.clone()).into_any_element(),
-                    DragPreviewItem::Folder { icon, label, path } => components::hierarchy_item_content(*icon, label.clone(), path.clone(), theme).bg(theme.page_bg).into_any_element(),
-                }))
-                .into_any_element()
-        };
+        let snapshot = self.snapshot.render(window, cx).into_any_element();
+        let preview = components::browse_drag_overlay(self.grab, snapshot, cx);
         let hint = cx.default_global::<DropHint>().0.take().filter(|hint| hint.window == window.window_handle().window_id());
         // Says where the drop would go, or that it would go nowhere; a drop it
         // cannot make also fades what is being carried.
         let caption = hint.as_ref().map(|hint| components::drag_preview(SharedString::from(if hint.valid { format!("{} → {}", self.label, hint.name) } else { format!(text!(browse::can_t_drop_in), hint.name) }), theme));
-        // Drag overlays live outside the page root's inherited typography.
-        let application_theme = Theme::global(cx);
-        div()
-            .font_family(application_theme.font_family.clone())
-            .text_size(application_theme.font_size)
-            .pl(self.grab.x + px(DRAG_PREVIEW_NUDGE))
-            .pt(self.grab.y + px(DRAG_PREVIEW_NUDGE))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(components::SPACE_XS))
-            .child(preview)
-            .children(caption)
+        preview.children(caption)
     }
 }
 
@@ -232,7 +200,7 @@ impl gpui::Render for DragPreview {
 pub(super) fn folder_drag_source<E: StatefulInteractiveElement>(element: E, source: DragSource) -> E {
     element
         .on_drag_with(move |grab, _, cx| {
-            let (targets, items) = source(cx)?;
+            let (targets, snapshot) = source.resolve(cx)?;
             let label = SharedString::from(match &targets {
                 BrowseDrag::Library(drag) => describe(&drag.targets),
                 BrowseDrag::Catalog(books) => {
@@ -244,70 +212,58 @@ pub(super) fn folder_drag_source<E: StatefulInteractiveElement>(element: E, sour
                 }
             });
             cx.set_global(DropHint(None));
-            Some((targets, cx.new(|_| DragPreview { items, label, grab })))
+            Some((targets, cx.new(|_| DragPreview { snapshot, label, grab })))
         })
         .external_drag_payload::<BrowseDrag>(|_, _, _| Some(ExternalDragPayload::Application(ApplicationDrag::new())))
 }
 
-pub(super) type DragSource = Rc<dyn Fn(&App) -> Option<DragPayload>>;
-
-/// Cached frames retain the source paginator, not an old selection snapshot.
-pub(super) fn paginator_drag_source(state: &PaginatorState, id: SharedString, drag: BookDrag) -> Option<DragSource> {
-    let owner = state.owner.clone()?;
-    Some(Rc::new(move |cx| {
-        let owner = owner.upgrade()?;
-        let state = owner.read(cx).drag_state();
-        let (targets, preview) = drag(&state, &id, cx)?;
-        let preview = state.drag_preview(&id).map_or(preview, |snapshot| vec![DragPreviewItem::Snapshot(snapshot)]);
-        Some((targets, preview))
-    }))
+/// The dragged identity and result snapshot; selection is read when picked up.
+#[derive(Clone)]
+pub(super) struct DragSource {
+    owner: WeakEntity<Paginator>,
+    id: SharedString,
+    items: Rc<BrowseItems>,
+    ui: LibraryContext,
 }
 
-/// What a drag carries, with an optional source folder, and the preview it shows.
-pub(super) type DragPayload = (BrowseDrag, Vec<DragPreviewItem>);
+impl DragSource {
+    pub(super) fn new(state: &PaginatorState, id: SharedString, items: Rc<BrowseItems>, ui: LibraryContext) -> Option<Self> {
+        Some(Self { owner: state.owner.clone()?, id, items, ui })
+    }
 
-/// The drag a book card starts, from the paginator state and the card's id.
-pub(super) type BookDrag = Rc<dyn Fn(&PaginatorState, &SharedString, &App) -> Option<DragPayload>>;
+    fn resolve(&self, cx: &App) -> Option<(BrowseDrag, PaginatorDragPreview)> {
+        if self.ui.files_busy() {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        let state = owner.read(cx).drag_state();
+        let snapshot = state.drag_preview(&self.id)?;
+        let targets = drag_targets(&resolve_items(&state.target_ids(&self.id), &self.items), self.items.source(), *self.ui.backend().id())?;
+        Some((targets, snapshot))
+    }
+}
 
 /// Existing placements can move; a complete selection of downloadable catalog
 /// books imports into the destination instead.
-pub(super) fn drag_payload(items: &[BrowseItem], source: Option<DirId>, library_id: Uuid, chip_icon: components::NavigationIcon, cx: &App) -> Option<DragPayload> {
-    let (books, preview): (Vec<_>, Vec<_>) = items
-        .iter()
-        .filter_map(BrowseItem::book)
-        .filter_map(|book| {
-            let row = book.read(cx).detail_source().0;
-            importable_source(row.source).then_some((row, DragPreviewItem::Book(book.clone())))
-        })
-        .unzip();
+fn drag_targets(items: &[BrowseItem], source: Option<DirId>, library_id: Uuid) -> Option<BrowseDrag> {
+    let books = items.iter().filter_map(BrowseItem::book).filter(|book| importable_source(book.source)).cloned().collect::<Vec<_>>();
     if !books.is_empty() {
-        if books.len() != items.len() {
-            return None;
-        }
-        return Some((BrowseDrag::Catalog(books), preview));
+        return (books.len() == items.len()).then_some(BrowseDrag::Catalog(books));
     }
-    if items.iter().filter_map(BrowseItem::book).any(|book| !book.read(cx).can_drag(cx)) {
+    if items.iter().filter_map(BrowseItem::book).any(|book| book.library_file().is_none()) {
         return None;
     }
     let items = items.iter().filter(|item| source.is_some() || matches!(item, BrowseItem::Book(_)));
-    let mut targets = FolderTargets::from_items(items.clone(), source.unwrap_or(sync_common::ROOT_DIR_ID), cx)?;
+    let mut targets = targets_from_items(items, source.unwrap_or(library_model::ROOT_DIR_ID))?;
     if source.is_none() {
         targets.source = None;
     }
-    let preview = items
-        .map(|item| match item {
-            BrowseItem::Child { row, .. } => DragPreviewItem::Folder { icon: chip_icon, label: row.name.clone().into(), path: row.path.clone().map(SharedString::from) },
-            BrowseItem::Book(book) => DragPreviewItem::Book(book.clone()),
-        })
-        .collect();
-    Some((BrowseDrag::Library(LibraryDrag { library_id, targets }), preview))
+    Some(BrowseDrag::Library(LibraryDrag { library_id, targets }))
 }
 
 fn importable_source(source: BookSource) -> bool {
     matches!(source, BookSource::Catalog { .. } | BookSource::ExternalCatalog { downloadable: true, .. })
 }
-
-const DRAG_PREVIEW_NUDGE: f32 = 12.0;
 
 #[cfg(test)]
 mod tests {
@@ -315,8 +271,8 @@ mod tests {
 
     #[test]
     fn catalog_drags_accept_library_destinations_and_exclude_books_without_downloads() {
-        use library_model::{CardKey, LibraryFileTypeFilter};
-        use sync_common::{BookId, ROOT_DIR_ID};
+        use content_address::BookId;
+        use library_model::{CardKey, LibraryFileTypeFilter, ROOT_DIR_ID};
 
         let book = |source| BookCardRow {
             source,
@@ -325,7 +281,6 @@ mod tests {
             author: "Writer".into(),
             progress: 0.0,
             downloaded: false,
-            download_requested: false,
             format_category: LibraryFileTypeFilter::Book,
             audiobook_duration_ms: None,
             added_at: 0,
@@ -347,48 +302,13 @@ mod tests {
         }
     }
 
-    struct SameFolderDrop {
-        frames: Rc<std::cell::Cell<usize>>,
-    }
-
-    impl gpui::Render for SameFolderDrop {
-        fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-            self.frames.set(self.frames.get() + 1);
-            let library = Uuid::from_u128(1);
-            let source = Uuid::from_u128(2);
-            let dragged = LibraryDrag { library_id: library, targets: FolderTargets { folders: vec![Uuid::from_u128(3)], source: Some(source), ..Default::default() } };
-            let target = folder_drop_target(div().id("same-folder").size_full(), library, source, "Current folder".into(), false, Rc::new(|_, _, _| panic!("a no-op drop must not move anything")), components::browser_theme(cx));
-            folder_drag_source(target, Rc::new(move |_| Some((BrowseDrag::Library(dragged.clone()), Vec::new()))))
-        }
-    }
-
-    #[gpui::test]
-    fn dropping_in_the_current_folder_clears_the_preview(cx: &mut gpui::TestAppContext) {
-        use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
-        use std::cell::Cell;
-
-        cx.update(gpui_component::init);
-        let frames = Rc::new(Cell::new(0));
-        let (_, visual) = cx.add_window_view(|_, _| SameFolderDrop { frames: frames.clone() });
-        visual.run_until_parked();
-        visual.simulate_event(MouseDownEvent { position: point(px(20.0), px(20.0)), button: MouseButton::Left, ..Default::default() });
-        visual.simulate_event(MouseMoveEvent { position: point(px(50.0), px(50.0)), pressed_button: Some(MouseButton::Left), ..Default::default() });
-        visual.run_until_parked();
-        assert!(visual.update(|_, cx| cx.has_active_drag()));
-        let dragged_frames = frames.get();
-        visual.simulate_event(MouseUpEvent { position: point(px(50.0), px(50.0)), button: MouseButton::Left, ..Default::default() });
-        visual.run_until_parked();
-        assert!(!visual.update(|_, cx| cx.has_active_drag()));
-        assert!(frames.get() > dragged_frames, "rejected drops must redraw to erase the preview");
-    }
-
     #[test]
     fn book_identity_drag_accepts_folders_in_same_or_other_library() {
         let library_id = Uuid::from_u128(1);
         let other = Uuid::from_u128(2);
-        let drag = LibraryDrag { library_id, targets: FolderTargets { books: vec![sync_common::BookId::from_bytes([1; 32])], ..Default::default() } };
-        assert!(drag.accepts(library_id, sync_common::ROOT_DIR_ID));
-        assert_eq!(drag.accepts(other, sync_common::ROOT_DIR_ID), cfg!(not(target_arch = "wasm32")));
+        let drag = LibraryDrag { library_id, targets: FolderTargets { books: vec![content_address::BookId::from_bytes([1; 32])], ..Default::default() } };
+        assert!(drag.accepts(library_id, library_model::ROOT_DIR_ID));
+        assert_eq!(drag.accepts(other, library_model::ROOT_DIR_ID), cfg!(not(target_arch = "wasm32")));
     }
 
     #[test]
@@ -396,9 +316,9 @@ mod tests {
         let library_id = Uuid::from_u128(1);
         let other = Uuid::from_u128(2);
         let mut drag = LibraryDrag { library_id, targets: FolderTargets::default() };
-        assert!(!drag.accepts(other, sync_common::ROOT_DIR_ID));
-        drag.targets.folders.push(sync_common::ROOT_DIR_ID);
-        assert!(!drag.accepts(other, sync_common::ROOT_DIR_ID));
+        assert!(!drag.accepts(other, library_model::ROOT_DIR_ID));
+        drag.targets.folders.push(library_model::ROOT_DIR_ID);
+        assert!(!drag.accepts(other, library_model::ROOT_DIR_ID));
     }
 
     #[test]
@@ -407,7 +327,7 @@ mod tests {
         let other_library_id = Uuid::from_u128(2);
         let source = Uuid::from_u128(3);
         let destination = Uuid::from_u128(4);
-        let drag = LibraryDrag { library_id, targets: FolderTargets { source: Some(source), books: vec![sync_common::BookId::from_bytes([1; 32])], ..Default::default() } };
+        let drag = LibraryDrag { library_id, targets: FolderTargets { source: Some(source), books: vec![content_address::BookId::from_bytes([1; 32])], ..Default::default() } };
         assert!(drag.accepts(library_id, destination));
         assert_eq!(drag.accepts(other_library_id, destination), cfg!(not(target_arch = "wasm32")));
         assert_eq!(drag.accepts(other_library_id, source), cfg!(not(target_arch = "wasm32")));

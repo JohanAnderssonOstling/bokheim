@@ -1,10 +1,9 @@
-use book_model::{pdf_toc_page, Annotation, BookTocEntry};
-use chrono::{DateTime, SecondsFormat, Utc};
 use annotation_format::{annotation_markdown, annotation_source_label};
-use library_model::{AnnotationExportBook, AnnotationExportPlacement, BookLocator, ReaderLink};
-use serde_json::{json, Value};
+use book_model::{Annotation, BookTocEntry, BookLocation, ReadProgress};
+use chrono::{DateTime, SecondsFormat, Utc};
+use library_model::{AnnotationExportBook, AnnotationExportPlacement, BookLocator, LibraryId, ReaderLink};
+use serde_json::{Value, json};
 use std::{fmt::Write, io};
-use sync_common::LibraryId;
 
 pub(crate) fn timestamp(millis: u64) -> io::Result<String> {
     let millis = i64::try_from(millis).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -39,8 +38,8 @@ pub fn markdown(library: LibraryId, book: &AnnotationExportBook, placement: &Ann
     flatten(&book.toc, &mut Vec::new(), &mut headings);
     let ordinal = |annotation: &Annotation| {
         annotation.toc_ordinal.and_then(|n| usize::try_from(n).ok()).filter(|&n| n < headings.len()).or_else(|| {
-            let page = annotation.anchor.pdf_anchor()?.page_index as usize;
-            headings.iter().enumerate().filter_map(|(index, (_, target))| pdf_toc_page(target).filter(|&start| start <= page).map(|_| index)).last()
+            let page = annotation.anchor.pdf_anchor()?.page_index;
+            headings.iter().enumerate().filter_map(|(index, (_, target))| target.page_index().filter(|&start| start <= page).map(|_| index)).last()
         })
     };
     let mut annotations = book.annotations.iter().filter(|a| !a.deleted).collect::<Vec<_>>();
@@ -49,7 +48,7 @@ pub fn markdown(library: LibraryId, book: &AnnotationExportBook, placement: &Ann
             .unwrap_or(usize::MAX)
             .cmp(&ordinal(b).unwrap_or(usize::MAX))
             .then_with(|| a.anchor.pdf_anchor().map(|v| v.page_index).cmp(&b.anchor.pdf_anchor().map(|v| v.page_index)))
-            .then_with(|| a.progress.unwrap_or(0.0).total_cmp(&b.progress.unwrap_or(0.0)))
+            .then_with(|| a.progress.map_or(0.0, ReadProgress::value).total_cmp(&b.progress.map_or(0.0, ReadProgress::value)))
             .then_with(|| a.created_at.cmp(&b.created_at))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -73,7 +72,7 @@ fn heading(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").replace('\\', "\\\\").replace('#', "\\#").replace('[', "\\[").replace(']', "\\]").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn flatten(entries: &[BookTocEntry], parents: &mut Vec<(usize, String)>, out: &mut Vec<(Vec<(usize, String)>, String)>) {
+fn flatten(entries: &[BookTocEntry], parents: &mut Vec<(usize, String)>, out: &mut Vec<(Vec<(usize, String)>, BookLocation)>) {
     for entry in entries {
         parents.push((out.len(), entry.title.clone()));
         out.push((parents.clone(), entry.target.clone()));

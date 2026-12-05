@@ -28,7 +28,7 @@ thread_local! {
 }
 
 fn fail(error: JsValue, retryable: bool) {
-    fail_error(PdfError::from_error(&OperationError::from(error)), retryable);
+    fail_error(PdfError::from(error), retryable);
 }
 
 fn fail_error(message: PdfError, retryable: bool) {
@@ -59,7 +59,7 @@ fn enqueue(job: Job) -> PdfResult<()> {
     JOBS.get_or_init(concurrent_queue::ConcurrentQueue::unbounded).push(job).map_err(|error| PdfError::new(error.to_string()))?;
     let result = FAILURE_CALLBACK.with(|failed| COMPLETION_CALLBACK.with(|completed| wake_pdf_worker(wasm_bindgen::module(), wasm_bindgen::memory(), failed.as_ref().unchecked_ref(), completed.as_ref().unchecked_ref())));
     if let Err(error) = result {
-        let error = PdfError::from_error(&OperationError::from(error)).context("starting PDF worker");
+        let error = PdfError::from(error).context("starting PDF worker");
         fail_error(error.clone(), true);
         return Err(error);
     }
@@ -180,10 +180,10 @@ impl BrowserSession {
         self.with_document(move |document| document.render_page_for_display(key)).await
     }
 
-    pub async fn search(&self, mut pages: std::ops::Range<usize>, query: String) -> PdfResult<Vec<PdfSearchHit>> {
+    pub async fn search_pages(&self, mut pages: std::ops::Range<usize>, query: String, options: PdfSearchOptions) -> PdfResult<Vec<PdfSearchHit>> {
         self.with_document(move |document| {
             pages.try_fold(Vec::new(), |mut hits, page| {
-                hits.extend(document.search_page(page, &query)?);
+                hits.extend(document.search_page_with_options(page, &query, options)?);
                 Ok(hits)
             })
         })

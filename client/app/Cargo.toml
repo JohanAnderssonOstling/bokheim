@@ -11,13 +11,13 @@ autotests = false
 crate-type = ["rlib"]
 
 [features]
-kobo = ["client-platform-kobo/device", "library-backend/kobo", "library-management/kobo", "app-preferences/kobo"]
+kobo = ["client-platform-runtime/kobo", "app-preferences/kobo"]
 
 [dependencies]
-client-protocol = { path = "../client-protocol", features = ["http"] }
+account-contract = { path = "../../shared/account-contract" }
+operation-failure = { path = "../operation-failure", features = ["http", "sqlite"] }
 cpu-host = { path = "../library-backend/crates/cpu-host" }
-client-platform-desktop = { path = "../platforms/desktop" }
-client-platform-runtime = { path = "../platforms/runtime" }
+client-platform-runtime = { path = "../platforms/runtime", features = ["host"] }
 library-registry = { path = "../library-management/crates/registry" }
 app-preferences = { path = "../preferences", features = ["store"] }
 library-backend = { path = "../library-backend" }
@@ -35,13 +35,9 @@ uuid = { version = "1.0", features = ["v4"] }
 tokio = { version = "1.0", features = ["macros", "rt", "sync", "time"] }
 futures-util = { version = "0.3", features = ["io"] }
 async-channel = "2"
-sync-common = { path = "../../shared/sync-common" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm_thread = { git = "https://github.com/zed-industries/wasm_thread", rev = "0cf96c7708dfb97ccf3da50347e25edcf75d6937" }
 update-client = { path = "../updates/core" }
-library-sync = { path = "../library-backend/crates/library-sync" }
-client-platform-web = { path = "../platforms/web" }
 subject-projection = { path = "../../shared/subject-projection" }
 futures-channel = "0.3"
 # Enable browser entropy for transitive dependencies using these getrandom versions.
@@ -50,16 +46,12 @@ getrandom-04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] 
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["Url", "Location", "Window", "console", "Event", "EventTarget", "File", "DedicatedWorkerGlobalScope", "MessageChannel", "MessageEvent", "MessageEventInit", "MessagePort", "Response", "WorkerGlobalScope", "Worker", "WorkerOptions", "WorkerType"] }
+web-sys = { version = "0.3", features = ["console", "Event", "EventTarget", "File", "DedicatedWorkerGlobalScope", "MessageChannel", "MessageEvent", "MessageEventInit", "MessagePort", "Response", "WorkerGlobalScope", "Worker", "WorkerOptions", "WorkerType"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-client-platform-kobo = { path = "../platforms/kobo" }
 tokio = { version = "1.0", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+sync-common = { path = "../../shared/sync-common" }
 content-address = { path = "../../shared/content-address" }
-account-contract = { path = "../../shared/account-contract" }
 tempfile = "3"
-
-[target.'cfg(target_os = "android")'.dependencies]
-client-platform-android = { path = "../platforms/android" }

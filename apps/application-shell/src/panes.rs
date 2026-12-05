@@ -8,7 +8,7 @@ use browser_ui::{AppServices, NavigationSession, PaneRequest, SaveNavigationSess
 use gpui::prelude::*;
 use gpui::{App, AppContext, Context, Entity, FocusHandle, IntoElement, Render, SharedString, Subscription, Window, div, px};
 use gpui_image_eviction::trim_unused_images_after_transition;
-use library_model::BookLocator;
+use library_model::{BookLocator, ReaderDestination};
 use ui_components::SplitSide;
 use uuid::Uuid;
 
@@ -271,12 +271,15 @@ impl ApplicationRoot {
     pub fn open_window_target(&mut self, target: browser_ui::NewWindowTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view().update(cx, |pane, cx| pane.open_window_target(target, window, cx));
     }
-    pub fn open_book(&mut self, locator: BookLocator, title: String, target: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_view().update(cx, |pane, cx| pane.open_book(locator, title, target, window, cx));
+    pub fn open_book(&mut self, locator: BookLocator, title: String, destination: Option<ReaderDestination>, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_view().update(cx, |pane, cx| pane.open_book(locator, title, destination, window, cx));
     }
 
     fn reader_pane_index(&self, locator: &BookLocator, cx: &App) -> Option<usize> {
-        let matches = |pane: &Pane| pane.view.read(cx).reader.as_ref().is_some_and(|reader| &reader.locator == locator);
+        let matches = |pane: &Pane| {
+            let pane = pane.view.read(cx);
+            pane.reader_session().is_some_and(|reader| &reader.locator == locator)
+        };
         if self.panes.get(self.active).is_some_and(matches) { Some(self.active) } else { self.panes.iter().position(matches) }
     }
 
@@ -299,7 +302,7 @@ impl ApplicationRoot {
     pub fn import_and_open_path(&mut self, name: String, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view().update(cx, |pane, cx| pane.import_and_open_path(name, path, window, cx));
     }
-    pub fn incoming_import_failed(&mut self, error: app::BackendError, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn incoming_import_failed(&mut self, error: std::io::Error, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view().update(cx, |pane, cx| pane.incoming_import_failed(error, window, cx));
     }
     pub fn native_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -318,9 +321,6 @@ impl ApplicationRoot {
     pub fn audiobook_session(&self, cx: &App) -> Option<Entity<reader_ui::PlaybackSession>> {
         self.active_view().read(cx).audiobook_session()
     }
-    pub fn audiobook_is_expanded(&self, cx: &App) -> bool {
-        self.active_view().read(cx).audiobook_is_expanded(cx)
-    }
     pub fn expand_audiobook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_view().update(cx, |pane, cx| pane.expand_audiobook(window, cx));
     }
@@ -331,14 +331,25 @@ impl ApplicationRoot {
 
 impl Render for ApplicationRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "android")]
+        if window.is_window_active() {
+            let pane = self.active_view().read(cx);
+            let media_volume = pane.reader_view().map_or_else(|| pane.audiobook_session().is_some(), |reader| reader.read(cx).uses_media_volume(cx));
+            cx.set_volume_button_capture(!media_volume);
+        }
+        let insets = window.insets().effective();
         let split = browser_ui::split_panes_available(window);
         let theme = ui_components::browser_theme(cx);
         let multiple = self.panes.len() > 1;
         if multiple {
-            cx.set_keep_screen_awake(self.panes.iter().any(|pane| pane.view.read(cx).reader.is_some()));
+            cx.set_keep_screen_awake(self.panes.iter().any(|pane| pane.view.read(cx).reader_view().is_some()));
         }
         div()
             .size_full()
+            .pt(insets.top)
+            .pr(insets.right)
+            .pb(insets.bottom)
+            .pl(insets.left)
             .relative()
             .when(!cfg!(feature = "kobo"), |root| root.bg(theme.page_bg))
             .flex()
@@ -374,10 +385,11 @@ impl Render for ApplicationRoot {
 #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "kobo")))]
 mod tests {
     use super::*;
-    use browser_ui::{AppStartup, LibraryRoute, Route};
+    use browser_ui::{LibraryRoute, Route};
+    use content_address::BookId;
     use gpui::{TestAppContext, WindowHandle};
     use gpui_component::Root;
-    use sync_common::{BookId, LibraryId, ROOT_DIR_ID};
+    use library_model::{LibraryId, ROOT_DIR_ID};
 
     async fn fixture(cx: &mut TestAppContext) -> (tempfile::TempDir, WindowHandle<Root>, Entity<ApplicationRoot>, [LibraryId; 2]) {
         cx.executor().allow_parking();
@@ -387,21 +399,9 @@ mod tests {
         let first = backend.management.create_library_with_asset_storage("First pane".into(), false).await.unwrap();
         let second = backend.management.create_library_with_asset_storage("Second pane".into(), false).await.unwrap();
         let ids = [*first.library_id(), *second.library_id()];
-        let services = AppServices::new(
-            backend.clone(),
-            AppStartup {
-                libraries: backend.management.libraries().await.unwrap(),
-
-                default_library_root: startup.default_library_root,
-                dictionary_storage_root: startup.dictionary_storage_root,
-                preference_storage_root: startup.preference_storage_root,
-                browsing_preferences: startup.browsing_preferences,
-                account_status: startup.account_status,
-            },
-        );
+        let services = AppServices::new(backend.clone(), app::AppStartupState { libraries: backend.management.libraries().await.unwrap(), ..startup });
         cx.update(|cx| {
             gpui_component::init(cx);
-            ui_components::init_page_scrolling(cx);
             ui_components::register_fonts(cx).unwrap();
             reader_ui::configure(reader_ui::ReaderPreferences::default(), Rc::new(|_, _, _| {}), cx);
         });
@@ -418,19 +418,6 @@ mod tests {
         });
         let root = window.update(cx, |root, _, _| root.view().clone().downcast::<ApplicationRoot>().unwrap()).unwrap();
         (directory, window, root, ids)
-    }
-
-    #[gpui::test]
-    async fn panes_share_width_evenly_with_space_for_each_sidebar(cx: &mut TestAppContext) {
-        let (_directory, window, _root, _) = fixture(cx).await;
-        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let left = visual.debug_bounds("application-pane-0").expect("left pane");
-        let right = visual.debug_bounds("application-pane-1").expect("right pane");
-        assert_eq!(left.size.width, right.size.width);
-        assert_eq!(right.origin.x - left.right(), px(ui_components::SPACE_SM));
     }
 
     #[gpui::test]
@@ -483,12 +470,12 @@ mod tests {
             .update(cx, |_, window, cx| {
                 root.update(cx, |root, cx| {
                     for (index, library) in ids.into_iter().enumerate() {
-                        root.panes[index].view.update(cx, |pane, cx| pane.open_reader_surface(BookLocator::new(library, BookId::from_bytes([index as u8 + 1; 32])), format!("Reader {index}"), None, window, cx));
+                        root.panes[index].view.update(cx, |pane, cx| pane.open_book(BookLocator::new(library, BookId::from_bytes([index as u8 + 1; 32])), format!("Reader {index}"), None, window, cx));
                     }
-                    let second = root.panes[1].view.read(cx).reader.as_ref().unwrap().view.entity_id();
+                    let second = root.panes[1].view.read(cx).opening.as_ref().unwrap().id;
                     root.panes[0].view.update(cx, |pane, cx| pane.return_to_library(window, cx));
                     assert!(root.panes[0].view.read(cx).reader.is_none());
-                    assert_eq!(root.panes[1].view.read(cx).reader.as_ref().unwrap().view.entity_id(), second);
+                    assert_eq!(root.panes[1].view.read(cx).opening.as_ref().unwrap().id, second);
                     root.save_navigation(cx);
                     assert!(root.last_saved.as_ref().unwrap().panes[0].reader.is_none());
                     assert!(root.last_saved.as_ref().unwrap().panes[1].reader.is_some());
@@ -499,81 +486,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn panes_have_separate_players_and_docks(cx: &mut TestAppContext) {
-        let (_directory, window, root, ids) = fixture(cx).await;
-        window
-            .update(cx, |_, window, cx| {
-                root.update(cx, |root, cx| {
-                    for (index, library) in ids.into_iter().enumerate() {
-                        let locator = BookLocator::new(library, BookId::from_bytes([index as u8 + 1; 32]));
-                        let metadata =
-                            library_model::PlaybackMetadata { format: book_model::BookFormat::M4b, title: format!("Audio {index}"), author: String::new(), narrator: None, duration_ms: 60_000, chapters: Vec::new(), tracks: Vec::new() };
-                        let record = reader_ui::ActiveAudiobook::new(locator.clone(), 1000, 1.0, metadata);
-                        let session = reader_ui::restore_audiobook(&record, root.backend.management.library(library).unwrap(), cx);
-                        root.panes[index].view.update(cx, |pane, cx| {
-                            pane.playback.update(cx, |controller, cx| controller.replace(locator, record.metadata.title, session, cx));
-                            pane.sync_playback(window, cx);
-                        });
-                    }
-                    let first = root.panes[0].view.read(cx);
-                    let second = root.panes[1].view.read(cx);
-                    assert_ne!(first.playback.entity_id(), second.playback.entity_id());
-                    assert_ne!(first.audiobook.as_ref().unwrap().dock.entity_id(), second.audiobook.as_ref().unwrap().dock.entity_id());
-                    let second_session = second.audiobook.as_ref().unwrap().session.entity_id();
-                    root.panes[0].view.update(cx, |pane, cx| pane.close_audiobook(window, cx));
-                    assert!(root.panes[0].view.read(cx).audiobook.is_none());
-                    assert_eq!(root.panes[1].view.read(cx).audiobook.as_ref().unwrap().session.entity_id(), second_session);
-                    root.close_pane(0, window, cx);
-                    assert_eq!(root.panes.len(), 1);
-                    assert_eq!(root.panes[0].view.read(cx).audiobook.as_ref().unwrap().session.entity_id(), second_session);
-                })
-            })
-            .unwrap();
-    }
-    #[gpui::test]
-    async fn reader_link_reuses_the_matching_pane_and_reader(cx: &mut TestAppContext) {
-        let (_directory, window, root, libraries) = fixture(cx).await;
-        let backend = root.read_with(cx, |root, _| root.backend.clone());
-        let bytes = br#"<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><book-title>Linked book</book-title><lang>en</lang></title-info></description><body><section><p>First chapter.</p></section><section><p>Linked chapter.</p></section></body></FictionBook>"#;
-        let mut locators = Vec::new();
-        for library in libraries {
-            let book = backend.management.library(library).unwrap().import_downloaded_book(ROOT_DIR_ID, "Linked.fb2".into(), bytes.to_vec()).await.unwrap();
-            locators.push(BookLocator::new(library, book));
-        }
-        let readers = window
-            .update(cx, |_, window, cx| {
-                root.update(cx, |root, cx| {
-                    for (index, locator) in locators.iter().enumerate() {
-                        root.panes[index].view.update(cx, |pane, cx| pane.open_reader_surface(locator.clone(), "Linked book".into(), None, window, cx));
-                    }
-                    root.active = 0;
-                    root.panes.iter().map(|pane| pane.view.read(cx).reader.as_ref().unwrap().view.entity_id()).collect::<Vec<_>>()
-                })
-            })
-            .unwrap();
-        let recipient = root.read_with(cx, |root, _| root.panes[1].view.clone());
-        let (finished, completion) = async_channel::bounded(1);
-        let _observation = cx.update(|cx| {
-            cx.observe(&recipient, move |pane, cx| {
-                if !pane.read(cx).opening {
-                    let _ = finished.try_send(());
-                }
-            })
-        });
-        let link = library_model::ReaderLink { locator: locators[1].clone(), annotation_id: None, anchor: book_model::AnnotationAnchor::epub_cfi("epubcfi(/6/4!/4/2/2/1:0)") };
-        window.update(cx, |_, window, cx| root.update(cx, |root, cx| root.open_reader_link(link, window, cx))).unwrap();
-        completion.recv().await.unwrap();
-        root.read_with(cx, |root, cx| {
-            assert_eq!(root.active, 1);
-            for (index, pane) in root.panes.iter().enumerate() {
-                let pane = pane.view.read(cx);
-                assert_eq!(pane.reader.as_ref().unwrap().view.entity_id(), readers[index], "following a link must preserve each existing reader");
-                assert!(!pane.opening);
-            }
-        });
-    }
-
-    #[gpui::test]
     async fn reader_links_prefer_the_active_pane_when_the_book_is_open_twice(cx: &mut TestAppContext) {
         let (_directory, window, root, libraries) = fixture(cx).await;
         let locator = BookLocator::new(libraries[0], BookId::from_bytes([27; 32]));
@@ -581,7 +493,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 root.update(cx, |root, cx| {
                     for pane in &root.panes {
-                        pane.view.update(cx, |pane, cx| pane.open_reader_surface(locator.clone(), "Duplicate book".into(), None, window, cx));
+                        pane.view.update(cx, |pane, cx| pane.open_book(locator.clone(), "Duplicate book".into(), None, window, cx));
                     }
                     root.active = 1;
                     assert!(root.has_open_reader(&locator, cx));

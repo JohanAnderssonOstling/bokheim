@@ -1,5 +1,5 @@
 use ::wire::typed::{self as wire, Contract, WireError};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 fn content_type(headers: &HeaderMap) -> Option<&str> {
@@ -28,7 +28,6 @@ fn wire_decode_status(error: WireError) -> StatusCode {
     match error {
         WireError::UnsupportedVersion(_) => StatusCode::UPGRADE_REQUIRED,
         WireError::TooLarge { .. } | WireError::LimitExceeded(_) => StatusCode::PAYLOAD_TOO_LARGE,
-        WireError::Encode(_) => StatusCode::INTERNAL_SERVER_ERROR,
         WireError::Decode(_) | WireError::InvalidHeader => StatusCode::BAD_REQUEST,
     }
 }
@@ -49,7 +48,11 @@ fn decode_request_with<T>(headers: &HeaderMap, body: &[u8], decoded_limit: usize
 }
 
 pub fn decode_optional_request<T: Contract>(headers: &HeaderMap, body: &[u8], decoded_limit: usize) -> Result<Option<T>, StatusCode> {
-    if body.is_empty() { Ok(None) } else { decode_request(headers, body, decoded_limit).map(Some) }
+    if body.is_empty() {
+        Ok(None)
+    } else {
+        decode_request(headers, body, decoded_limit).map(Some)
+    }
 }
 
 pub fn response<T: Contract>(request_headers: &HeaderMap, value: T) -> Result<Response, StatusCode> {

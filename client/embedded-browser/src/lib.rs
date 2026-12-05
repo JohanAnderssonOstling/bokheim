@@ -3,8 +3,9 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 use app_preferences::BrowsingPreferences;
-use client_protocol::BackendError;
+pub type BrowserError = Box<dyn std::error::Error + Send + Sync>;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 use std::process::Stdio;
@@ -31,6 +32,16 @@ pub mod android;
 pub use android::{BrowserFeedbackSender, BrowserWindow};
 
 static PROFILE: OnceLock<PathBuf> = OnceLock::new();
+
+#[derive(Clone, Debug)]
+pub struct WebViewMissing;
+
+impl fmt::Display for WebViewMissing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the browser helper could not load WebKitGTK 4.1 (libwebkit2gtk-4.1)")
+    }
+}
+impl std::error::Error for WebViewMissing {}
 
 pub fn configure(data_directory: PathBuf) {
     let _ = PROFILE.set(data_directory);
@@ -70,12 +81,12 @@ pub struct BrowserFeedbackSender(Arc<Mutex<ChildStdin>>);
 
 #[cfg(not(target_os = "android"))]
 impl BrowserFeedbackSender {
-    pub async fn send(&self, feedback: BrowserFeedback) -> Result<(), BackendError> {
-        let mut bytes = serde_json::to_vec(&feedback).map_err(BackendError::operation)?;
+    pub async fn send(&self, feedback: BrowserFeedback) -> Result<(), BrowserError> {
+        let mut bytes = serde_json::to_vec(&feedback)?;
         bytes.push(b'\n');
         let mut input = self.0.lock().await;
-        input.write_all(&bytes).await.map_err(BackendError::operation)?;
-        input.flush().await.map_err(BackendError::operation)
+        input.write_all(&bytes).await?;
+        Ok(input.flush().await?)
     }
 }
 
@@ -106,11 +117,11 @@ impl BrowserWindow {
 }
 
 #[cfg(not(target_os = "android"))]
-fn helper() -> Result<PathBuf, BackendError> {
+fn helper() -> Result<PathBuf, BrowserError> {
     // Released installers and launchers use this executable name and override.
     match std::env::var_os("BOKHEIM_BROWSER_HELPER") {
         Some(path) => Ok(PathBuf::from(path)),
-        None => Ok(std::env::current_exe().map_err(BackendError::operation)?.with_file_name(format!("bokheim-browser{}", std::env::consts::EXE_SUFFIX))),
+        None => Ok(std::env::current_exe()?.with_file_name(format!("bokheim-browser{}", std::env::consts::EXE_SUFFIX))),
     }
 }
 
@@ -132,11 +143,11 @@ fn webkit_missing(status: std::process::ExitStatus) -> bool {
 
 /// Opens `url` in a browser window, saving what it downloads
 /// into `downloads`.
-pub async fn open(url: &Url, title: &str, downloads: &Path, preferences: BrowsingPreferences) -> Result<BrowserWindow, BackendError> {
+pub async fn open(url: &Url, title: &str, downloads: &Path, preferences: BrowsingPreferences) -> Result<BrowserWindow, BrowserError> {
     let profile = PROFILE.get().ok_or("the embedded browser is unavailable on this device")?;
     let request = BrowserRequest { url: url.to_string(), title: title.to_owned(), data_directory: profile.join("profile"), downloads: downloads.to_owned(), history_file: profile.join("browser-address-history.json"), preferences };
     #[cfg(target_os = "android")]
-    return android::open(request).await.map_err(BackendError::from);
+    return android::open(request).await;
     #[cfg(not(target_os = "android"))]
     open_desktop(request).await
 }
@@ -147,28 +158,28 @@ pub fn available() -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
-async fn open_desktop(request: BrowserRequest) -> Result<BrowserWindow, BackendError> {
-    let mut input = serde_json::to_vec(&request).map_err(BackendError::operation)?;
+async fn open_desktop(request: BrowserRequest) -> Result<BrowserWindow, BrowserError> {
+    let mut input = serde_json::to_vec(&request)?;
     input.push(b'\n');
     // Dropped when the window has closed, or when it failed to open.
     let mut command = Command::from(availability::command(&helper()?));
     // Wry embeds into GPUI's native window on X11, including XWayland.
     #[cfg(target_os = "linux")]
     command.env_remove("WAYLAND_DISPLAY").env("GDK_BACKEND", "x11");
-    let mut child = command.arg("browser").stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().map_err(BackendError::operation)?;
+    let mut child = command.arg("browser").stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
     let stdin = child.stdin.as_mut().ok_or("could not send the browser request to its window")?;
-    stdin.write_all(&input).await.map_err(BackendError::operation)?;
-    stdin.flush().await.map_err(BackendError::operation)?;
+    stdin.write_all(&input).await?;
+    stdin.flush().await?;
     let feedback = BrowserFeedbackSender(Arc::new(Mutex::new(child.stdin.take().ok_or("browser input closed")?)));
     let mut events = BufReader::new(child.stdout.take().ok_or("could not read from the browser window")?).lines();
-    let opened = tokio::time::timeout(Duration::from_secs(30), events.next_line()).await.map_err(|_| "the browser window did not open".to_owned())?.map_err(BackendError::operation)?;
+    let opened = tokio::time::timeout(Duration::from_secs(30), events.next_line()).await.map_err(|_| "the browser window did not open".to_owned())??;
     if opened.as_deref().and_then(|line| serde_json::from_str::<BrowserEvent>(line).ok()).is_some_and(|event| matches!(event, BrowserEvent::Opened)) {
         return Ok(BrowserWindow { _child: child, events, feedback });
     }
     // Its stdout ended without the window opening, so it has exited.
-    let status = child.wait().await.map_err(BackendError::operation)?;
+    let status = child.wait().await?;
     if webkit_missing(status) {
-        return Err(BackendError::classified(client_protocol::Failure::WebViewMissing, "the browser helper could not load WebKitGTK 4.1 (libwebkit2gtk-4.1)"));
+        return Err(BrowserError::from(WebViewMissing));
     }
     Err(format!("the browser window could not be opened ({status})").into())
 }

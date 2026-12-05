@@ -2,13 +2,13 @@
 //! record the library stores. EPUB, MOBI and PDF go through this crate's
 //! document inspection; M4B and MP3-folder audiobooks are read here.
 
-use crate::{inspect_epub_reader, MetadataResult};
-use book_content::{comic::ComicBook, Book, BookFormat as ContainerFormat};
-use book_model::{AudiobookChapter, BookFormat, BookMetadataError, BookRecord, BookTocEntry, ChapterOrigin, Contributor, AUTHOR_MARC_RELATOR_CODE};
+use crate::{MetadataResult, inspect_epub_reader};
+use book_content::{Book, BookFormat as ContainerFormat, comic::ComicBook};
 use book_inspection_contract::{AudiobookMetadata, CachedPdfReader, InspectedBook};
+use book_model::{AUTHOR_MARC_RELATOR_CODE, AudiobookChapter, BookFormat, BookRecord, BookTocEntry, BookLocation, ChapterOrigin, Contributor};
 use content_address::BookId;
 use std::collections::HashSet;
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ mod mp3;
 mod nfo;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use mp3::{inspect_folder_reader as inspect_audiobook_folder_reader, inspect_folder_content as inspect_audiobook_folder_content};
+pub use mp3::{inspect_folder_content as inspect_audiobook_folder_content, inspect_folder_reader as inspect_audiobook_folder_reader};
 
 /// Inspects a seekable book using the same validation on every platform.
 pub fn inspect_book_reader(source_name: &Path, format: BookFormat, reader: impl Read + Seek + Send + Sync + 'static) -> MetadataResult<InspectedBook> {
@@ -37,7 +37,6 @@ pub fn inspect_book_reader_with_cached_pdf(source_name: &Path, format: BookForma
 pub fn inspect_book_reader_with_pdf_metadata(
     source_name: &Path, format: BookFormat, reader: impl Read + Seek + Send + Sync + 'static, book_id: Option<BookId>, cached_pdf: Option<CachedPdfReader>, declared_pdf: Option<BookRecord>,
 ) -> MetadataResult<InspectedBook> {
-    let mut pdf = None;
     let mut reader = reader;
     let (mut metadata, audiobook, toc) = match format {
         BookFormat::Epub => {
@@ -61,13 +60,12 @@ pub fn inspect_book_reader_with_pdf_metadata(
             let book = ComicBook::open_reader(reader)?;
             let metadata = crate::metadata_from_declared(source_name, book.metadata)?;
             let toc = crate::sanitize_toc_entries(
-                book.pages.iter().enumerate().filter_map(|(index, page)| page.bookmark.as_ref().map(|title| BookTocEntry { title: title.clone(), target: book_model::cbz_toc_target(index), children: Vec::new() })).collect(),
+                book.pages.iter().enumerate().filter_map(|(index, page)| page.bookmark.as_ref().map(|title| BookTocEntry { title: title.clone(), target: BookLocation::Page(index.try_into().expect("publication page index fits u32")), children: Vec::new() })).collect(),
             );
             (metadata, None, toc)
         }
         BookFormat::Pdf => {
-            let (inspected, extracted, outline) = crate::pdf::inspect_pdf_with_reader_facts(source_name, reader, book_id, cached_pdf, declared_pdf)?;
-            pdf = extracted.valid_for(&extracted.book_id).then_some(extracted);
+            let (inspected, outline) = crate::pdf::inspect_pdf_with_navigation(source_name, reader, book_id, cached_pdf, declared_pdf)?;
             (inspected.metadata, None, outline)
         }
         BookFormat::M4b => {
@@ -139,20 +137,23 @@ pub fn inspect_book_reader_with_pdf_metadata(
                     recording_release_year: None,
                 }
             };
-            let audiobook =
-                AudiobookMetadata { title, authors: authors.into_iter().map(author_credit).collect::<Result<Vec<_>, _>>()?, description, duration_ms: duration_ms(duration), chapters, tracks: Vec::new(), chapter_origin, recording };
-            let subtitle = audiobook.recording.subtitle.as_deref().filter(|value| !value.trim().is_empty()).map(str::to_owned);
-            let metadata =
-                BookRecord { metadata: book_model::BookDetails { title: audiobook.title.clone(), subtitle, contributors: audiobook.authors.clone(), book: recording_book(&audiobook.recording)? }, description: audiobook.description.clone() };
+            let subtitle = recording.subtitle.as_deref().filter(|value| !value.trim().is_empty()).map(str::to_owned);
+            let metadata = BookRecord { metadata: book_model::BookDetails { title, subtitle, contributors: authors.into_iter().map(author_credit).collect::<Result<Vec<_>, _>>()?, book: recording_book(&recording)? }, description };
+            let audiobook = AudiobookMetadata {
+                lookup: metadata_contract::audible::LookupRequest { title: metadata.title.clone(), authors: metadata.authors().map(|author| author.name().to_owned()).collect(), duration_ms: duration_ms(duration), chapters, recording },
+                tracks: Vec::new(),
+                chapter_origin,
+            };
             (metadata, Some(audiobook), Vec::new())
         }
         BookFormat::Mp3Folder => {
-            let (metadata, audiobook) = mp3::inspect_archive(source_name, reader, book_id)?;
+            let (metadata, audiobook) = mp3::inspect_archive(source_name, reader)?;
             (metadata, Some(audiobook), Vec::new())
         }
     };
     crate::normalize_with_filename(&mut metadata, &source_name.to_string_lossy())?;
-    Ok(InspectedBook { metadata, audiobook, toc, pdf })
+    // Page dimensions belong to the open reader session, not library admission.
+    Ok(InspectedBook { metadata, audiobook, toc, pdf: None })
 }
 
 fn decode_sidecar(bytes: &[u8]) -> String {
@@ -162,7 +163,7 @@ fn decode_sidecar(bytes: &[u8]) -> String {
     }
 }
 
-fn author_credit(name: String) -> Result<Contributor, BookMetadataError> {
+fn author_credit(name: String) -> io::Result<Contributor> {
     Contributor::new(name, AUTHOR_MARC_RELATOR_CODE)
 }
 
@@ -214,7 +215,7 @@ mod tests {
         assert!(inspected.metadata.book.identifiers.is_empty());
         assert_eq!(inspected.metadata.book.year, None);
         assert_eq!(inspected.toc[0].title, "First chapter");
-        assert!(inspected.toc[0].target.starts_with("/fb2/section-0.xhtml#"));
+        assert!(inspected.toc[0].target.document().unwrap().starts_with("/fb2/section-0.xhtml#"));
     }
 
     #[test]
@@ -232,7 +233,7 @@ mod tests {
         let inspected = inspect_book_reader(Path::new("issue.cbz"), BookFormat::Cbz, zip.finish().unwrap()).unwrap();
         assert_eq!(inspected.metadata.metadata.title, "Issue One");
         assert_eq!(inspected.metadata.metadata.contributors[0].name(), "Ada Writer");
-        assert_eq!(inspected.toc[0].target, book_model::cbz_toc_target(1));
+        assert_eq!(inspected.toc[0].target, BookLocation::Page(1));
     }
 
     #[test]
@@ -242,15 +243,15 @@ mod tests {
         std::fs::write(directory.path().join("01.mp3"), sample).unwrap();
         std::fs::write(directory.path().join("book.cue"), "FILE \"01.mp3\" MP3\nTRACK 01 AUDIO\nTITLE \"First\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Second\"\nINDEX 01 00:00:20\n").unwrap();
         let tracks = audiobook_folder::discover(directory.path()).unwrap();
-        let cue = audiobook_folder::discover_cue(directory.path()).unwrap();
+        let cue = audiobook_folder::FolderInventory::read(directory.path()).unwrap().cue().unwrap();
         let archive = audiobook_archive::write_archive_with_sidecars(tempfile::tempfile().unwrap(), &tracks, None, cue.as_ref(), None).unwrap();
         let inspected = inspect_book_reader(Path::new("Sample Book.mp3folder"), BookFormat::Mp3Folder, archive).unwrap();
         let audio = inspected.audiobook.unwrap();
         assert_eq!(audio.chapter_origin, ChapterOrigin::CueSheet);
         assert_eq!(audio.tracks.len(), 1);
-        assert_eq!(audio.chapters.len(), 2);
-        assert_eq!(audio.chapters[0].end_ms, audio.chapters[1].start_ms);
-        assert_eq!(audio.chapters[1].end_ms, audio.duration_ms);
+        assert_eq!(audio.lookup.chapters.len(), 2);
+        assert_eq!(audio.lookup.chapters[0].end_ms, audio.lookup.chapters[1].start_ms);
+        assert_eq!(audio.lookup.chapters[1].end_ms, audio.lookup.duration_ms);
     }
 
     #[test]
@@ -262,12 +263,12 @@ mod tests {
         std::fs::write(directory.path().join("book.cue"), "FILE \"B.mp3\" MP3\nTRACK 01 AUDIO\nTITLE \"First\"\nINDEX 01 00:00:00\nFILE \"A.mp3\" MP3\nTRACK 02 AUDIO\nTITLE \"Second\"\nINDEX 01 00:00:00\n").unwrap();
         let tracks = audiobook_folder::discover(directory.path()).unwrap();
         assert_eq!(tracks.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(), ["B.mp3", "A.mp3"]);
-        let cue = audiobook_folder::discover_cue(directory.path()).unwrap();
+        let cue = audiobook_folder::FolderInventory::read(directory.path()).unwrap().cue().unwrap();
         let archive = audiobook_archive::write_archive_with_sidecars(tempfile::tempfile().unwrap(), &tracks, None, cue.as_ref(), None).unwrap();
         let audio = inspect_book_reader(Path::new("Sample Book.mp3folder"), BookFormat::Mp3Folder, archive).unwrap().audiobook.unwrap();
         assert_eq!(audio.chapter_origin, ChapterOrigin::CueSheet);
-        assert_eq!(audio.chapters.iter().map(|chapter| chapter.title.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
-        assert_eq!(audio.chapters[1].start_ms, audio.tracks[1].start_ms);
+        assert_eq!(audio.lookup.chapters.iter().map(|chapter| chapter.title.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
+        assert_eq!(audio.lookup.chapters[1].start_ms, audio.tracks[1].start_ms);
     }
 
     #[test]
@@ -289,8 +290,8 @@ mod tests {
         let archive = audiobook_archive::write_archive(tempfile::tempfile().unwrap(), &tracks).unwrap();
         let inspected = inspect_book_reader(Path::new("Folder.mp3folder"), BookFormat::Mp3Folder, archive).unwrap();
         let audio = inspected.audiobook.unwrap();
-        assert_eq!(audio.title, "Tagged Book");
-        assert_eq!(audio.authors[0].name(), "Tagged Author");
-        assert_eq!(audio.chapters[0].title, "Tagged Chapter");
+        assert_eq!(audio.lookup.title, "Tagged Book");
+        assert_eq!(audio.lookup.authors[0], "Tagged Author");
+        assert_eq!(audio.lookup.chapters[0].title, "Tagged Chapter");
     }
 }

@@ -1,7 +1,7 @@
+use gpui_component::Selectable;
 use ui_text::text;
 
-use gpui::prelude::*;
-use gpui::{Anchor, AnyElement, Context, Entity, IntoElement, div};
+use gpui::{Anchor, AnyElement, Context, Entity, IntoElement};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_component::{Icon, IconName};
 use ui_components as components;
@@ -11,7 +11,7 @@ use super::page::BrowsePage;
 use library_model::{BrowseBookSort, BrowseChipSort, BrowseLocation, LibraryBrowseQuery, LibraryFileTypeFilter, LibraryFormatCount, LibraryLanguageCount};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BrowseOptionsSelection {
+pub(crate) struct BrowseOptions {
     pub(crate) search: String,
     pub(super) formats: Vec<LibraryFileTypeFilter>,
     pub(super) chip_sort: BrowseChipSort,
@@ -22,7 +22,7 @@ pub(crate) struct BrowseOptionsSelection {
     pub(super) by_author: bool,
 }
 
-impl BrowseOptionsSelection {
+impl BrowseOptions {
     pub(crate) fn for_controls(controls: &BrowseControls) -> Self {
         Self {
             search: String::new(),
@@ -51,8 +51,8 @@ impl BrowseOptionsSelection {
     /// it changed anything. A choice the controls do not offer is ignored.
     pub(crate) fn apply(&mut self, event: BrowseOptionsEvent, controls: &BrowseControls) -> bool {
         match event {
-            BrowseOptionsEvent::SelectChipSort(sort) => controls.collection_sorts.contains(&sort) && std::mem::replace(&mut self.chip_sort, sort) != sort,
-            BrowseOptionsEvent::SelectBookSort(sort) => controls.book_sorts.contains(&sort) && std::mem::replace(&mut self.book_sort, sort) != sort,
+            BrowseOptionsEvent::SelectChipSort(sort) => controls.collection_menu_sorts().any(|offered| offered == sort) && std::mem::replace(&mut self.chip_sort, sort) != sort,
+            BrowseOptionsEvent::SelectBookSort(sort) => controls.book_menu_sorts().any(|offered| offered == sort) && std::mem::replace(&mut self.book_sort, sort) != sort,
             BrowseOptionsEvent::SelectTableSort(sort) => {
                 if !controls.book_sorts.contains(&sort) {
                     return false;
@@ -73,7 +73,7 @@ impl BrowseOptionsSelection {
                 true
             }
             BrowseOptionsEvent::ShowByAuthor(by_author) => controls.groupings && std::mem::replace(&mut self.by_author, by_author) != by_author,
-            // Not a choice the selection keeps: the navigator opens the page.
+            // Grouping also changes the root: the navigator opens that page.
         }
     }
 
@@ -138,6 +138,7 @@ pub(crate) struct BrowseControls {
     pub(crate) hide_finished: bool,
     /// The catalog offers to group its books by subject or by author.
     pub(crate) groupings: bool,
+    /// Supported ordering, including the additional table-column directions.
     pub(crate) collection_sorts: Vec<BrowseChipSort>,
     pub(crate) book_sorts: Vec<BrowseBookSort>,
     formats: Vec<Facet<LibraryFileTypeFilter>>,
@@ -145,173 +146,125 @@ pub(crate) struct BrowseControls {
 }
 
 impl BrowseControls {
+    /// Menu choices stay independent of the ordering supported by table columns.
+    fn book_menu_sorts(&self) -> impl Iterator<Item = BrowseBookSort> + '_ {
+        self.book_sorts.iter().copied().filter(|sort| matches!(sort, BrowseBookSort::DefaultOrder | BrowseBookSort::Alphabetical | BrowseBookSort::RecentlyRead))
+    }
+
+    fn collection_menu_sorts(&self) -> impl Iterator<Item = BrowseChipSort> + '_ {
+        self.collection_sorts.iter().copied().filter(|sort| matches!(sort, BrowseChipSort::DefaultOrder | BrowseChipSort::Alphabetical | BrowseChipSort::BookCount))
+    }
+
     pub(crate) fn library() -> Self {
         Self { hide_finished: true, groupings: false, collection_sorts: BrowseChipSort::ALL.to_vec(), book_sorts: BrowseBookSort::ALL.to_vec(), formats: Vec::new(), languages: Vec::new() }
     }
 
     pub(crate) fn library_with_facets(language_counts: &[LibraryLanguageCount], format_counts: &[LibraryFormatCount]) -> Self {
         let languages = super::languages::choices(language_counts).into_iter().map(|(value, label, count)| Facet { value, label, count }).collect();
-        let formats = format_counts.iter().map(|count| Facet { value: count.format, label: count.format.label().into(), count: count.book_count }).collect();
+        let formats = format_counts.iter().map(|count| Facet { value: count.format, label: components::library_file_type_label(count.format).into(), count: count.book_count }).collect();
         Self { formats: offered(formats), languages, ..Self::library() }
     }
 }
 
-/// Sort and filter choices use the same popup-menu surface as the Add action
-/// on wide pointer-driven windows. Compact windows and touch targets use
-/// `browse_options_sheet` below.
+/// Sort and filter choices share the toolkit popup on every platform.
 /// `menu_anchor` is the menu's corner at the trigger.
-pub(super) fn browse_options_control(page: Entity<BrowsePage>, selection: &BrowseOptionsSelection, compact: bool, menu_anchor: Anchor, theme: components::BrowserTheme) -> AnyElement {
+pub(super) fn browse_options_control(page: Entity<BrowsePage>, options: &BrowseOptions, sorting_in_headers: bool, compact: bool, menu_anchor: Anchor) -> AnyElement {
     // A filter narrowing the books is state the page holds, so the trigger
     // takes the solid accent while one is on — the same mark as an open search.
-    let filtered = selection.is_filtered();
-    let trigger = components::selectable_button(components::outlined_icon_button("browse-options", text!(browse::sort_filter), IconName::Settings2), filtered, theme);
+    let filtered = options.is_filtered();
+    let title = options_title(sorting_in_headers);
+    let trigger = components::icon_button("browse-options", title, IconName::Settings2).selected(filtered);
 
-    if compact || components::touch_ui() || cfg!(feature = "kobo") {
-        return trigger.on_click(move |_, _, cx| page.update(cx, |page, cx| page.toggle_browse_options_sheet(cx))).into_any_element();
-    }
-
-    trigger.dropdown_menu_with_anchor(menu_anchor, move |menu, _, cx| options_menu(menu, page.clone(), false, cx)).into_any_element()
+    trigger.dropdown_menu_with_anchor(menu_anchor, move |menu, _, cx| options_menu(menu.touch_friendly(compact || components::touch_ui()), page.clone(), false, cx)).into_any_element()
 }
 
-pub(super) fn browse_language_control(page: Entity<BrowsePage>, controls: &BrowseControls, selection: &BrowseOptionsSelection, compact: bool, anchor: Anchor, theme: components::BrowserTheme) -> Option<AnyElement> {
-    if controls.languages.is_empty() && selection.languages.is_empty() {
+pub(super) fn browse_language_control(page: Entity<BrowsePage>, controls: &BrowseControls, options: &BrowseOptions, compact: bool, anchor: Anchor) -> Option<AnyElement> {
+    if controls.languages.is_empty() && options.languages.is_empty() {
         return None;
     }
-    let trigger = components::selectable_button(components::outlined_icon_button("browse-languages", text!(browse::languages), Icon::empty().path("icons/translate.svg")), !selection.languages.is_empty(), theme);
+    let trigger = components::icon_button("browse-languages", text!(browse::languages), Icon::empty().path("icons/translate.svg")).selected(!options.languages.is_empty());
     Some(trigger.dropdown_menu_with_anchor(anchor, move |menu, _, cx| options_menu(menu.touch_friendly(compact || components::touch_ui()), page.clone(), true, cx)).into_any_element())
 }
 
 fn options_menu(menu: PopupMenu, page: Entity<BrowsePage>, languages_only: bool, cx: &mut Context<PopupMenu>) -> PopupMenu {
-    let (controls, selection) = page.read(cx).options_state(cx);
-    let sections = if languages_only { vec![OptionSection { divided: false, title: Some(text!(browse::languages).into()), options: controls.language_options(&selection) }] } else { controls.options(&selection) };
+    let (controls, options) = page.read(cx).options_state(cx);
+    let sections =
+        if languages_only { vec![OptionSection { divided: false, title: Some(text!(browse::languages).into()), options: controls.language_options(options) }] } else { controls.options(options, page.read(cx).listing_is_table(cx)) };
     let mut menu = menu.scrollable(true).dismiss_on_select(false);
     for section in sections {
         if section.divided {
             menu = menu.separator();
         }
         if let Some(title) = section.title {
-            menu = menu.item(components::menu_section(title));
+            menu = menu.label(title);
         }
         for option in section.options {
             let page = page.clone();
-            let target = cx.weak_entity();
-            menu = menu.item(
-                components::menu_item(option.label, move |_, window, cx| {
-                    page.update(cx, |page, cx| page.select_option(option.event.clone(), cx));
-                    let page = page.clone();
-                    let target = target.clone();
-                    // Rebuild after the click handler returns so the open menu reads
-                    // the current selection without updating its own borrowed entity.
-                    window.defer(cx, move |window, cx| {
-                        if let Some(target) = target.upgrade() {
-                            target.update(cx, |menu, cx| menu.rebuild(window, cx, |menu, _, cx| options_menu(menu, page, languages_only, cx)));
-                        }
-                    });
-                })
-                .checked(option.checked),
-            );
+            menu = menu.item(components::rebuilding_menu_item(option.label, option.checked, page, move |page, cx| page.select_option(option.event.clone(), cx), move |menu, page, cx| options_menu(menu, page, languages_only, cx), cx));
         }
     }
     menu
 }
 
-/// The compact counterpart to `browse_options_control`'s dropdown: the same
-/// sections, events, and read of `controls`/`selection`, laid out as full-width
-/// rows in a bottom sheet instead of a small anchored popup, since the popup
-/// menu widget used above has no bottom-sheet mode of its own.
-pub(super) fn browse_options_sheet(page: Entity<BrowsePage>, controls: BrowseControls, selection: BrowseOptionsSelection, theme: components::BrowserTheme) -> AnyElement {
-    let mut rows = div().flex().flex_col();
-
-    for section in controls.options(&selection) {
-        if section.divided {
-            rows = rows.child(components::bottom_sheet_divider(theme));
-        }
-        if let Some(title) = section.title {
-            rows = rows.child(components::bottom_sheet_section(title, theme));
-        }
-        for option in section.options {
-            let page = page.clone();
-            rows = rows.child(components::bottom_sheet_row(option.id, option.label, option.checked, theme).on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                page.update(cx, |page, cx| page.select_option(option.event.clone(), cx));
-            }));
-        }
-    }
-
-    let header_dismiss_target = page.clone();
-    let header = components::bottom_sheet_header(text!(browse::sort_filter), theme)
-        .child(components::bottom_sheet_close_button("browse-options-sheet-close", theme).on_click(move |_, _, cx| header_dismiss_target.update(cx, |page, cx| page.close_browse_options_sheet(cx))));
-
-    let sheet = components::bottom_sheet_surface(theme).id("browse-options-sheet").child(header).child(div().id("browse-options-sheet-rows").flex_1().min_h_0().overflow_y_scroll().child(rows));
-
-    components::bottom_sheet_overlay().child(components::modal_scrim("browse-options-sheet-scrim", theme).on_click(move |_, _, cx| page.update(cx, |page, cx| page.close_browse_options_sheet(cx)))).child(sheet).into_any_element()
+fn options_title(sorting_in_headers: bool) -> &'static str {
+    if sorting_in_headers { text!(browse::filters) } else { text!(browse::sort_filter) }
 }
 
-/// Choices are data shared by desktop menus and mobile sheets, not operations.
+/// Choices keep their labels and checked state alongside their actions.
 struct OptionRow {
-    id: String,
     label: String,
     checked: bool,
     event: BrowseOptionsEvent,
 }
 struct OptionSection {
-    /// Ruled off from what is above it; only a leading "Show by" or "Sort
-    /// books" is not.
+    /// Every section after the first is separated from the one above it.
     divided: bool,
     title: Option<String>,
     options: Vec<OptionRow>,
 }
 
 impl BrowseControls {
-    fn options(&self, selection: &BrowseOptionsSelection) -> Vec<OptionSection> {
+    fn options(&self, options: &BrowseOptions, sorting_in_headers: bool) -> Vec<OptionSection> {
         use BrowseOptionsEvent::*;
         // The grouping comes first: it decides what the rest sorts and filters.
         [
             (Some(text!(browse::show_by)), if self.groupings { vec![ShowByAuthor(false), ShowByAuthor(true)] } else { Vec::new() }),
-            (Some(text!(browse::sort_books)), self.book_sorts.iter().copied().map(SelectBookSort).collect::<Vec<_>>()),
-            (Some(text!(browse::sort_collections)), self.collection_sorts.iter().copied().map(SelectChipSort).collect()),
-            (Some(text!(browse::format)), facet_events(&self.formats, &selection.formats, ToggleFormat)),
+            (Some(text!(browse::sort_books)), if sorting_in_headers { Vec::new() } else { self.book_menu_sorts().map(SelectBookSort).collect() }),
+            (Some(text!(browse::sort_collections)), if sorting_in_headers { Vec::new() } else { self.collection_menu_sorts().map(SelectChipSort).collect() }),
+            (Some(text!(browse::format)), facet_events(&self.formats, &options.formats, ToggleFormat)),
             (None, self.hide_finished.then_some(ToggleHideFinished).into_iter().collect()),
         ]
         .into_iter()
-        .filter(|(_, events)| !events.is_empty())
+        .filter(|(_, events)| !matches!(events.as_slice(), [] | [SelectBookSort(_) | SelectChipSort(_)]))
         .enumerate()
-        .map(|(index, (title, events))| OptionSection {
-            divided: index > 0 || !matches!(title, Some(text!(browse::show_by) | text!(browse::sort_books))),
-            title: title.map(str::to_owned),
-            options: events.into_iter().map(|event| self.option(event, selection)).collect(),
-        })
+        .map(|(index, (title, events))| OptionSection { divided: index > 0, title: title.map(str::to_owned), options: events.into_iter().map(|event| self.option(event, options)).collect() })
         .collect()
     }
 
-    fn language_options(&self, selection: &BrowseOptionsSelection) -> Vec<OptionRow> {
-        facet_events(&self.languages, &selection.languages, BrowseOptionsEvent::ToggleLanguage).into_iter().map(|event| self.option(event, selection)).collect()
+    fn language_options(&self, options: &BrowseOptions) -> Vec<OptionRow> {
+        facet_events(&self.languages, &options.languages, BrowseOptionsEvent::ToggleLanguage).into_iter().map(|event| self.option(event, options)).collect()
     }
 
-    fn option(&self, event: BrowseOptionsEvent, selection: &BrowseOptionsSelection) -> OptionRow {
+    fn option(&self, event: BrowseOptionsEvent, options: &BrowseOptions) -> OptionRow {
         use BrowseOptionsEvent::*;
-        let (id, label, checked) = match event.clone() {
-            SelectBookSort(sort) | SelectTableSort(sort) => (format!("sheet-book-sort-{}", sort.label()), sort.label().into(), sort == selection.book_sort),
-            SelectChipSort(sort) => (format!("sheet-chip-sort-{}", sort.label()), sort.label().into(), sort == selection.chip_sort),
-            ToggleFormat(None) => ("sheet-format-All".into(), text!(browse::all).into(), selection.formats.is_empty()),
-            ToggleFormat(Some(format)) => (format!("sheet-format-{}", format.label()), facet_label(&self.formats, format), selection.formats.contains(&format)),
-            ToggleLanguage(None) => ("sheet-language-any".into(), text!(browse::any).into(), selection.languages.is_empty()),
-            ToggleLanguage(Some(language)) => {
-                let checked = selection.languages.contains(&language);
-                let label = facet_label(&self.languages, language.clone());
-                (format!("sheet-language-{language}"), label, checked)
-            }
-            ToggleHideFinished => ("sheet-hide-finished".into(), text!(browse::hide_finished).into(), selection.hide_finished),
-            ShowByAuthor(false) => ("sheet-show-by-subject".into(), text!(browse::subject).into(), !selection.by_author),
-            ShowByAuthor(true) => ("sheet-show-by-author".into(), text!(browse::author).into(), selection.by_author),
+        let (label, checked) = match event.clone() {
+            SelectBookSort(sort) | SelectTableSort(sort) => (components::browse_book_sort_label(sort).into(), sort == options.book_sort),
+            SelectChipSort(sort) => (components::browse_chip_sort_label(sort).into(), sort == options.chip_sort),
+            ToggleFormat(None) => (text!(browse::all).into(), options.formats.is_empty()),
+            ToggleFormat(Some(format)) => (facet_label(&self.formats, format), options.formats.contains(&format)),
+            ToggleLanguage(None) => (text!(browse::any).into(), options.languages.is_empty()),
+            ToggleLanguage(Some(language)) => (facet_label(&self.languages, language.clone()), options.languages.contains(&language)),
+            ToggleHideFinished => (text!(browse::hide_finished).into(), options.hide_finished),
+            ShowByAuthor(false) => (text!(browse::subject).into(), !options.by_author),
+            ShowByAuthor(true) => (text!(browse::author).into(), options.by_author),
         };
-        OptionRow { id, label, checked, event }
+        OptionRow { label, checked, event }
     }
 }
 
 /// A filter's rows: "any" and then each value offered. A filter no longer
 /// offered keeps its "any" row while something is still selected in it, so
-/// the selection can be cleared.
+/// the options can be cleared.
 fn facet_events<T: Clone>(facets: &[Facet<T>], selected: &[T], event: fn(Option<T>) -> BrowseOptionsEvent) -> Vec<BrowseOptionsEvent> {
     if facets.is_empty() && selected.is_empty() {
         return Vec::new();
@@ -332,18 +285,18 @@ mod tests {
         let mut controls = BrowseControls::library();
         controls.collection_sorts = vec![BrowseChipSort::DefaultOrder, BrowseChipSort::BookCount];
         controls.book_sorts = vec![BrowseBookSort::DefaultOrder, BrowseBookSort::Alphabetical];
-        let mut selection = BrowseOptionsSelection::for_controls(&controls);
-        let query = selection.backend_query(BrowseLocation::Books, true);
+        let mut options = BrowseOptions::for_controls(&controls);
+        let query = options.backend_query(BrowseLocation::Books, true);
         assert_eq!(query.chip_sort, BrowseChipSort::DefaultOrder);
         assert_eq!(query.book_sort, BrowseBookSort::DefaultOrder);
-        assert!(!selection.apply(BrowseOptionsEvent::SelectBookSort(BrowseBookSort::DefaultOrder), &controls));
-        assert!(!selection.apply(BrowseOptionsEvent::SelectChipSort(BrowseChipSort::DefaultOrder), &controls));
-        assert!(selection.apply(BrowseOptionsEvent::SelectBookSort(BrowseBookSort::Alphabetical), &controls));
-        assert!(selection.apply(BrowseOptionsEvent::SelectChipSort(BrowseChipSort::BookCount), &controls));
-        let checked = controls.options(&selection).into_iter().flat_map(|section| section.options).filter(|row| row.checked).map(|row| row.label).collect::<Vec<_>>();
+        assert!(!options.apply(BrowseOptionsEvent::SelectBookSort(BrowseBookSort::DefaultOrder), &controls));
+        assert!(!options.apply(BrowseOptionsEvent::SelectChipSort(BrowseChipSort::DefaultOrder), &controls));
+        assert!(options.apply(BrowseOptionsEvent::SelectBookSort(BrowseBookSort::Alphabetical), &controls));
+        assert!(options.apply(BrowseOptionsEvent::SelectChipSort(BrowseChipSort::BookCount), &controls));
+        let checked = controls.options(&options, false).into_iter().flat_map(|section| section.options).filter(|row| row.checked).map(|row| row.label).collect::<Vec<_>>();
         assert_eq!(checked, ["Alphabetical", "Book count"]);
-        let snapshot = selection.clone();
-        assert_eq!(selection, snapshot);
+        let snapshot = options.clone();
+        assert_eq!(options, snapshot);
     }
 
     #[test]
@@ -352,36 +305,36 @@ mod tests {
             &[LibraryLanguageCount { language: "en".into(), book_count: 100 }, LibraryLanguageCount { language: "sv".into(), book_count: 1522 }, LibraryLanguageCount { language: "he".into(), book_count: 2 }],
             &[],
         );
-        let mut selection = BrowseOptionsSelection::for_controls(&controls);
-        selection.languages = vec!["en".into(), "sv".into()];
-        assert!(selection.apply(BrowseOptionsEvent::ToggleLanguage(Some("en".into())), &controls));
-        assert_eq!(selection.languages, ["sv"]);
+        let mut options = BrowseOptions::for_controls(&controls);
+        options.languages = vec!["en".into(), "sv".into()];
+        assert!(options.apply(BrowseOptionsEvent::ToggleLanguage(Some("en".into())), &controls));
+        assert_eq!(options.languages, ["sv"]);
         for location in [BrowseLocation::Catalog(0), BrowseLocation::CatalogAuthor(None)] {
-            assert_eq!(selection.backend_query(location, true).languages, ["sv", "swe"]);
+            assert_eq!(options.backend_query(location, true).languages, ["sv", "swe"]);
         }
-        assert!(controls.options(&selection).iter().all(|section| section.title.as_deref() != Some("Language")));
-        let rows = controls.language_options(&selection);
-        assert!(rows.iter().any(|row| row.id == "sheet-language-en" && row.label == "English (100)" && !row.checked));
+        assert!(controls.options(&options, false).iter().all(|section| section.title.as_deref() != Some("Language")));
+        let rows = controls.language_options(&options);
+        assert!(rows.iter().any(|row| matches!(&row.event, BrowseOptionsEvent::ToggleLanguage(Some(language)) if language == "en") && row.label == "English (100)" && !row.checked));
         assert!(rows.iter().any(|row| row.label.starts_with("Hebrew")));
-        assert!(selection.apply(BrowseOptionsEvent::ToggleLanguage(Some("en".into())), &controls));
-        assert_eq!(selection.backend_query(BrowseLocation::Catalog(0), true).languages, ["en", "eng", "sv", "swe"]);
-        assert!(selection.apply(BrowseOptionsEvent::ToggleLanguage(Some("sv".into())), &controls));
-        assert_eq!(selection.languages, ["en"]);
-        assert!(selection.apply(BrowseOptionsEvent::ToggleLanguage(None), &controls));
-        assert!(selection.backend_query(BrowseLocation::Catalog(0), true).languages.is_empty());
-        assert!(selection.apply(BrowseOptionsEvent::ToggleLanguage(Some("sv".into())), &controls));
-        assert_eq!(selection.backend_query(BrowseLocation::Catalog(0), true).languages, ["sv", "swe"]);
-        let rows = controls.language_options(&selection);
+        assert!(options.apply(BrowseOptionsEvent::ToggleLanguage(Some("en".into())), &controls));
+        assert_eq!(options.backend_query(BrowseLocation::Catalog(0), true).languages, ["en", "eng", "sv", "swe"]);
+        assert!(options.apply(BrowseOptionsEvent::ToggleLanguage(Some("sv".into())), &controls));
+        assert_eq!(options.languages, ["en"]);
+        assert!(options.apply(BrowseOptionsEvent::ToggleLanguage(None), &controls));
+        assert!(options.backend_query(BrowseLocation::Catalog(0), true).languages.is_empty());
+        assert!(options.apply(BrowseOptionsEvent::ToggleLanguage(Some("sv".into())), &controls));
+        assert_eq!(options.backend_query(BrowseLocation::Catalog(0), true).languages, ["sv", "swe"]);
+        let rows = controls.language_options(&options);
         assert!(rows.iter().any(|row| row.label.starts_with("Hebrew")));
-        assert!(rows.iter().any(|row| row.id == "sheet-language-en" && !row.checked));
+        assert!(rows.iter().any(|row| matches!(&row.event, BrowseOptionsEvent::ToggleLanguage(Some(language)) if language == "en") && !row.checked));
         assert!(rows.iter().all(|row| row.label != "Automatic"));
     }
 
     #[test]
     fn library_languages_reuse_aliases_without_requiring_english() {
         let controls = BrowseControls::library_with_facets(&[LibraryLanguageCount { language: "eng".into(), book_count: 10 }, LibraryLanguageCount { language: "swe".into(), book_count: 5 }], &[]);
-        let mut selection = BrowseOptionsSelection::for_controls(&controls);
-        assert!(selection.apply(BrowseOptionsEvent::ToggleLanguage(Some("sv".into())), &controls));
-        assert_eq!(selection.backend_query(BrowseLocation::Books, true).languages, ["sv", "swe"]);
+        let mut options = BrowseOptions::for_controls(&controls);
+        assert!(options.apply(BrowseOptionsEvent::ToggleLanguage(Some("sv".into())), &controls));
+        assert_eq!(options.backend_query(BrowseLocation::Books, true).languages, ["sv", "swe"]);
     }
 }

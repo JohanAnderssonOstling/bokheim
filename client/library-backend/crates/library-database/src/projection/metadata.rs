@@ -1,24 +1,25 @@
 //! Complete metadata sets written in bounded SQL batches on every platform.
+use crate::transactions::WriteTransaction;
 
 use crate::DatabaseError;
 use crate::browse::{options::base_language, text::search_title};
-use crate::contributors::{ContributorNameMatcher, resolve_credits};
+use crate::contributors::{ContributorNameMatcher, ContributorResolver};
 use crate::sync::apply::{project_book, retained_subject_concepts};
 use crate::sync::storage_i64;
 use book_model::{AUTHOR_MARC_RELATOR_CODE, normalize_search_text};
 use client_platform_runtime::profiling::ProfileSpan;
 use content_address::BookId;
 use library_replica::{BookAddition, BookDetails};
-use rusqlite::{Transaction, limits::Limit, params_from_iter, types::Value};
+use rusqlite::{limits::Limit, params_from_iter, types::Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 const BATCH_ROWS: usize = 1024;
 const BOOK_COLUMNS: &str = "format,added_at,title,subtitle,search_title,author,search_author";
 
-fn batch_rows(tx: &Transaction<'_>, width: usize) -> Result<usize, DatabaseError> {
+fn batch_rows(tx: &WriteTransaction<'_>, width: usize) -> Result<usize, DatabaseError> {
     let rows = tx.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)? as usize / width;
     if rows == 0 {
-        return Err(DatabaseError::message("SQLite parameter limit cannot fit one metadata row"));
+        return Err(DatabaseError::from("SQLite parameter limit cannot fit one metadata row"));
     }
     Ok(rows.min(BATCH_ROWS))
 }
@@ -29,7 +30,7 @@ fn placeholders(rows: usize, width: usize) -> String {
 }
 
 /// SQL fragments are fixed at the call sites; all incoming data is bound.
-fn write_rows<const N: usize>(tx: &Transaction<'_>, rows: &[[Value; N]], prefix: &str, suffix: &str) -> Result<(), DatabaseError> {
+fn write_rows<const N: usize>(tx: &WriteTransaction<'_>, rows: &[[Value; N]], prefix: &str, suffix: &str) -> Result<(), DatabaseError> {
     for chunk in rows.chunks(batch_rows(tx, N)?) {
         let sql = format!("{prefix}{}{suffix}", placeholders(chunk.len(), N));
         let _profile = ProfileSpan::new("metadata_sql", prefix);
@@ -40,7 +41,7 @@ fn write_rows<const N: usize>(tx: &Transaction<'_>, rows: &[[Value; N]], prefix:
 
 /// Keep complete sets untouched when their contents already match. Queries are
 /// bounded by the same parameter budget as writes, including empty incoming sets.
-fn retain_changed_sets<const N: usize>(tx: &Transaction<'_>, books: &[[Value; 1]], rows: &mut Vec<[Value; N]>, table: &str, columns: &str) -> Result<(), DatabaseError> {
+fn retain_changed_sets<const N: usize>(tx: &WriteTransaction<'_>, books: &[[Value; 1]], rows: &mut Vec<[Value; N]>, table: &str, columns: &str) -> Result<(), DatabaseError> {
     let mut incoming = HashMap::<i64, Vec<Vec<Value>>>::new();
     for row in rows.iter() {
         let Value::Integer(id) = row[0] else { unreachable!("book row id") };
@@ -72,7 +73,7 @@ fn retain_changed_sets<const N: usize>(tx: &Transaction<'_>, books: &[[Value; 1]
     Ok(())
 }
 
-pub(super) fn project<'a>(tx: &Transaction<'_>, inputs: impl Iterator<Item = (&'a BookId, Option<&'a BookAddition>)>) -> Result<(), DatabaseError> {
+pub(super) fn project<'a>(tx: &WriteTransaction<'_>, contributors: &mut ContributorResolver, inputs: impl Iterator<Item = (&'a BookId, Option<&'a BookAddition>)>) -> Result<(), DatabaseError> {
     let inputs = inputs.collect::<Vec<_>>();
     if inputs.is_empty() {
         return Ok(());
@@ -102,7 +103,7 @@ pub(super) fn project<'a>(tx: &Transaction<'_>, inputs: impl Iterator<Item = (&'
         let empty = BookDetails::default();
         let metadata = addition.map_or(&empty, |addition| &addition.record.metadata);
         let projected = project_book(&metadata.book)?;
-        let resolved = resolve_credits(tx, &metadata.contributors, Some(ContributorNameMatcher::Normalized))?;
+        let resolved = contributors.resolve_credits(tx, &metadata.contributors, Some(ContributorNameMatcher::Normalized))?;
         let author = resolved.iter().filter(|(_, credit)| credit.role_code() == AUTHOR_MARC_RELATOR_CODE).map(|(_, credit)| credit.name()).collect::<Vec<_>>().join(", ");
         let search_author = normalize_search_text(&author);
         let title = addition.map(|_| metadata.title.clone());
@@ -177,7 +178,7 @@ mod tests {
     fn metadata_batches_replace_complete_sets_preserve_credit_roles_and_roll_back() {
         let db = Database::open(":memory:").unwrap();
         db.initialize_library().unwrap();
-        let hashes = (1..=25).map(|index| BookId::new(&format!("{index:064x}"))).collect::<Vec<_>>();
+        let hashes = (1..=25).map(|index| (&format!("{index:064x}")).parse::<BookId>().unwrap()).collect::<Vec<_>>();
         for hash in &hashes {
             db.connection.execute("INSERT INTO book(content_hash) VALUES(?1)", [hash]).unwrap();
         }

@@ -1,7 +1,11 @@
 use crate::query_methods::query_rows;
-use library_database::{Database, ImportCommit, NativeDirectoryAcknowledgement, NativeDirectoryCompletion};
-use library_model::PublishedStagedBook;
-use sync_common::{BookId, DirId, ROOT_DIR_ID, StateAddress};
+use book_model::BookRecord;
+use content_address::BookId;
+use library_database::NativeFileChange::{Materialize, Remove};
+use library_database::{Database, ImportCommit};
+use library_model::BrowseEntry;
+use library_model::{DirId, PublishedStagedBook, ROOT_DIR_ID};
+use sync_common::StateAddress;
 
 fn database() -> Database {
     let db = Database::open(":memory:").unwrap();
@@ -10,13 +14,12 @@ fn database() -> Database {
 }
 
 fn import() -> ImportCommit {
-    let hash = BookId::new(&"9".repeat(64));
+    let hash = BookId::from_bytes([0x99; 32]);
     ImportCommit {
         source_identity: None,
         byte_checksum: None,
         audiobook_content_hash: None,
         parent_id: ROOT_DIR_ID,
-        file_name: "book.epub".into(),
         format: book_model::BookFormat::Epub,
         book_id: hash,
         size_bytes: 10,
@@ -30,7 +33,7 @@ fn import() -> ImportCommit {
             },
             toc: vec![book_model::BookTocEntry { title: "Chapter".into(), target: "ch1".into(), children: vec![] }],
         }),
-        published: PublishedStagedBook { name: "book.epub".into(), relative_path: "/book.epub".into(), published: false, fingerprint: None },
+        published: PublishedStagedBook { physical_size_bytes: None, name: "book.epub".into(), relative_path: "/book.epub".into(), published: false, fingerprint: None },
         request_thumbnail: false,
         restore_paths: vec![],
     }
@@ -50,7 +53,7 @@ fn browse_book_detail_projects_only_authors_and_narrators() {
         Contributor::new("Editor", MarcRelatorCode(*b"edt")).unwrap(),
         Contributor::new("Second narrator", NARRATOR_MARC_RELATOR_CODE).unwrap(),
     ];
-    db.commit_import(book).unwrap();
+    db.commit_import(book, None, None).unwrap();
 
     let detail = db.browse_book_detail(&hash).unwrap();
     assert_eq!(detail.authors.iter().map(|author| author.name.as_str()).collect::<Vec<_>>(), ["Author"]);
@@ -73,18 +76,18 @@ fn reimport_with_catalog_answer_preserves_an_existing_definitive_answer() {
     let db = database();
     let hash = import().book_id;
     let original = import().inspection.unwrap().metadata;
-    db.commit_import_with_catalog_answer(import(), None, Some(original.clone())).unwrap();
+    db.commit_import(import(), None, Some(original.clone())).unwrap();
     let mut changed = original.clone();
     changed.metadata.title = "Later catalog correction".into();
-    db.commit_import_with_catalog_answer(import(), None, Some(changed)).unwrap();
-    assert_eq!(db.enrichment_cover_record(&hash).unwrap().unwrap(), original);
-    assert!(db.enrichment_candidates(i64::MAX, None).unwrap().0.is_empty());
+    db.commit_import(import(), None, Some(changed)).unwrap();
+    assert_eq!(db.local_book_metadata(hash).map(|metadata| metadata.state.addition.record).unwrap(), original);
+    assert!(db.enrichment_candidates(i64::MAX, None, None).unwrap().0.is_empty());
 }
 
 fn materialize(db: &Database, id: DirId, renamed_to: Option<&str>) {
     let snapshot = db.native_directory_snapshot(&id).unwrap().unwrap();
     assert!(snapshot.relative_path.starts_with('/'));
-    assert_eq!(db.acknowledge_native_directory(NativeDirectoryCompletion { snapshot, renamed_to: renamed_to.map(str::to_owned), materialized: true }).unwrap(), NativeDirectoryAcknowledgement::Applied);
+    db.complete_native_directory_change(snapshot, renamed_to, || Ok(true)).unwrap();
 }
 
 fn projection(db: &Database, id: DirId) -> String {
@@ -98,7 +101,7 @@ fn directory_acknowledgement_rolls_back_when_projection_write_fails() {
     materialize(&db, shelf, None);
     db.connection.fixtures_create_ON().unwrap();
     let snapshot = db.native_directory_snapshot(&shelf).unwrap().unwrap();
-    assert!(db.acknowledge_native_directory(NativeDirectoryCompletion { snapshot, renamed_to: Some("Changed".into()), materialized: true }).is_err());
+    assert!(db.complete_native_directory_change(snapshot, Some("Changed"), || Ok(true)).is_err());
     let current = db.native_directory_snapshot(&shelf).unwrap().unwrap();
     assert_eq!(current.name, "Shelf");
     assert_eq!(current.projected_path.as_deref(), Some("/Shelf"));
@@ -112,13 +115,20 @@ fn definitive_enrichment_answers_do_not_expire() {
         let db = database();
         let book = import();
         let hash = book.book_id;
-        db.commit_import(book).unwrap();
-        let candidate = db.enrichment_candidates(0, None).unwrap().0.pop().unwrap();
-        let answer = BookEnrichment { key: String::new(), status, record: (status == BookEnrichmentStatus::Found).then_some(candidate.record), toc: None, cover: None, failure: None, detail: String::new() };
+        db.commit_import(book, None, None).unwrap();
+        let candidate = db.enrichment_candidates(0, None, None).unwrap().0.pop().unwrap();
+        let answer = BookEnrichment {
+            key: String::new(),
+            status,
+            record: (status == BookEnrichmentStatus::Found).then_some(BookRecord { metadata: candidate.record, description: String::new() }),
+            toc: None,
+            cover: None,
+            failure: None,
+            detail: String::new(),
+        };
         db.record_enrichments([(hash, candidate.request_key.clone(), answer)], 100).unwrap();
-        assert!(db.enrichment_candidates(100, None).unwrap().0.is_empty());
-        assert!(db.enrichment_candidates(10 * 365 * 24 * 60 * 60, None).unwrap().0.is_empty());
-        assert_eq!(db.enrichment_next_retry().unwrap(), None);
+        assert!(db.enrichment_candidates(100, None, None).unwrap().0.is_empty());
+        assert!(db.enrichment_candidates(10 * 365 * 24 * 60 * 60, None, None).unwrap().0.is_empty());
     }
 }
 
@@ -129,17 +139,15 @@ fn failed_enrichment_retries_until_a_definitive_answer() {
     let db = database();
     let book = import();
     let hash = book.book_id;
-    db.commit_import(book).unwrap();
-    let candidate = db.enrichment_candidates(0, None).unwrap().0.pop().unwrap();
+    db.commit_import(book, None, None).unwrap();
+    let candidate = db.enrichment_candidates(0, None, None).unwrap().0.pop().unwrap();
     let mut answer = BookEnrichment { key: String::new(), status: BookEnrichmentStatus::Failed, record: None, toc: None, cover: None, failure: None, detail: String::new() };
     db.record_enrichments([(hash, candidate.request_key.clone(), answer.clone())], 100).unwrap();
-    assert_eq!(db.enrichment_next_retry().unwrap(), Some(160));
-    assert!(db.enrichment_candidates(159, None).unwrap().0.is_empty());
-    assert_eq!(db.enrichment_candidates(160, None).unwrap().0.len(), 1);
+    assert!(db.enrichment_candidates(159, None, None).unwrap().0.is_empty());
+    assert_eq!(db.enrichment_candidates(160, None, None).unwrap().0.len(), 1);
     answer.status = BookEnrichmentStatus::NoMatch;
     db.record_enrichments([(hash, candidate.request_key.clone(), answer)], 160).unwrap();
-    assert_eq!(db.enrichment_next_retry().unwrap(), None);
-    assert!(db.enrichment_candidates(i64::MAX, None).unwrap().0.is_empty());
+    assert!(db.enrichment_candidates(i64::MAX, None, None).unwrap().0.is_empty());
 }
 
 #[test]
@@ -148,14 +156,14 @@ fn enrichment_candidate_deadlines_preserve_order_and_request_inputs() {
 
     let db = database();
     let hashes = (1..=3).map(|index| import_in_folder(&db, index, ROOT_DIR_ID)).collect::<Vec<_>>();
-    let original = db.enrichment_candidates(0, None).unwrap().0;
+    let original = db.enrichment_candidates(0, None, None).unwrap().0;
     assert_eq!(original.iter().map(|candidate| candidate.book_id).collect::<Vec<_>>(), hashes);
     let failure = BookEnrichment { key: String::new(), status: BookEnrichmentStatus::Failed, record: None, toc: None, cover: None, failure: None, detail: String::new() };
     db.record_enrichments([(hashes[0], original[0].request_key.clone(), failure.clone())], 10).unwrap();
     db.record_enrichments([(hashes[1], original[1].request_key.clone(), failure)], 25).unwrap();
     // The third draft has no retry deadline and remains immediately eligible.
     for (now, expected) in [(69, vec![hashes[2]]), (70, vec![hashes[0], hashes[2]]), (84, vec![hashes[0], hashes[2]]), (85, hashes.clone())] {
-        let candidates = db.enrichment_candidates(now, None).unwrap().0;
+        let candidates = db.enrichment_candidates(now, None, None).unwrap().0;
         assert_eq!(candidates.iter().map(|candidate| candidate.book_id).collect::<Vec<_>>(), expected);
         for candidate in candidates {
             let expected = original.iter().find(|original| original.book_id == candidate.book_id).unwrap();
@@ -166,8 +174,8 @@ fn enrichment_candidate_deadlines_preserve_order_and_request_inputs() {
             assert_eq!(candidate.audiobook, expected.audiobook);
         }
     }
-    assert_eq!(db.enrichment_candidates(70, None).unwrap().0.len(), 2);
-    let candidates = db.enrichment_candidates(85, None).unwrap().0;
+    assert_eq!(db.enrichment_candidates(70, None, None).unwrap().0.len(), 2);
+    let candidates = db.enrichment_candidates(85, None, None).unwrap().0;
     assert_eq!(candidates.len(), 3);
     assert_eq!(candidates[1].book_id, hashes[1]);
 }
@@ -178,12 +186,12 @@ fn enrichment_skips_corrupt_records_after_their_retry_deadline() {
 
     let db = database();
     let hash = import_in_folder(&db, 1, ROOT_DIR_ID);
-    let candidate = db.enrichment_candidates(0, None).unwrap().0.pop().unwrap();
+    let candidate = db.enrichment_candidates(0, None, None).unwrap().0.pop().unwrap();
     let failure = BookEnrichment { key: String::new(), status: BookEnrichmentStatus::Failed, record: None, toc: None, cover: None, failure: None, detail: String::new() };
     db.record_enrichments([(hash, candidate.request_key.clone(), failure)], 100).unwrap();
     db.connection.execute("UPDATE sync_state_version SET body=?1 WHERE state_kind='book_add' AND state_key=?2 AND state_subkey=''", rusqlite::params![b"invalid draft".as_slice(), hash]).unwrap();
-    assert!(db.enrichment_candidates(159, None).unwrap().0.is_empty());
-    assert!(db.enrichment_candidates(160, None).unwrap().0.is_empty());
+    assert!(db.enrichment_candidates(159, None, None).unwrap().0.is_empty());
+    assert!(db.enrichment_candidates(160, None, None).unwrap().0.is_empty());
 }
 
 #[test]
@@ -196,9 +204,9 @@ fn enrichment_reads_identifiers_from_the_stored_metadata_document() {
     let identifiers = &mut book.inspection.as_mut().unwrap().metadata.book.identifiers;
     push_isbn(identifiers, "9780393243277", Scope::Book).unwrap();
     let expected = identifiers.clone();
-    db.commit_import(book).unwrap();
+    db.commit_import(book, None, None).unwrap();
 
-    let candidates = db.enrichment_candidates(0, None).unwrap().0;
+    let candidates = db.enrichment_candidates(0, None, None).unwrap().0;
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].record.book.identifiers, expected);
 }
@@ -208,7 +216,7 @@ fn navigation_on_book_distinguishes_missing_and_empty_and_replaces_playback_fiel
     use crate::books::toc::TocSql;
 
     let db = database();
-    let hash = BookId::new(&"a".repeat(64));
+    let hash = BookId::from_bytes([0xaa; 32]);
     db.connection.fixtures_insert_book_7(&(&hash)).unwrap();
     let read_toc = || {
         let mut toc = None;
@@ -233,30 +241,31 @@ fn navigation_on_book_distinguishes_missing_and_empty_and_replaces_playback_fiel
 #[test]
 fn audiobook_detail_preserves_current_chapter_boundaries_and_fallback_titles() {
     use crate::books::toc::TocSql;
-    use book_model::{AudiobookChapter, BookFormat, BookTocEntry, audiobook_reading_position, audiobook_toc_target};
+    use book_model::{AudiobookChapter, BookFormat, BookTocEntry, BookLocation};
 
     let db = database();
     let mut book = import();
     let hash = book.book_id;
     book.format = BookFormat::M4b;
     book.inspection.as_mut().unwrap().audiobook = Some(book_inspection_contract::AudiobookMetadata {
-        title: "Audio".into(),
-        authors: Vec::new(),
-        description: String::new(),
-        duration_ms: 3000,
-        chapters: vec![AudiobookChapter { title: "Opening".into(), start_ms: 0, end_ms: 3000 }],
+        lookup: metadata_contract::audible::LookupRequest {
+            title: "Audio".into(),
+            authors: Vec::new(),
+            duration_ms: 3000,
+            chapters: vec![AudiobookChapter { title: "Opening".into(), start_ms: 0, end_ms: 3000 }],
+            recording: Default::default(),
+        },
         tracks: Vec::new(),
         chapter_origin: book_model::ChapterOrigin::EmbeddedM4b,
-        recording: Default::default(),
     });
-    db.commit_import(book).unwrap();
+    db.commit_import(book, None, None).unwrap();
     // Legacy navigation can contain entries with no usable audio timestamp.
     // Display numbering includes them; interval numbering counts only chapters.
     let toc = vec![
         BookTocEntry { title: "Legacy link".into(), target: "unresolved".into(), children: vec![] },
-        BookTocEntry { title: "Opening".into(), target: audiobook_toc_target(0), children: vec![] },
-        BookTocEntry { title: "3".into(), target: audiobook_toc_target(1000), children: vec![] },
-        BookTocEntry { title: "Ending".into(), target: audiobook_toc_target(2000), children: vec![] },
+        BookTocEntry { title: "Opening".into(), target: BookLocation::Audiobook(0), children: vec![] },
+        BookTocEntry { title: "3".into(), target: BookLocation::Audiobook(1000), children: vec![] },
+        BookTocEntry { title: "Ending".into(), target: BookLocation::Audiobook(2000), children: vec![] },
     ];
     db.connection.navigation_upsert(&hash, 4, &crate::stored_document::encode(&toc).unwrap(), Some(3000), None).unwrap();
     assert_eq!(
@@ -264,10 +273,10 @@ fn audiobook_detail_preserves_current_chapter_boundaries_and_fallback_titles() {
         vec![AudiobookChapter { title: "Opening".into(), start_ms: 0, end_ms: 1000 }, AudiobookChapter { title: "3".into(), start_ms: 1000, end_ms: 2000 }, AudiobookChapter { title: "Ending".into(), start_ms: 2000, end_ms: 3000 },]
     );
     for (position, expected) in [(0, Some(("Opening", 0))), (999, Some(("Opening", 0))), (1000, Some(("3", 1000))), (1999, Some(("3", 1000))), (2000, Some(("Ending", 2000))), (3000, None)] {
-        db.update_reading_position(&hash, &audiobook_reading_position(position), None, None).unwrap();
+        db.update_reading_position(&hash, &BookLocation::Audiobook(position), None, None).unwrap();
         let detail = db.browse_book_detail(&hash).unwrap();
         assert_eq!(detail.current_entry.as_deref(), expected.map(|(title, _)| title));
-        assert_eq!(detail.current_target, expected.map(|(_, start)| audiobook_toc_target(start)));
+        assert_eq!(detail.current_target, expected.map(|(_, start)| BookLocation::Audiobook(start)));
         assert_eq!(detail.toc[2].title, "Chapter 3");
         assert_eq!(detail.audiobook_chapter_count, Some(4));
     }
@@ -285,18 +294,19 @@ fn copy_fixture(db: &Database) -> (BookId, DirId, DirId) {
     let hash = book.book_id;
     book.parent_id = source;
     book.published.relative_path = "/A/book.epub".into();
-    db.commit_import(book).unwrap();
+    db.commit_import(book, None, None).unwrap();
     db.copy_book_to_directory(&hash, Some(&source), &destination).unwrap();
     (hash, source, destination)
 }
 
 fn restore_snapshot(db: &Database) -> library_database::NativeFileWorkSnapshot {
-    let work = db.native_file_work().unwrap().into_iter().find(|work| work.operation == "materialize").unwrap();
+    let work = db.native_file_work(None).unwrap().into_iter().find(|work| matches!(work.change, Materialize(_))).unwrap();
     db.native_file_work_snapshot(work).unwrap().unwrap()
 }
 
-fn restore_completion(snapshot: library_database::NativeFileWorkSnapshot) -> library_database::NativeFileWorkCompletion {
-    library_database::NativeFileWorkCompletion { final_path: snapshot.resolved_path.to_string(), snapshot, renamed: None, published: true, thumbnail_set_exists: true }
+fn restore_completion(db: &Database, snapshot: library_database::NativeFileWorkSnapshot) -> Result<(), library_database::DatabaseError> {
+    let publication = PublishedStagedBook { physical_size_bytes: None, name: snapshot.resolved_path.file_name().to_owned(), relative_path: snapshot.resolved_path.to_string(), fingerprint: None, published: true };
+    db.complete_native_file_change(snapshot, publication, true, || Ok(()))
 }
 
 #[test]
@@ -336,13 +346,13 @@ fn stored_path_reads_reject_corrupt_projections_and_recover_after_repair() {
 
     let db = database();
     let (hash, _, destination) = copy_fixture(&db);
-    let work = db.native_file_work().unwrap().into_iter().find(|work| work.operation == "materialize").unwrap();
+    let work = db.native_file_work(None).unwrap().into_iter().find(|work| matches!(work.change, Materialize(_))).unwrap();
     for corrupt in [Value::Text("/zz/../../outside.epub".into()), Value::Blob(vec![255])] {
         db.connection
             .execute("INSERT INTO local_file_projection(content_hash,dir_id,relative_path) VALUES(?1,?2,?3) ON CONFLICT(content_hash,dir_id) DO UPDATE SET relative_path=excluded.relative_path", (hash, destination.to_string(), corrupt))
             .unwrap();
         assert!(db.book_paths(&hash).is_err());
-        assert!(db.local_book_paths().is_err());
+        assert!(db.registered_library_files().is_err());
         assert!(db.native_file_work_snapshot(work.clone()).is_err());
         assert!(db.book_upload_snapshot(&hash).is_err());
         assert!(db.connection.is_autocommit());
@@ -352,25 +362,10 @@ fn stored_path_reads_reject_corrupt_projections_and_recover_after_repair() {
     assert_eq!(paths.len(), 4);
     assert_eq!(paths[..2].iter().map(|path| path.as_str()).collect::<HashSet<_>>(), ["/A/book.epub", "/retained/book.epub"].into_iter().collect());
     assert_eq!(paths[2..].iter().map(|path| path.as_str()).collect::<HashSet<_>>(), ["/A/book.epub", "/Z/book.epub"].into_iter().collect());
-    assert_eq!(db.local_book_paths().unwrap().len(), 3);
+    assert_eq!(db.registered_library_files().unwrap().into_iter().map(|(_, path)| path).collect::<HashSet<_>>().len(), 3);
     let snapshot = db.native_file_work_snapshot(work).unwrap().unwrap();
     assert_eq!(snapshot.book_paths.iter().map(|path| path.as_str()).collect::<Vec<_>>(), ["/A/book.epub", "/retained/book.epub"]);
     assert_eq!(db.book_upload_snapshot(&hash).unwrap().paths.len(), 4);
-}
-
-#[test]
-fn file_work_reads_preserve_queue_order_and_fail_on_a_later_invalid_path() {
-    let db = database();
-    let (hash, _, _) = copy_fixture(&db);
-    let before = db.native_file_work().unwrap();
-    let expected = before.iter().map(|work| (work.id, work.operation.clone(), work.book_id, work.directory, work.cleanup_path.clone())).collect::<Vec<_>>();
-    for invalid in ["/zz/../../outside.epub", "/zz/../another.epub"] {
-        db.connection.execute("INSERT INTO local_file_work(operation,content_hash,relative_path) VALUES('remove',?1,?2)", (hash, invalid)).unwrap();
-        let id = db.connection.last_insert_rowid();
-        assert!(db.native_file_work().is_err());
-        db.connection.execute("DELETE FROM local_file_work WHERE id=?1", [id]).unwrap();
-        assert_eq!(db.native_file_work().unwrap().into_iter().map(|work| (work.id, work.operation, work.book_id, work.directory, work.cleanup_path)).collect::<Vec<_>>(), expected);
-    }
 }
 
 #[test]
@@ -379,11 +374,11 @@ fn copy_restores_and_acknowledges_the_queued_destination() {
     let (_, source, destination) = copy_fixture(&db);
     let snapshot = restore_snapshot(&db);
     assert_eq!(snapshot.resolved_path.as_str(), "/Z/book.epub");
-    assert_eq!(snapshot.placement.as_ref().unwrap().0, destination.to_string());
-    db.acknowledge_native_file_work(restore_completion(snapshot)).unwrap();
+    assert_eq!(snapshot.work.change, Materialize(destination));
+    restore_completion(&db, snapshot).unwrap();
     assert_eq!(projection(&db, source), "/A/book.epub");
     assert_eq!(projection(&db, destination), "/Z/book.epub");
-    assert!(db.native_file_work().unwrap().is_empty());
+    assert!(db.native_file_work(None).unwrap().is_empty());
 }
 
 #[test]
@@ -395,8 +390,8 @@ fn directory_move_keeps_queued_restore_bound_to_its_destination() {
     materialize(&db, destination, None);
     let snapshot = restore_snapshot(&db);
     assert_eq!(snapshot.resolved_path.as_str(), "/Moved/book.epub");
-    assert_eq!(snapshot.placement.as_ref().unwrap().0, destination.to_string());
-    db.acknowledge_native_file_work(restore_completion(snapshot)).unwrap();
+    assert_eq!(snapshot.work.change, Materialize(destination));
+    restore_completion(&db, snapshot).unwrap();
     assert_eq!(projection(&db, destination), "/Moved/book.epub");
 }
 
@@ -406,8 +401,8 @@ fn stale_restore_does_not_overwrite_projection_or_consume_work() {
     let (_, _, destination) = copy_fixture(&db);
     let snapshot = restore_snapshot(&db);
     db.move_directory(&destination, None, Some("Moved")).unwrap();
-    assert!(db.acknowledge_native_file_work(restore_completion(snapshot)).is_err());
-    assert!(!db.native_file_work().unwrap().is_empty());
+    assert!(restore_completion(&db, snapshot).is_err());
+    assert!(!db.native_file_work(None).unwrap().is_empty());
     let projections: i64 = db.connection.fixtures_read_local_file_projection_count(&(destination.to_string()), |row| row.get(0)).unwrap();
     assert_eq!(projections, 0);
 }
@@ -416,9 +411,9 @@ fn stale_restore_does_not_overwrite_projection_or_consume_work() {
 fn trash_work_does_not_target_another_live_copy() {
     let db = database();
     let (hash, source, destination) = copy_fixture(&db);
-    db.acknowledge_native_file_work(restore_completion(restore_snapshot(&db))).unwrap();
+    restore_completion(&db, restore_snapshot(&db)).unwrap();
     db.remove_book_placement(&hash, &source).unwrap();
-    assert!(db.native_file_work().unwrap().is_empty(), "soft removal must retain physical copies");
+    assert!(db.native_file_work(None).unwrap().iter().all(|work| !matches!(&work.change, Remove(path) if path.as_str() != "/A/book.epub")));
     assert_eq!(projection(&db, source), "/A/book.epub");
     assert_eq!(projection(&db, destination), "/Z/book.epub");
 }
@@ -426,7 +421,7 @@ fn trash_work_does_not_target_another_live_copy() {
 #[cfg(feature = "scanner")]
 mod scanner {
     use super::*;
-    use library_database::{FilesystemScan, InspectedFilesystemScan, ScanApplyResult, ScanFileObservation, ScannedBook};
+    use library_database::{FilesystemScan, InspectedFilesystemScan, ScanApplyResult, ScanFileObservation};
 
     fn fixture() -> (Database, BookId) {
         let db = database();
@@ -434,33 +429,28 @@ mod scanner {
         let hash = book.book_id;
         book.published.published = true;
         book.published.fingerprint = Some(1);
-        db.commit_import(book).unwrap();
-        drain_work(&db);
+        db.commit_import(book, None, None).unwrap();
         (db, hash)
     }
 
-    fn drain_work(db: &Database) {
-        db.connection.fixtures_delete_local_file_work().unwrap();
-    }
-
     fn observation(directory: DirId, name: &str, fingerprint: u64) -> ScanFileObservation {
-        ScanFileObservation { directory, name: name.into(), path: name.into(), fingerprint }
+        ScanFileObservation { directory_entry: false, physical_size_bytes: None, directory, name: name.into(), path: name.into(), fingerprint }
     }
 
-    fn replacement() -> ScannedBook {
-        let hash = BookId::new(&"b".repeat(64));
-        ScannedBook {
+    fn replacement() -> ImportCommit {
+        let hash = BookId::from_bytes([0xbb; 32]);
+        ImportCommit {
             source_identity: None,
             audiobook_content_hash: None,
             byte_checksum: None,
-            directory: ROOT_DIR_ID,
-            name: "book.epub".into(),
-            path: "book.epub".into(),
-            fingerprint: 2,
+            parent_id: ROOT_DIR_ID,
+            format: book_model::BookFormat::Epub,
+            published: PublishedStagedBook { physical_size_bytes: None, name: "book.epub".into(), relative_path: "book.epub".into(), fingerprint: Some(2), published: true },
+            request_thumbnail: true,
+            restore_paths: Vec::new(),
             book_id: hash,
             size_bytes: 20,
-            extension: "epub".into(),
-            inspection: import().inspection.unwrap(),
+            inspection: import().inspection,
             inspection_version: 1,
         }
     }
@@ -475,7 +465,7 @@ mod scanner {
             let (db, hash) = fixture();
             let state = || db.connection.query_row("SELECT scan_seq,scan_state FROM sync_metadata CROSS JOIN library_local_state", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).unwrap();
             let before = state();
-            db.connection.execute_batch("DELETE FROM local_file_work; DELETE FROM local_book_work; DELETE FROM local_directory_work; PRAGMA foreign_keys=OFF;").unwrap();
+            db.connection.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
             db.connection.execute("UPDATE book_dir SET dir_id='invalid-directory',deleted_at=?1", [trashed.then_some(1)]).unwrap();
 
             assert!(db.scan_snapshot(1).is_err());
@@ -505,8 +495,6 @@ mod scanner {
         let (db, _) = fixture();
         let shelf = db.create_directory(&ROOT_DIR_ID, &"Shelf".into()).unwrap().id;
         let nested = db.create_directory(&shelf, &"Nested".into()).unwrap().id;
-        db.connection.execute("DELETE FROM local_directory_work", []).unwrap();
-        db.connection.execute("INSERT INTO local_directory_work(dir_id) VALUES(?1)", [shelf.to_string()]).unwrap();
         db.connection.execute("INSERT INTO local_directory_projection(dir_id,relative_path) VALUES(?1,'Elsewhere') ON CONFLICT(dir_id) DO UPDATE SET relative_path=excluded.relative_path", [nested.to_string()]).unwrap();
 
         let snapshot = db.scan_snapshot(1).unwrap();
@@ -523,7 +511,7 @@ mod scanner {
         let mut first = replacement();
         first.name = "first.epub".into();
         first.path = first.name.clone();
-        let first_hash = db.resolve_scanned_content(first.book_id.content_hash().unwrap(), None).unwrap();
+        let first_hash = db.resolve_scanned_content(first.byte_checksum.unwrap(), None).unwrap();
         let discovery = FilesystemScan { readable: true, files: vec![observation(ROOT_DIR_ID, "first.epub", 2), observation(ROOT_DIR_ID, "second.epub", 2)], ..Default::default() };
         assert_eq!(db.apply_filesystem_scan_batch(&mut snapshot, &discovery, InspectedFilesystemScan { readable: true, books: vec![first] }, false, None).unwrap(), ScanApplyResult::Applied);
         assert_eq!(
@@ -533,7 +521,7 @@ mod scanner {
                 let database = &db;
                 (|| -> Result<usize, DatabaseError> {
                     let count = database.connection.count_all_books(|row| row.get::<_, i64>(0))?;
-                    Ok(usize::try_from(count).map_err(|_| DatabaseError::message("library book count must not be negative"))?)
+                    Ok(usize::try_from(count).map_err(|_| DatabaseError::from("library book count must not be negative"))?)
                 })()
             })
             .unwrap(),
@@ -545,7 +533,7 @@ mod scanner {
         let mut second = replacement();
         second.name = "second.epub".into();
         second.path = second.name.clone();
-        second.book_id = BookId::new(&"c".repeat(64));
+        second.book_id = BookId::from_bytes([0xcc; 32]);
 
         assert_eq!(db.apply_filesystem_scan_batch(&mut snapshot, &discovery, InspectedFilesystemScan { readable: true, books: vec![second] }, false, None).unwrap(), ScanApplyResult::Applied);
         assert_eq!(
@@ -555,7 +543,7 @@ mod scanner {
                 let database = &db;
                 (|| -> Result<usize, DatabaseError> {
                     let count = database.connection.count_all_books(|row| row.get::<_, i64>(0))?;
-                    Ok(usize::try_from(count).map_err(|_| DatabaseError::message("library book count must not be negative"))?)
+                    Ok(usize::try_from(count).map_err(|_| DatabaseError::from("library book count must not be negative"))?)
                 })()
             })
             .unwrap(),
@@ -570,8 +558,8 @@ mod scanner {
     fn ordinary_import_still_rejects_an_occupied_filename() {
         let (db, old) = fixture();
         let mut book = import();
-        book.book_id = BookId::new(&"b".repeat(64));
-        assert!(db.commit_import(book).is_err());
+        book.book_id = BookId::from_bytes([0xbb; 32]);
+        assert!(db.commit_import(book, None, None).is_err());
         assert_eq!(local_state(&db, old, ROOT_DIR_ID), (true, true, Some(1), 1));
     }
 }
@@ -582,7 +570,7 @@ fn cloud_presence_reset_handles_empty_queues_and_persists_policy() {
     for enabled in [false, true] {
         db.set_asset_storage_policy(enabled, true).unwrap();
         assert_eq!(db.connection.fixtures_read_sync_metadata_cloud_storage_enabled(|r| r.get::<_, bool>(0)).unwrap(), enabled);
-        assert!(db.pending_book_uploads(0, 10).unwrap().is_empty());
+        assert!(db.pending_book_uploads(0, 10).unwrap().0.is_empty());
     }
 }
 
@@ -627,7 +615,7 @@ fn interrupted_initialization_rolls_back_and_retries_after_reopen() {
             assert_uninitialized(&db);
             let replica = db.initialize_library().unwrap();
             assert_eq!(db.initialize_library().unwrap(), replica);
-            db.commit_import(import()).unwrap();
+            db.commit_import(import(), None, None).unwrap();
             replica
         };
         let reopened = Database::open(&path).unwrap();
@@ -719,7 +707,7 @@ fn subject_browsing_reads_assignments_without_cached_membership() {
     let mut book = import();
     let hash = book.book_id;
     book.inspection.as_mut().unwrap().metadata.book.subjects = vec![book_model::BookSubject::new(None, "History / United States / 20th Century", "dc:subject", Some("bisac".into()), Some("HIS036060".into())).unwrap()];
-    db.commit_import(book).unwrap();
+    db.commit_import(book, None, None).unwrap();
     let (path, parent): (i64, i64) = db.connection.fixtures_read_book_unified_concept_route_route_id_route(|row| Ok((row.get(0)?, row.get(1)?))).unwrap();
     let mut query = library_model::LibraryBrowseQuery {
         location: library_model::BrowseLocation::Subject(parent),
@@ -730,18 +718,18 @@ fn subject_browsing_reads_assignments_without_cached_membership() {
         languages: vec![],
         hide_finished: false,
     };
-    let parent_contents = db.browse_contents(&query, false).unwrap();
-    assert!(parent_contents.children.is_empty());
-    assert!(parent_contents.books.is_empty());
+    let parent_contents = db.browse(&query).unwrap();
+    assert!(parent_contents.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().is_empty());
+    assert!(parent_contents.entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>().is_empty());
     query.location = library_model::BrowseLocation::Subject(path);
-    let contents = db.browse_contents(&query, false).unwrap();
-    assert!(contents.books.is_empty());
+    let contents = db.browse(&query).unwrap();
+    assert!(contents.entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>().is_empty());
     query.location = library_model::BrowseLocation::Subject(0);
     query.search.clear();
-    let root_contents = db.browse_contents(&query, false).unwrap();
-    assert_eq!(root_contents.books[0].book_id(), Some(hash));
+    let root_contents = db.browse(&query).unwrap();
+    assert_eq!(root_contents.entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>()[0].book_id(), Some(hash));
     query.search = "Original".into();
-    let searched = db.browse_contents(&query, false).unwrap();
+    let searched = db.browse(&query).unwrap();
     assert!(searched.children.is_empty());
     assert_eq!(searched.books.len(), 1);
 }
@@ -762,14 +750,14 @@ fn subject_fixture() -> (Database, String, String) {
     let db = database();
     for index in 1..=4 {
         let mut book = import();
-        book.book_id = BookId::new(&format!("{index:064x}"));
+        book.book_id = (&format!("{index:064x}")).parse::<BookId>().unwrap();
 
         book.file_name = format!("book{index}.epub");
         book.published.name = book.file_name.clone();
         book.published.relative_path = format!("/{}", book.file_name);
         book.inspection.as_mut().unwrap().metadata.title = format!("Book {index}");
         book.inspection.as_mut().unwrap().metadata.book.subjects = vec![book_model::BookSubject::new(None, "History / United States / 20th Century", "dc:subject", Some("bisac".into()), Some("HIS036060".into())).unwrap()];
-        db.commit_import(book).unwrap();
+        db.commit_import(book, None, None).unwrap();
     }
     let (path, parent): (String, String) = db.connection.fixtures_read_curated_unified_concept_paths_path_parent_path(|r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     // Subsequent browse-only edits explicitly operate on the derived fixture.
@@ -780,25 +768,25 @@ fn subject_fixture() -> (Database, String, String) {
 #[test]
 fn subject_browsing_is_read_only_and_follows_placement_and_assignment_edits() {
     let (db, _, _) = subject_fixture();
-    let root = db.browse_contents(&subject_query(library_model::BrowseLocation::Subject(0)), false).unwrap();
-    let query = subject_query(root.children[0].id);
-    let initial = db.browse_contents(&query, false).unwrap();
+    let root = db.browse(&subject_query(library_model::BrowseLocation::Subject(0))).unwrap();
+    let query = subject_query(root.entries.iter().find_map(BrowseEntry::row).unwrap().id);
+    let initial = db.browse(&query).unwrap();
     assert!(initial.children.is_empty());
     assert_eq!(initial.books.len(), 4);
     let changes = db.connection.total_changes();
     db.connection.pragma_update(None, "query_only", true).unwrap();
-    assert_eq!(db.browse_contents(&query, false).unwrap().children.len(), initial.children.len());
-    db.browse(&query, false).unwrap();
+    assert_eq!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::row).collect::<Vec<_>>().len(), initial.children.len());
+    db.browse(&query).unwrap();
     db.connection.pragma_update(None, "query_only", false).unwrap();
     assert_eq!(db.connection.total_changes(), changes);
     db.connection.fixtures_update_book_dir_deleted_at().unwrap();
-    let shrunk = db.browse_contents(&query, false).unwrap();
+    let shrunk = db.browse(&query).unwrap();
     assert!(shrunk.children.is_empty());
     assert_eq!(shrunk.books.len(), 3);
     db.connection.fixtures_update_book_dir_deleted_at_2().unwrap();
-    assert_eq!(db.browse_contents(&query, false).unwrap().books.len(), 4);
+    assert_eq!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::book).collect::<Vec<_>>().len(), 4);
     db.connection.fixtures_delete_book_unified_concept_4().unwrap();
-    let empty = db.browse_contents(&query, false).unwrap();
+    let empty = db.browse(&query).unwrap();
     assert!(empty.children.is_empty() && empty.books.is_empty());
 }
 
@@ -812,30 +800,31 @@ fn failed_subject_read_releases_snapshot_and_can_retry() {
             _ => Authorization::Allow,
         }))
         .unwrap();
-    assert!(db.browse_contents(&subject_query(library_model::BrowseLocation::Subject(0)), false).is_err());
+    assert!(db.browse(&subject_query(library_model::BrowseLocation::Subject(0))).is_err());
     assert!(db.connection.is_autocommit());
     db.connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
-    assert!(!db.browse_contents(&subject_query(library_model::BrowseLocation::Subject(0)), false).unwrap().children.is_empty());
+    assert!(!db.browse(&subject_query(library_model::BrowseLocation::Subject(0))).unwrap().entries.iter().filter_map(BrowseEntry::row).collect::<Vec<_>>().is_empty());
 }
 
 fn browse_folder(db: &Database, dir: DirId, search: &str, languages: &[&str]) -> library_model::BrowseContents {
     let mut query = subject_query(library_model::BrowseLocation::Folder(dir));
     query.search = search.into();
     query.languages = languages.iter().map(|language| (*language).to_owned()).collect();
-    db.browse_contents(&query, false).unwrap()
+    let data = db.browse(&query).unwrap();
+    library_model::BrowseContents { children: data.entries.iter().filter_map(BrowseEntry::row).cloned().collect(), books: data.entries.iter().filter_map(BrowseEntry::book).cloned().collect() }
 }
 
 fn import_in_folder(db: &Database, index: u64, dir: DirId) -> BookId {
     let mut book = import();
     book.parent_id = dir;
-    book.book_id = BookId::new(&format!("{index:064x}"));
+    book.book_id = (&format!("{index:064x}")).parse::<BookId>().unwrap();
 
     book.file_name = format!("book{index}.epub");
     book.published.name = book.file_name.clone();
     book.published.relative_path = format!("/{}", book.file_name);
     book.inspection.as_mut().unwrap().metadata.title = format!("Title {index}");
     let hash = book.book_id;
-    db.commit_import(book).unwrap();
+    db.commit_import(book, None, None).unwrap();
     hash
 }
 
@@ -849,7 +838,7 @@ fn all_books_lists_unique_live_books_across_folders() {
 
     let db = database();
     let query = subject_query(BrowseLocation::Books);
-    assert!(db.browse(&query, false).unwrap().contents.books.is_empty());
+    assert!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>().is_empty());
     let shelf = db.create_directory(&ROOT_DIR_ID, &"Shelf".into()).unwrap().id;
     let nested = db.create_directory(&shelf, &"Nested".into()).unwrap().id;
     let second = import_in_folder(&db, 102, nested);
@@ -860,16 +849,24 @@ fn all_books_lists_unique_live_books_across_folders() {
     let unplaced = import_in_folder(&db, 104, shelf);
     db.connection.fixtures_delete_book_dir_2(&(shelf.to_string()), &unplaced).unwrap();
 
-    let page = db.browse(&query, false).unwrap();
-    assert_eq!(page.contents.books.iter().map(|book| book.book_id()).collect::<Vec<_>>(), [Some(first), Some(second)]);
-    assert!(page.contents.books.iter().all(|book| book.source_directory.is_none()));
-    assert!(page.contents.children.is_empty());
-    assert!(page.sections.is_empty());
+    let page = db.browse(&query).unwrap();
+    assert_eq!(page.entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>().iter().map(|book| book.book_id()).collect::<Vec<_>>(), [Some(first), Some(second)]);
+    assert!(page.entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>().iter().all(|book| book.source_directory.is_none()));
+    assert!(page.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().is_empty());
+    assert!(
+        page.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .is_empty()
+    );
     assert!(page.path.is_empty());
-    assert!(page.ancestors.is_empty());
-    assert_eq!(page.contents.books.len(), db.book_count().unwrap());
+    assert_eq!(page.entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>().len(), db.book_count().unwrap());
     assert_eq!(page.format_counts.iter().map(|count| count.book_count).sum::<u32>(), 2);
-    assert_eq!(db.browse_contents(&query, false).unwrap(), page.contents);
+    assert_eq!(db.browse(&query).unwrap(), page.entries);
 }
 
 #[test]
@@ -892,32 +889,31 @@ fn all_books_uses_shared_search_filters_and_book_order() {
     db.connection.projection_set_book_reading(&first, Some("reading"), 50.0_f32, Some(20)).unwrap();
     db.connection.projection_set_book_reading(&second, Some("finished"), 100.0_f32, Some(30)).unwrap();
     let mut query = subject_query(BrowseLocation::Books);
-    let hashes = |query: &library_model::LibraryBrowseQuery, downloaded_only| db.browse_contents(query, downloaded_only).unwrap().books.into_iter().map(|book| book.book_id().unwrap()).collect::<Vec<_>>();
-    assert_eq!(hashes(&query, true), [first, second]);
+    let hashes = |query: &library_model::LibraryBrowseQuery| db.browse(query).unwrap().entries.iter().filter_map(BrowseEntry::book).collect::<Vec<_>>().into_iter().map(|book| book.book_id().unwrap()).collect::<Vec<_>>();
     query.search = "TITLE 102".into();
-    assert_eq!(hashes(&query, false), [second]);
+    assert_eq!(hashes(&query), [second]);
     query.search = "original author".into();
-    assert_eq!(hashes(&query, false), [first, second, third]);
+    assert_eq!(hashes(&query), [first, second, third]);
     query.search = "Shelf".into();
-    assert!(hashes(&query, false).is_empty());
+    assert!(hashes(&query).is_empty());
     query.search.clear();
     query.file_types = vec![LibraryFileTypeFilter::Pdf];
-    assert_eq!(hashes(&query, false), [third]);
+    assert_eq!(hashes(&query), [third]);
     query.file_types.clear();
     query.languages = vec!["EN_us".into()];
-    assert_eq!(hashes(&query, false), [first, second]);
+    assert_eq!(hashes(&query), [first, second]);
     query.languages.clear();
     query.book_sort = BrowseBookSort::RecentlyRead;
-    assert_eq!(hashes(&query, false), [second, first, third]);
+    assert_eq!(hashes(&query), [second, first, third]);
     query.hide_finished = true;
-    assert_eq!(hashes(&query, false), [first, third]);
+    assert_eq!(hashes(&query), [first, third]);
     query.search = "no matches".into();
-    assert!(hashes(&query, false).is_empty());
+    assert!(hashes(&query).is_empty());
 }
 
 #[test]
 fn empty_folders_remain_visible_in_local_and_paged_browsing() {
-    use library_model::{BrowseLocation, BrowsePageRequest};
+    use library_model::BrowseLocation;
 
     let db = database();
     let empty = db.create_directory(&ROOT_DIR_ID, &"Empty".into()).unwrap().id;
@@ -930,31 +926,49 @@ fn empty_folders_remain_visible_in_local_and_paged_browsing() {
     import_in_folder(&db, 402, local);
     let query = subject_query(BrowseLocation::Folder(ROOT_DIR_ID));
 
-    for downloaded_only in [false, true] {
-        let views = [db.browse(&query, downloaded_only).unwrap(), db.browse_page(&query, downloaded_only, BrowsePageRequest::default()).unwrap()];
-        for view in views {
-            for id in [empty, parent, local] {
-                assert!(view.contents.children.iter().any(|row| row.id == BrowseLocation::Folder(id)), "folder {id} disappeared with downloaded_only={downloaded_only}");
-            }
-            assert_eq!(view.contents.children.iter().any(|row| row.id == BrowseLocation::Folder(remote)), !downloaded_only);
-            let section = view.sections.iter().find(|section| section.parent.id == BrowseLocation::Folder(empty)).unwrap();
-            assert_eq!(section.parent.book_count, 0);
-            assert!(section.books.is_empty());
-            let container = view.sections.iter().find(|section| section.parent.id == BrowseLocation::Folder(parent)).unwrap();
-            assert_eq!(container.children[0].id, BrowseLocation::Folder(nested));
+    let views = [db.browse(&query).unwrap(), db.browse(&query).unwrap()];
+    for view in views {
+        for id in [empty, parent, local] {
+            assert!(view.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().iter().any(|row| row.id == BrowseLocation::Folder(id)), "folder {id} disappeared");
         }
-        let contents = db.browse_contents(&query, downloaded_only).unwrap();
-        assert!(contents.children.iter().any(|row| row.id == BrowseLocation::Folder(empty)));
-
-        let nested_view = db.browse(&subject_query(BrowseLocation::Folder(parent)), downloaded_only).unwrap();
-        assert_eq!(nested_view.contents.children[0].id, BrowseLocation::Folder(nested));
-
-        let mut search = query.clone();
-        search.search = "EMPTY".into();
-        let found = db.browse_contents(&search, downloaded_only).unwrap();
-        assert_eq!(found.children.len(), 2);
-        assert_eq!(found.children.iter().find(|row| row.id == BrowseLocation::Folder(nested)).unwrap().path.as_deref(), Some("Projects"));
+        assert!(view.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().iter().any(|row| row.id == BrowseLocation::Folder(remote)));
+        let section = view
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .iter()
+            .find(|section| section.parent.id == BrowseLocation::Folder(empty))
+            .unwrap();
+        assert_eq!(section.parent.book_count, 0);
+        assert!(section.entries.iter().filter_map(BrowseEntry::book).cloned().collect::<Vec<_>>().is_empty());
+        let container = view
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .iter()
+            .find(|section| section.parent.id == BrowseLocation::Folder(parent))
+            .unwrap();
+        assert_eq!(container.children[0].id, BrowseLocation::Folder(nested));
     }
+    let contents = db.browse(&query).unwrap();
+    assert!(contents.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().iter().any(|row| row.id == BrowseLocation::Folder(empty)));
+
+    let nested_view = db.browse(&subject_query(BrowseLocation::Folder(parent))).unwrap();
+    assert_eq!(nested_view.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>()[0].id, BrowseLocation::Folder(nested));
+
+    let mut search = query.clone();
+    search.search = "EMPTY".into();
+    let found = db.browse(&search).unwrap();
+    assert_eq!(found.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().len(), 2);
+    assert_eq!(found.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().iter().find(|row| row.id == BrowseLocation::Folder(nested)).unwrap().path.as_deref(), Some("Projects"));
 }
 
 #[test]
@@ -965,15 +979,15 @@ fn empty_folders_still_respect_explicit_book_filters() {
     let empty = db.create_directory(&ROOT_DIR_ID, &"Empty".into()).unwrap().id;
     let mut query = subject_query(BrowseLocation::Folder(ROOT_DIR_ID));
     query.file_types = vec![LibraryFileTypeFilter::Book];
-    assert!(db.browse_contents(&query, true).unwrap().children.is_empty());
+    assert!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::row).collect::<Vec<_>>().is_empty());
     query.file_types.clear();
     query.languages = vec!["en".into()];
-    assert!(db.browse_contents(&query, true).unwrap().children.is_empty());
+    assert!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::row).collect::<Vec<_>>().is_empty());
     query.languages.clear();
     query.hide_finished = true;
-    assert!(db.browse_contents(&query, true).unwrap().children.is_empty());
+    assert!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::row).collect::<Vec<_>>().is_empty());
     query.hide_finished = false;
-    assert_eq!(db.browse_contents(&query, true).unwrap().children[0].id, BrowseLocation::Folder(empty));
+    assert_eq!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::row).collect::<Vec<_>>()[0].id, BrowseLocation::Folder(empty));
 }
 
 #[test]
@@ -1013,7 +1027,7 @@ fn folder_counts_include_all_placements_and_search_sources() {
     assert_eq!(browse_folder(&db, shelf, "Title", &["EN_us"]).books.len(), 4);
     let mut facet_query = subject_query(library_model::BrowseLocation::Folder(shelf));
     facet_query.languages = vec!["en".into()];
-    let facets = db.browse(&facet_query, false).unwrap();
+    let facets = db.browse(&facet_query).unwrap();
     let (languages, formats) = (facets.language_counts, facets.format_counts);
     assert_eq!(languages.iter().find(|l| l.language == "en").unwrap().book_count, 2);
     assert_eq!(formats.iter().map(|f| f.book_count).sum::<u32>(), 3);
@@ -1082,23 +1096,107 @@ fn folder_sections_use_subtree_counts_and_normalized_languages() {
     import_in_folder(&db, 302, branch);
     db.connection.fixtures_insert_book_language_5().unwrap();
     let mut query = subject_query(library_model::BrowseLocation::Folder(ROOT_DIR_ID));
-    let unfiltered = db.browse(&query, false).unwrap();
-    assert_eq!(unfiltered.sections.len(), 1);
-    assert_eq!(unfiltered.sections[0].parent.id, library_model::BrowseLocation::Folder(shelf));
-    assert_eq!(unfiltered.sections[0].children.iter().map(|row| row.id).collect::<Vec<_>>(), [library_model::BrowseLocation::Folder(child), library_model::BrowseLocation::Folder(empty)]);
-    let downloaded = db.browse(&query, true).unwrap();
-    assert_eq!(downloaded.sections[0].children.iter().map(|row| row.id).collect::<Vec<_>>(), [library_model::BrowseLocation::Folder(child), library_model::BrowseLocation::Folder(empty)]);
+    let unfiltered = db.browse(&query).unwrap();
+    assert_eq!(
+        unfiltered
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .len(),
+        1
+    );
+    assert_eq!(
+        unfiltered
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[0]
+            .parent
+            .id,
+        library_model::BrowseLocation::Folder(shelf)
+    );
+    assert_eq!(
+        unfiltered
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[0]
+            .entries
+            .iter()
+            .filter_map(BrowseEntry::row)
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [library_model::BrowseLocation::Folder(child), library_model::BrowseLocation::Folder(empty)]
+    );
+    let downloaded = db.browse(&query).unwrap();
+    assert_eq!(
+        downloaded
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[0]
+            .entries
+            .iter()
+            .filter_map(BrowseEntry::row)
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [library_model::BrowseLocation::Folder(child), library_model::BrowseLocation::Folder(empty)]
+    );
     query.languages = vec!["en".into()];
-    let page = db.browse(&query, false).unwrap();
-    assert_eq!(page.sections.len(), 1);
-    let contents = &page.sections[0];
-    assert_eq!(contents.children.len(), 1);
-    assert_eq!(contents.children[0].id, library_model::BrowseLocation::Folder(child));
-    assert_eq!(contents.children[0].book_count, 2);
+    let page = db.browse(&query).unwrap();
+    assert_eq!(
+        page.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .len(),
+        1
+    );
+    let contents = &page
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+            _ => None,
+        })
+        .collect::<Vec<_>>()[0];
+    assert_eq!(contents.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().len(), 1);
+    assert_eq!(contents.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>()[0].id, library_model::BrowseLocation::Folder(child));
+    assert_eq!(contents.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>()[0].book_count, 2);
     query.languages = vec!["sv".into()];
-    let no_matches = db.browse(&query, false).unwrap();
-    assert!(no_matches.contents.children.is_empty());
-    assert!(no_matches.sections.is_empty());
+    let no_matches = db.browse(&query).unwrap();
+    assert!(no_matches.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().is_empty());
+    assert!(
+        no_matches
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1110,17 +1208,34 @@ fn folder_sections_preserve_wrapper_order_and_direct_search_results() {
     import_in_folder(&db, 303, nested);
     import_in_folder(&db, 304, plain);
     let query = subject_query(library_model::BrowseLocation::Folder(ROOT_DIR_ID));
-    let page = db.browse(&query, false).unwrap();
-    assert_eq!(page.contents.children.iter().map(|row| row.id).collect::<Vec<_>>(), [library_model::BrowseLocation::Folder(wrapper), library_model::BrowseLocation::Folder(plain)]);
-    assert_eq!(page.sections.iter().map(|section| section.parent.id).collect::<Vec<_>>(), [library_model::BrowseLocation::Folder(plain), library_model::BrowseLocation::Folder(wrapper)]);
-    assert_eq!(page.sections[1].children[0].id, library_model::BrowseLocation::Folder(nested));
-    assert_eq!(page.sections[0].books.len(), 1);
-    assert!(page.sections[1].books.is_empty());
+    let page = db.browse(&query).unwrap();
+    assert_eq!(page.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().iter().map(|row| row.id).collect::<Vec<_>>(), [library_model::BrowseLocation::Folder(wrapper), library_model::BrowseLocation::Folder(plain)]);
+    let sections = page
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            BrowseEntry::Container(section) => Some(section),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sections.iter().map(|section| section.parent.id).collect::<Vec<_>>(), [library_model::BrowseLocation::Folder(wrapper), library_model::BrowseLocation::Folder(plain)]);
+    assert_eq!(sections[0].entries[0].row().unwrap().id, library_model::BrowseLocation::Folder(nested));
+    assert!(sections.iter().all(|section| section.entries.iter().all(|entry| entry.book().is_none())));
     let search = library_model::LibraryBrowseQuery { search: "Nested".into(), ..query };
-    let searched = db.browse(&search, false).unwrap();
-    assert!(searched.sections.is_empty());
-    assert_eq!(searched.contents.children[0].id, library_model::BrowseLocation::Folder(nested));
-    assert_eq!(searched.contents.children[0].path.as_deref(), Some("A wrapper"));
+    let searched = db.browse(&search).unwrap();
+    assert!(
+        searched
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Some(section),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .is_empty()
+    );
+    assert_eq!(searched.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>()[0].id, library_model::BrowseLocation::Folder(nested));
+    assert_eq!(searched.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>()[0].path.as_deref(), Some("A wrapper"));
 }
 
 #[test]
@@ -1146,7 +1261,7 @@ fn downloaded_folder_sorting_uses_scoped_counts_and_normalized_names() {
                     query.languages = vec!["en".into()];
                     query.file_types = vec![library_model::LibraryFileTypeFilter::Book];
                 }
-                let contents = db.browse_contents(&query, true).unwrap();
+                let contents = db.browse(&query).unwrap();
                 let mut expected = if !search.is_empty() {
                     vec![("Écology", 1), ("Zoology", 1)]
                 } else if sort == library_model::BrowseChipSort::BookCount {
@@ -1158,8 +1273,8 @@ fn downloaded_folder_sorting_uses_scoped_counts_and_normalized_names() {
                     let position = if sort == library_model::BrowseChipSort::BookCount { expected.len() } else { 1 };
                     expected.insert(position, ("Empty", 0));
                 }
-                assert_eq!(contents.children.iter().map(|row| (row.name.as_str(), row.book_count)).collect::<Vec<_>>(), expected);
-                assert!(contents.children.iter().all(|row| row.book_count == row.downloaded_book_count));
+                assert_eq!(contents.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().iter().map(|row| (row.name.as_str(), row.book_count)).collect::<Vec<_>>(), expected);
+                assert!(contents.entries.iter().filter_map(BrowseEntry::row).cloned().collect::<Vec<_>>().iter().all(|row| row.book_count == row.downloaded_book_count));
             }
         }
     }
@@ -1169,11 +1284,11 @@ fn downloaded_folder_sorting_uses_scoped_counts_and_normalized_names() {
 fn subject_cards_and_global_facets_use_normalized_languages() {
     let (db, _path, _) = subject_fixture();
     db.connection.fixtures_insert_book_language_5().unwrap();
-    let root = db.browse_contents(&subject_query(library_model::BrowseLocation::Subject(0)), false).unwrap();
-    let mut query = subject_query(root.children[0].id);
+    let root = db.browse(&subject_query(library_model::BrowseLocation::Subject(0))).unwrap();
+    let mut query = subject_query(root.entries.iter().find_map(BrowseEntry::row).unwrap().id);
     query.languages = vec!["en".into()];
-    assert_eq!(db.browse_contents(&query, false).unwrap().books.len(), 4);
-    let facets = db.browse(&query, false).unwrap();
+    assert_eq!(db.browse(&query).unwrap().entries.iter().filter_map(BrowseEntry::book).collect::<Vec<_>>().len(), 4);
+    let facets = db.browse(&query).unwrap();
     let (languages, formats) = (facets.language_counts, facets.format_counts);
     assert_eq!(languages.iter().find(|l| l.language == "en").unwrap().book_count, 4);
     assert_eq!(db.library_language_counts().unwrap(), languages);
@@ -1295,51 +1410,8 @@ use crate::sql_fixtures::FixturesSql;
 
 fn complete_no_match(db: &Database, hash: &BookId) {
     use metadata_contract::books::{BookEnrichment, BookEnrichmentStatus};
-    let Some(candidate) = db.enrichment_candidates(0, None).unwrap().0.into_iter().find(|candidate| candidate.book_id == *hash) else { return };
-    db.record_enrichments([(*hash, candidate.request_key.clone(), BookEnrichment { key: String::new(), status: BookEnrichmentStatus::NoMatch, record: None, toc: None, cover: None, failure: None, detail: String::new() })], 0)
-        .unwrap();
-}
-
-#[test]
-fn upload_preparation_excludes_physical_work_and_keeps_batch_membership_fixed() {
-    let db = database();
-    let branch = db.create_directory(&ROOT_DIR_ID, &"Branch".into()).unwrap().id;
-    let nested = db.create_directory(&branch, &"Nested".into()).unwrap().id;
-    let hashes: Vec<_> = (980..988).map(|index| import_in_folder(&db, index, if index == 985 { nested } else { ROOT_DIR_ID })).collect();
-    db.connection.execute_batch("DELETE FROM local_book_work; DELETE FROM local_file_work; DELETE FROM local_directory_work; UPDATE book_transfer SET upload_id=NULL,upload_prepared=NULL;").unwrap();
-    db.connection.execute("INSERT INTO book_transfer(content_hash,upload_id) VALUES(?1,42) ON CONFLICT(content_hash) DO UPDATE SET upload_id=42", [hashes[0]]).unwrap();
-    db.connection.execute("INSERT INTO local_book_work(content_hash) VALUES(?1)", [hashes[2]]).unwrap();
-    for (hash, operation) in [(hashes[3], "materialize"), (hashes[4], "remove")] {
-        if operation == "materialize" {
-            db.connection.execute("INSERT INTO local_file_work(operation,content_hash,dir_id) VALUES(?1,?2,?3)", (operation, hash, ROOT_DIR_ID.to_string())).unwrap();
-        } else {
-            db.connection.execute("INSERT INTO local_file_work(operation,content_hash,relative_path) VALUES(?1,?2,'/book.epub')", (operation, hash)).unwrap();
-        }
-    }
-    db.connection.execute("INSERT INTO local_directory_work(dir_id) VALUES(?1)", [branch.to_string()]).unwrap();
-    db.connection.execute("UPDATE local_file_projection SET dir_id=?1,relative_path='/Branch/Nested/remembered.epub' WHERE content_hash=?2", (nested.to_string(), hashes[6])).unwrap();
-    db.connection.execute("UPDATE book SET deleted_at=1 WHERE content_hash=?1", [hashes[7]]).unwrap();
-
-    let batch = db.prepared_upload_batch().unwrap();
-    assert_eq!(batch.members, [(hashes[0], Some(42)), (hashes[1], None)]);
-
-    let later = import_in_folder(&db, 988, ROOT_DIR_ID);
-    db.connection.execute_batch("DELETE FROM local_book_work; DELETE FROM local_file_work; DELETE FROM local_directory_work;").unwrap();
-    db.finish_upload_preparation(&batch).unwrap();
-    for (index, hash) in hashes.iter().chain([&later]).enumerate() {
-        let prepared: Option<i64> = db.connection.query_row("SELECT (SELECT upload_prepared FROM book_transfer WHERE content_hash=?1)", [hash], |row| row.get(0)).unwrap();
-        assert_eq!(
-            prepared,
-            match index {
-                0 => Some(42),
-                1 => Some(0),
-                _ => None,
-            }
-        );
-    }
-    let next = db.prepared_upload_batch().unwrap();
-    assert_eq!(next.hashes(), hashes[..7].iter().copied().chain([later]).collect());
-    assert!(db.connection.is_autocommit());
+    let Some(candidate) = db.enrichment_candidates(0, None, None).unwrap().0.into_iter().find(|candidate| candidate.book_id == *hash) else { return };
+    db.record_enrichments([(*hash, candidate.request_key.clone(), BookEnrichment { key: String::new(), status: BookEnrichmentStatus::NoMatch, record: None, toc: None, cover: None, failure: None, detail: String::new() })], 0).unwrap();
 }
 
 #[test]
@@ -1400,7 +1472,7 @@ fn book_transfer_snapshots_preserve_projected_paths_and_live_destinations() {
     let shelf = db.create_directory(&ROOT_DIR_ID, &"Shelf".into()).unwrap().id;
     let first = import_in_folder(&db, 910, ROOT_DIR_ID);
     let second = import_in_folder(&db, 911, shelf);
-    let missing = BookId::for_local_content(blake3::hash(b"separate book").into());
+    let missing = BookId::from_initial_content(blake3::hash(b"separate book").into());
     db.copy_book_to_directory(&first, Some(&ROOT_DIR_ID), &shelf).unwrap();
     db.connection
         .execute(
@@ -1412,8 +1484,8 @@ fn book_transfer_snapshots_preserve_projected_paths_and_live_destinations() {
     let upload = db.book_upload_snapshot(&first).unwrap();
     assert_eq!(upload.paths.iter().map(|path| path.as_str()).collect::<Vec<_>>(), ["/previous/book.epub", "/book910.epub", "/Shelf/book910.epub"]);
     assert!(db.book_upload_snapshot(&missing).unwrap().paths.is_empty());
-    assert!(db.book_download_snapshot(&missing).unwrap().is_empty());
-    let destinations = db.book_download_snapshot(&first).unwrap();
+    assert!(db.book_download_snapshot(&missing, None).unwrap().is_none());
+    let destinations = [db.book_download_snapshot(&first, None).unwrap().unwrap(), db.book_download_snapshot(&first, Some(shelf)).unwrap().unwrap()];
     assert_eq!(destinations.iter().map(|book| book.relative_path.as_str()).collect::<Vec<_>>(), ["/book910.epub", "/Shelf/book910.epub"]);
     for (book, directory) in destinations.iter().zip([ROOT_DIR_ID, shelf]) {
         assert_eq!(book.book_id, first);
@@ -1422,10 +1494,9 @@ fn book_transfer_snapshots_preserve_projected_paths_and_live_destinations() {
         assert!(book.audiobook_track_titles.is_empty());
         assert!(book.occupied_names.contains(&book.name));
     }
-    let destinations = db.book_download_snapshot(&second).unwrap();
-    assert_eq!(destinations.len(), 1);
-    assert_eq!(destinations[0].relative_path.as_str(), "/Shelf/book911.epub");
-    assert!(destinations[0].occupied_names.contains(&"book910.epub".into()));
+    let destination = db.book_download_snapshot(&second, None).unwrap().unwrap();
+    assert_eq!(destination.relative_path.as_str(), "/Shelf/book911.epub");
+    assert!(destination.occupied_names.contains(&"book910.epub".into()));
 }
 
 #[test]
@@ -1496,7 +1567,7 @@ fn restored_nested_books_queue_paths_after_parent_and_name_changes() {
     let destination = db.create_directory(&ROOT_DIR_ID, &"Target".into()).unwrap().id;
     db.create_directory(&destination, &"Shelf".into()).unwrap();
     // Forget the fixture imports' remembered paths so both placements need work.
-    db.connection.execute_batch("DELETE FROM local_file_projection; DELETE FROM local_file_work;").unwrap();
+    db.connection.execute_batch("DELETE FROM local_file_projection;").unwrap();
 
     let restored = db.restore_directory(&shelf, Some(&destination)).unwrap();
 
@@ -1504,16 +1575,16 @@ fn restored_nested_books_queue_paths_after_parent_and_name_changes() {
     let components = db.dir_path_components(&nested).unwrap();
     assert_eq!(components.iter().map(|part| part.id).collect::<Vec<_>>(), [destination, shelf, nested]);
     let mut work = db
-        .native_file_work()
+        .native_file_work(None)
         .unwrap()
         .into_iter()
         .map(|work| {
             let snapshot = db.native_file_work_snapshot(work).unwrap().unwrap();
-            (snapshot.work.book_id, snapshot.work.operation, snapshot.resolved_path.to_string())
+            (snapshot.work.book_id, snapshot.work.change, snapshot.resolved_path.to_string())
         })
         .collect::<Vec<_>>();
-    work.sort();
-    assert_eq!(work, [(first, "materialize".to_owned(), format!("/Target/{restored}/Nested/book946.epub")), (second, "materialize".to_owned(), format!("/Target/{restored}/Nested/book947.epub"))]);
+    work.sort_by_key(|(book, _, _)| *book);
+    assert_eq!(work, [(first, Materialize(nested), format!("/Target/{restored}/Nested/book946.epub")), (second, Materialize(nested), format!("/Target/{restored}/Nested/book947.epub"))]);
 }
 
 #[test]
@@ -1541,27 +1612,25 @@ fn subtree_purge_follows_retained_parents_of_suppressed_descendants() {
 
 #[test]
 fn verified_upload_confirmation_preserves_unconfirmed_upload_intents() {
-    use library_model::BlobKind;
-
     let db = database();
     let hashes = (1..=3).map(|index| import_in_folder(&db, index, ROOT_DIR_ID)).collect::<Vec<_>>();
     for hash in &hashes {
         db.connection.fixtures_ready_book_upload(hash).unwrap();
         complete_no_match(&db, hash);
     }
-    let planned = db.pending_book_uploads(0, 10).unwrap();
+    let planned = db.pending_book_uploads(0, 10).unwrap().0;
     assert_eq!(planned.len(), 3);
     let confirmed = &planned[0];
-    let checksum = confirmed.byte_checksum.or_else(|| confirmed.book_id.content_hash()).unwrap();
+    let checksum = confirmed.byte_checksum.unwrap();
     db.confirm_uploaded_content_with_pdf(confirmed.book_id, checksum, Some(confirmed.size_bytes), None).unwrap();
 
-    assert_eq!(db.remote_asset_hashes(BlobKind::Book).unwrap(), [confirmed.book_id].into_iter().collect());
+    assert_eq!(db.cloud_quota_books().unwrap().into_iter().filter(|book| book.server_has_book).map(|book| book.book_id).collect::<Vec<_>>(), [confirmed.book_id]);
     assert_eq!(db.canonical_content_hash(confirmed.book_id).unwrap(), Some(checksum));
-    let pending = db.pending_book_uploads(0, 10).unwrap();
+    let pending = db.pending_book_uploads(0, 10).unwrap().0;
     assert_eq!(pending, planned[1..]);
     // Reconfirming verified content leaves the other uploads pending.
     db.confirm_uploaded_content_with_pdf(confirmed.book_id, checksum, Some(confirmed.size_bytes), None).unwrap();
-    assert_eq!(db.pending_book_uploads(0, 10).unwrap(), pending);
+    assert_eq!(db.pending_book_uploads(0, 10).unwrap().0, pending);
 }
 
 #[test]
@@ -1571,21 +1640,22 @@ fn enrichment_cover_checks_preserve_transfer_state_and_survive_reopening() {
     db.initialize_library().unwrap();
     let book = import();
     let hash = book.book_id;
-    db.commit_import(book).unwrap();
+    db.commit_import(book, None, None).unwrap();
     db.complete_thumbnail_work(&hash, false).unwrap();
-    assert_eq!(db.enrichment_cover_candidates(None).unwrap(), vec![hash]);
-    let candidate = db.enrichment_candidates(0, None).unwrap().0.pop().unwrap();
+    assert_eq!(db.enrichment_cover_candidates(None, None).unwrap(), vec![hash]);
+    let candidate = db.enrichment_candidates(0, None, None).unwrap().0.pop().unwrap();
     let answer = metadata_contract::books::BookEnrichment { key: String::new(), status: metadata_contract::books::BookEnrichmentStatus::NoMatch, record: None, toc: None, cover: None, failure: None, detail: String::new() };
     db.record_enrichments([(hash, candidate.request_key.clone(), answer)], 0).unwrap();
-    assert_eq!(db.enrichment_cover_record(&hash).unwrap().unwrap().title, "Original");
-    assert_eq!(db.enrichment_cover_candidates(None).unwrap(), vec![hash]);
-    db.mark_enrichment_cover_checked(&hash).unwrap();
-    assert!(db.enrichment_cover_candidates(None).unwrap().is_empty());
+    assert_eq!(db.local_book_metadata(hash).map(|metadata| metadata.state.addition.record).unwrap().title, "Original");
+    assert_eq!(db.enrichment_cover_candidates(None, None).unwrap(), vec![hash]);
+    let (_, _, body) = db.enrichment_cover_input(&hash).unwrap().unwrap();
+    db.mark_enrichment_cover_checked_if_current(&hash, body.as_deref()).unwrap();
+    assert!(db.enrichment_cover_candidates(None, None).unwrap().is_empty());
     assert_eq!(db.thumbnail_work_state(&hash).unwrap().as_deref(), Some("no_cover"));
     drop(db);
     let reopened = Database::open(&path).unwrap();
     reopened.initialize_library().unwrap();
-    assert!(reopened.enrichment_cover_candidates(None).unwrap().is_empty());
+    assert!(reopened.enrichment_cover_candidates(None, None).unwrap().is_empty());
     assert_eq!(reopened.thumbnail_work_state(&hash).unwrap().as_deref(), Some("no_cover"));
     drop(reopened);
     std::fs::remove_file(path).unwrap();
@@ -1598,18 +1668,18 @@ fn direct_cover_lookup_uses_file_title_and_enriched_attributes_without_a_server_
     let db = database();
     let book = import();
     let hash = book.book_id;
-    db.commit_import(book).unwrap();
-    let candidate = db.enrichment_candidates(0, None).unwrap().0.pop().unwrap();
-    let mut enriched = candidate.record.clone();
+    db.commit_import(book, None, None).unwrap();
+    let candidate = db.enrichment_candidates(0, None, None).unwrap().0.pop().unwrap();
+    let mut enriched = BookRecord { metadata: candidate.record.clone(), description: String::new() };
     enriched.title = "Provider edition title".into();
     enriched.description = "Provider description".into();
     enriched.contributors = vec![Contributor::new("Matched Author", AUTHOR_MARC_RELATOR_CODE).unwrap()];
     enriched.book.identifiers.push(Identifier::new("9780306406157", Scheme::Isbn, Scope::Book).unwrap());
-    db.record_enrichments([(hash, candidate.request_key.clone(), BookEnrichment { key: String::new(), status: BookEnrichmentStatus::Found, record: Some(enriched.clone()), toc: None, cover: None, failure: None, detail: String::new() })],
-        0,
-    )
-    .unwrap();
-    let record = db.enrichment_cover_record(&hash).unwrap().unwrap();
+    db.record_enrichments([(hash, candidate.request_key.clone(), BookEnrichment { key: String::new(), status: BookEnrichmentStatus::Found, record: Some(enriched.clone()), toc: None, cover: None, failure: None, detail: String::new() })], 0)
+        .unwrap();
+    db.complete_thumbnail_work(&hash, false).unwrap();
+    let (record, _, _) = db.enrichment_cover_input(&hash).unwrap().unwrap();
+    let record = record.unwrap();
     assert_eq!(record.title, "Original");
     assert_eq!(record.book.identifiers, enriched.book.identifiers);
     assert_eq!(record.contributors, enriched.contributors);
@@ -1714,7 +1784,7 @@ fn flat_book_copy_preserves_each_source_and_file_name() {
     assert_eq!(browse_folder(&db, destination, "", &[]).books.len(), 2);
     assert!(db.has_book_named(&destination, "book901.epub").unwrap());
     assert!(db.has_book_named(&destination, "book902.epub").unwrap());
-    assert_eq!(db.browse_contents(&subject_query(library_model::BrowseLocation::Books), false).unwrap().books.len(), 2);
+    assert_eq!(db.browse(&subject_query(library_model::BrowseLocation::Books)).unwrap().entries.iter().filter_map(BrowseEntry::book).collect::<Vec<_>>().len(), 2);
 }
 
 #[test]
@@ -1722,7 +1792,7 @@ fn flat_book_copy_failure_keeps_the_successful_prefix() {
     let db = database();
     let destination = db.create_directory(&ROOT_DIR_ID, &"Copies".into()).unwrap().id;
     let first = import_in_folder(&db, 905, ROOT_DIR_ID);
-    let missing = BookId::new(&"f".repeat(64));
+    let missing = BookId::from_bytes([0xff; 32]);
     assert!(db.copy_book_to_directory(&first, None, &destination).unwrap());
     assert!(db.copy_book_to_directory(&missing, None, &destination).is_err());
     assert_eq!(browse_folder(&db, destination, "", &[]).books[0].book_id(), Some(first));

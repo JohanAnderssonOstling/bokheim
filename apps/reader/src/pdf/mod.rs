@@ -1,10 +1,5 @@
-//! The PDF reader surface.
+//! PDF document rendering and navigation.
 
-pub(crate) mod marks;
-mod recurring;
 pub(crate) mod render;
-pub(crate) mod search;
 pub(crate) mod state;
 pub(crate) mod toc;
-
-pub(crate) use render::{PdfReaderView, bind_pdf_keys};

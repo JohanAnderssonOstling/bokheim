@@ -1,10 +1,13 @@
 //! The stored collection: placements, discovery, physical paths.
+use crate::transactions::WriteTransaction;
+use library_model::{portable_name_key, unique_file_name, unique_folder_name};
 
 use crate::SqlParam;
+use crate::import::ImportCommit;
 #[cfg(feature = "scanner")]
-use crate::import::ImportObservation;
+use crate::import::{ImportContext, admit_import};
 use crate::native::observations::forget_file;
-use crate::projection::{place_book, project_dirty};
+use crate::projection::place_book;
 #[cfg(feature = "scanner")]
 use crate::query_methods::{fingerprint_column, optional_blob_column};
 use crate::query_methods::{first_column, optional_text_column, query_last, query_rows, text_column, try_for_each_row};
@@ -14,13 +17,16 @@ use crate::sync::apply::registers::canonical_body;
 use crate::sync::apply::registers::record_local;
 #[cfg(feature = "scanner")]
 use crate::sync::parse_uuid_column;
-use crate::transactions::WriteOutcome::Commit;
-use book_inspection_contract::{CachedPdfReader, InspectedBook, PdfSourceIdentity};
+#[cfg(feature = "scanner")]
+use crate::transfer::ImportedBook;
+use book_inspection_contract::CachedPdfReader;
+use book_model::PdfReaderMetadata;
 #[cfg(feature = "scanner")]
 use client_platform_runtime::profiling::ProfileSpan;
 use content_address::ContentHash;
-use pdf_view_common::PdfReaderMetadata;
-use rusqlite::{Connection, Row, Transaction};
+#[cfg(feature = "scanner")]
+use library_replica::BookAddition;
+use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,18 +35,21 @@ use std::sync::Arc;
 // Trash lifecycle (trash/restore/purge) for both books and folders.
 
 pub(crate) use crate::{Database, DatabaseError};
+pub(crate) use content_address::BookId;
 pub(crate) use include_sqlite_sql::include_sql;
-pub(crate) use library_model::TransferOrigin;
-pub(crate) use library_model::{BookPlacement, RelativeBookPath};
-pub(crate) use library_model::{Dir, LibraryFolderDestination, LibraryTrashView, TrashedBook, TrashedFolder};
+#[cfg(feature = "scanner")]
+use library_model::PublishedStagedBook;
+#[cfg(feature = "scanner")]
+use library_model::ROOT_DIR_ID;
+pub(crate) use library_model::{Dir, DirId, FileName, LibraryFolderDestination, LibraryTrashView, RelativeBookPath, TrashedBook, TrashedFolder};
+use library_replica::storage;
 pub(crate) use library_replica::{DirectoryLifecycleState, LibraryStateEntry};
 pub(crate) use rusqlite::OptionalExtension;
 pub(crate) use std::collections::HashSet;
-pub(crate) use sync_common::{BookId, DirId, FileName};
 #[cfg(feature = "scanner")]
-use sync_common::{ROOT_DIR_ID, StateKey, wire};
+use sync_common::StateKey;
 
-/// A physical import folder awaiting registration, with parents before children.
+/// A physical directory observed on disk, with parents before children in a batch.
 #[derive(Clone, Debug)]
 pub struct CreatedDirectory {
     pub id: DirId,
@@ -49,12 +58,8 @@ pub struct CreatedDirectory {
     pub relative_path: String,
 }
 
-pub(crate) fn unix_millis() -> Result<i64, DatabaseError> {
-    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|duration| duration.as_millis() as i64).map_err(DatabaseError::operation)
-}
-
 pub(crate) fn parse_dir_id(raw: &str) -> Result<DirId, DatabaseError> {
-    DirId::parse_str(raw).map_err(DatabaseError::operation)
+    DirId::parse_str(raw).map_err(DatabaseError::from)
 }
 
 /// Read command preconditions from canonical registers, never placeholder defaults.
@@ -69,11 +74,11 @@ pub(crate) fn canonical_directory(connection: &rusqlite::Connection, id: &DirId)
     let mut state = CanonicalDirectory::default();
 
     for row in query_rows(|callback| connection.directory_read_sync_state_version_body(&(id.to_string()), callback), |row| row.get::<_, Vec<u8>>(0))? {
-        match sync_common::wire::decode::<LibraryStateEntry>(&row, sync_common::wire::MAX_DECODED_REQUEST_BYTES).map_err(DatabaseError::operation)? {
+        match storage::decode(&row)? {
             LibraryStateEntry::DirectoryName { name, .. } => state.name = Some(name),
             LibraryStateEntry::DirectoryParent { parent_id, .. } => state.parent = Some(parent_id),
             LibraryStateEntry::DirectoryLifecycle { value, .. } => state.lifecycle = Some(value),
-            _ => return Err(DatabaseError::message("invalid canonical directory state")),
+            _ => return Err(DatabaseError::from("invalid canonical directory state")),
         }
     }
     Ok(state)
@@ -93,7 +98,7 @@ pub(crate) fn restore_placement_candidates(connection: &rusqlite::Connection, bo
         // A restore with no remaining membership explicitly creates a root
         // placement. Planning is read-only; commit revalidates these candidates.
         connection.restore_book_fallback_name(book_id, |row| {
-            placements.push((sync_common::ROOT_DIR_ID.to_string(), row.get::<_, String>(0)?));
+            placements.push((library_model::ROOT_DIR_ID.to_string(), row.get::<_, String>(0)?));
             Ok(())
         })?;
     }
@@ -124,36 +129,6 @@ pub struct RestorePlacement {
     pub ancestry: Vec<RestoreAncestor>,
 }
 
-pub(crate) fn dir_path_components(connection: &rusqlite::Connection, dir_id: &str) -> Result<Vec<DirPathComponent>, DatabaseError> {
-    // Reuse an existing transaction, or hold a read snapshot for the whole walk.
-    let snapshot = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
-
-    let root = sync_common::ROOT_DIR_ID.to_string();
-    let mut current = dir_id.to_owned();
-    let mut seen = HashSet::new();
-    let mut components = Vec::new();
-    loop {
-        if !seen.insert(current.clone()) {
-            components.clear();
-            break;
-        }
-        let Some((parent, name)) = connection.directory_live_parent_and_name(&(&current), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()? else {
-            components.clear();
-            break;
-        };
-        if current == root {
-            break;
-        }
-        components.push(DirPathComponent { id: parse_dir_id(&current)?, name });
-        current = parent;
-    }
-    components.reverse();
-    if let Some(snapshot) = snapshot {
-        snapshot.commit()?;
-    }
-    Ok(components)
-}
-
 /// Folder and placement paths resolved together for one operation.
 pub(crate) struct FolderPaths<'c> {
     pub(crate) connection: &'c Connection,
@@ -166,14 +141,14 @@ impl<'c> FolderPaths<'c> {
         Self { connection, folders: HashMap::new(), complete: false }
     }
 
-    /// Resolve selected folders together; keep a single folder iterative.
+    /// Resolve selected folders and shared ancestors together.
     pub(crate) fn for_directories<'d>(connection: &'c Connection, directories: impl IntoIterator<Item = &'d str>) -> Result<Self, DatabaseError> {
         let distinct = directories.into_iter().collect::<HashSet<_>>();
         let ids = distinct.into_iter().map(parse_dir_id).collect::<Result<HashSet<_>, _>>()?;
-        if ids.len() <= 1 {
+        if ids.is_empty() {
             return Ok(Self::new(connection));
         }
-        let json = serde_json::to_string(&ids).map_err(DatabaseError::operation)?;
+        let json = serde_json::to_string(&ids)?;
         Self::batch(connection, &json, "[]")
     }
 
@@ -182,69 +157,21 @@ impl<'c> FolderPaths<'c> {
         Self::batch(connection, "[]", books)
     }
 
-    fn read_nodes(query: impl FnOnce(&mut dyn FnMut(&Row<'_>) -> rusqlite::Result<()>) -> rusqlite::Result<()>) -> Result<HashMap<DirId, Option<(DirId, String)>>, DatabaseError> {
-        let mut nodes = HashMap::new();
-        try_for_each_row(query, |row| {
-            let id = parse_dir_id(text_column(row, 0)?)?;
-            let node = match optional_text_column(row, 1)? {
-                Some(parent) => Some((parse_dir_id(parent)?, row.get::<_, String>(2)?)),
-                None => None,
-            };
-            nodes.insert(id, node);
-            Ok(())
-        })?;
-        Ok(nodes)
-    }
-
     fn batch(connection: &'c Connection, directories: &str, books: &str) -> Result<Self, DatabaseError> {
-        let root = sync_common::ROOT_DIR_ID;
-        let root_text = root.to_string();
-        let snapshot = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
-        // Read the selected folders and their parents together. Only ancestors
-        // missing from this batch need a recursive walk.
-        let mut nodes = Self::read_nodes(|read| connection.directory_path_seeds(directories, books, &root_text, read))?;
-        let missing = nodes.values().filter_map(|node| node.as_ref().map(|(parent, _)| *parent)).filter(|parent| !nodes.contains_key(parent)).collect::<HashSet<_>>();
-        if !missing.is_empty() {
-            let json = serde_json::to_string(&missing).map_err(DatabaseError::operation)?;
-            nodes.extend(Self::read_nodes(|read| connection.directory_path_ancestors(&json, &root_text, read))?);
-        }
-        if let Some(snapshot) = snapshot {
-            snapshot.commit()?;
-        }
+        let root = library_model::ROOT_DIR_ID;
         let mut folders = HashMap::new();
-        folders.insert(root, nodes.remove(&root).flatten().map(|_| String::new()));
-        let starts = nodes.keys().copied().collect::<Vec<_>>();
-        for id in starts {
-            if folders.contains_key(&id) {
-                continue;
-            }
-            let mut current = id;
-            let mut chain = Vec::new();
-            let mut path = loop {
-                if let Some(path) = folders.get(&current) {
-                    break path.clone();
+        try_for_each_row(
+            |read| connection.directory_selected_paths(directories, books, &root.to_string(), read),
+            |row| {
+                let id = parse_dir_id(text_column(row, 0)?)?;
+                if let Some(parent) = optional_text_column(row, 1)? {
+                    parse_dir_id(parent)?;
+                    text_column(row, 2)?;
                 }
-                // Consuming the node also terminates cycles without another set.
-                let Some((parent, name)) = nodes.remove(&current).flatten() else {
-                    folders.insert(current, None);
-                    break None;
-                };
-                chain.push((current, name));
-                current = parent;
-            };
-            let mut at_root = current == root;
-            for (id, name) in chain.into_iter().rev() {
-                path = path.map(|mut path| {
-                    if !at_root {
-                        path.push('/');
-                    }
-                    path.push_str(&name);
-                    path
-                });
-                at_root = false;
-                folders.insert(id, path.clone());
-            }
-        }
+                folders.insert(id, row.get(3)?);
+                Ok(())
+            },
+        )?;
         // Direct root lookups remain valid before its row has been created.
         folders.insert(root, Some(String::new()));
         Ok(Self { connection, folders, complete: false })
@@ -252,7 +179,7 @@ impl<'c> FolderPaths<'c> {
 
     /// Resolve the complete live tree in one recursive query for inventories.
     pub(crate) fn all(connection: &'c Connection) -> Result<Self, DatabaseError> {
-        let root = sync_common::ROOT_DIR_ID;
+        let root = library_model::ROOT_DIR_ID;
         let mut folders = HashMap::new();
         try_for_each_row(
             |read| connection.directory_all_live_paths(&root.to_string(), read),
@@ -281,17 +208,17 @@ impl<'c> FolderPaths<'c> {
 
 /// Stored folder and file names must still form a path inside the library.
 pub(crate) fn stored_book_path(value: &str) -> Result<RelativeBookPath, DatabaseError> {
-    RelativeBookPath::parse(value).map_err(|error| DatabaseError::message(format!("stored book path {value:?} is not readable: {error}")))
+    RelativeBookPath::parse(value).map_err(|error| DatabaseError::from(format!("stored book path {value:?} is not readable: {error}")))
 }
 
 pub(crate) fn validate_stored_book_path(value: &str) -> Result<(), DatabaseError> {
-    RelativeBookPath::validate(value).map_err(|error| DatabaseError::message(format!("stored book path {value:?} is not readable: {error}")))
+    RelativeBookPath::validate(value).map_err(|error| DatabaseError::from(format!("stored book path {value:?} is not readable: {error}")))
 }
 
 pub(crate) fn validate_stored_placement(folder: &str, file_name: &str) -> Result<(), DatabaseError> {
     RelativeBookPath::validate_in_folder(folder, file_name).map_err(|error| {
         let path = format!("{folder}/{file_name}");
-        DatabaseError::message(format!("stored book path {path:?} is not readable: {error}"))
+        DatabaseError::from(format!("stored book path {path:?} is not readable: {error}"))
     })
 }
 
@@ -313,7 +240,7 @@ pub(crate) fn walk_down(connection: &rusqlite::Connection, roots: Vec<String>, t
     let mut level_start = 0;
     while level_start < folders.len() {
         let level_end = folders.len();
-        let parents = serde_json::to_string(&folders[level_start..level_end]).map_err(DatabaseError::operation)?;
+        let parents = serde_json::to_string(&folders[level_start..level_end])?;
         let children = query_rows(|callback| if trashed_only { connection.directory_trashed_children(&parents, callback) } else { connection.directory_children(&parents, callback) }, |row| row.get::<_, String>(0))?;
         folders.extend(children.into_iter().filter(|child| seen.insert(child.clone())));
         level_start = level_end;
@@ -324,95 +251,60 @@ pub(crate) fn walk_down(connection: &rusqlite::Connection, roots: Vec<String>, t
 /// Folders with queued physical work, and every folder below them: a book in
 /// any of them may be about to move on disk.
 pub(crate) fn pending_work_directories(connection: &rusqlite::Connection) -> Result<Vec<String>, DatabaseError> {
-    let roots = query_rows(|callback| connection.directory_work_roots(callback), |row| row.get::<_, String>(0))?;
-    walk_down(connection, roots, false)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let roots = query_rows(|callback| connection.directory_work_roots(callback), |row| row.get::<_, String>(0))?;
+        walk_down(connection, roots, false)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = connection;
+        Ok(Vec::new())
+    }
 }
 
 /// Trashed folders below `roots`, following each folder's remembered original
 /// parent so folders hidden from the display tree still come along.
 pub(crate) fn trashed_subtree(connection: &rusqlite::Connection, roots: Vec<String>) -> Result<Vec<String>, DatabaseError> {
-    let roots = serde_json::to_string(&roots).map_err(DatabaseError::operation)?;
+    let roots = serde_json::to_string(&roots)?;
     let roots = query_rows(|callback| connection.directory_trashed_roots(&roots, callback), |row| row.get::<_, String>(0))?;
     walk_down(connection, roots, true)
 }
 
 /// Materialized paths first, then the book's live placements.
 pub(crate) fn book_paths_in(connection: &rusqlite::Connection, hash: &BookId) -> Result<Vec<RelativeBookPath>, DatabaseError> {
-    book_paths_with_folders(connection, hash, None)
+    let mut paths = query_rows(|read| connection.book_projection_paths(hash, read), |row| stored_book_path_column(row, 0))?;
+    paths.extend(live_book_placements_in(connection, hash)?.into_iter().map(|(_, _, path, _)| path));
+    Ok(paths)
 }
 
-pub(crate) fn book_paths_with_folders<'c>(connection: &'c Connection, hash: &BookId, resolver: Option<&mut FolderPaths<'c>>) -> Result<Vec<RelativeBookPath>, DatabaseError> {
-    let mut paths = query_rows(|read| connection.book_projection_paths(hash, read), |row| stored_book_path_column(row, 0))?;
-    let placements = query_rows(|read| connection.shared_live_book_placements(hash, read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-    let mut local_resolver;
-    let resolver = match resolver {
-        Some(resolver) => resolver,
-        None => {
-            local_resolver = FolderPaths::for_directories(connection, placements.iter().map(|(id, _)| id.as_str()))?;
-            &mut local_resolver
+/// Resolve live destinations once, retaining their names and local availability.
+pub(crate) fn live_book_placements_in(connection: &rusqlite::Connection, hash: &BookId) -> Result<Vec<(String, String, RelativeBookPath, bool)>, DatabaseError> {
+    let placements = query_rows(|read| connection.shared_live_book_placements(hash, read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)))?;
+    let mut resolver = FolderPaths::for_directories(connection, placements.iter().map(|(id, _, _)| id.as_str()))?;
+    let mut paths = Vec::new();
+    for (directory, name, downloaded) in placements {
+        if let Some(path) = resolver.placement(&directory, &name)? {
+            paths.push((directory, name, path, downloaded));
         }
-    };
-    for (dir_id, file_name) in placements {
-        paths.extend(resolver.placement(&dir_id, &file_name)?);
     }
     Ok(paths)
 }
 
-/// A placement path's live folder and file name, walking folder names down
-/// from the root. None when a folder on the way is missing or deleted.
-pub(crate) fn resolve_placement_path(connection: &rusqlite::Connection, relative_path: &str) -> Result<Option<(String, String)>, DatabaseError> {
-    let snapshot = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
-    let result = resolve_placement_path_in(connection, relative_path)?;
-    if let Some(snapshot) = snapshot {
-        snapshot.commit()?;
-    }
-    Ok(result)
-}
-
-fn resolve_placement_path_in(connection: &rusqlite::Connection, relative_path: &str) -> Result<Option<(String, String)>, DatabaseError> {
-    let root = sync_common::ROOT_DIR_ID.to_string();
-
-    if connection.directory_live_parent_and_name(&(&root), |_| Ok(())).optional()?.is_none() {
-        return Ok(None);
-    }
+/// Resolve the folder names and book together under one statement's snapshot.
+pub(crate) fn book_at_path(connection: &rusqlite::Connection, relative_path: &str) -> Result<Option<(BookId, DirId, String)>, DatabaseError> {
     let Some((folders, file_name)) = relative_path.strip_prefix('/').and_then(|path| path.rsplit_once('/').or(Some(("", path)))) else {
         return Ok(None);
     };
-
-    let mut current = root;
-    for name in folders.split('/').filter(|name| !name.is_empty()) {
-        let Some(child) = connection.directory_named_child(&(&current), &name, |row| row.get::<_, String>(0)).optional()? else {
-            return Ok(None);
-        };
-        current = child;
-    }
-    Ok(Some((current, file_name.to_owned())))
-}
-
-/// The live book at a placement path, with the folder and file name the path
-/// resolved to.
-pub(crate) fn book_at_path(connection: &rusqlite::Connection, relative_path: &str) -> Result<Option<(BookId, DirId, String)>, DatabaseError> {
-    // Include the final book lookup in the same snapshot as its folder walk.
-    let snapshot = connection.is_autocommit().then(|| connection.unchecked_transaction()).transpose()?;
-    let result = book_at_path_in(connection, relative_path)?;
-    if let Some(snapshot) = snapshot {
-        snapshot.commit()?;
-    }
-    Ok(result)
-}
-
-fn book_at_path_in(connection: &rusqlite::Connection, relative_path: &str) -> Result<Option<(BookId, DirId, String)>, DatabaseError> {
-    let Some((dir_id, file_name)) = resolve_placement_path(connection, relative_path)? else {
-        return Ok(None);
-    };
-    let Some(hash) = first_column::<BookId>(|read| connection.book_at_placement(&dir_id, &file_name, read))? else { return Ok(None) };
-    Ok(Some((hash, parse_dir_id(&dir_id)?, file_name)))
+    let folders = serde_json::to_string(&folders.split('/').filter(|name| !name.is_empty()).collect::<Vec<_>>())?;
+    let book = query_last(|read| connection.book_at_path(&folders, file_name, &library_model::ROOT_DIR_ID.to_string(), read), |row| Ok((row.get::<_, BookId>(0)?, row.get::<_, String>(1)?)))?;
+    book.map(|(hash, directory)| Ok((hash, parse_dir_id(&directory)?, file_name.to_owned()))).transpose()
 }
 
 /// Whether `directory` is `folder` or one of its ancestors, following current
 /// parents through deleted folders too. A move that answers yes closes a loop.
 pub(crate) fn is_ancestor_or_self(connection: &rusqlite::Connection, directory: &str, folder: &str) -> Result<bool, DatabaseError> {
-    let root = sync_common::ROOT_DIR_ID.to_string();
+    let root = library_model::ROOT_DIR_ID.to_string();
     let mut current = folder.to_owned();
     let mut seen = HashSet::new();
     while seen.insert(current.clone()) {
@@ -434,7 +326,7 @@ pub(crate) fn directory_exists_in(connection: &rusqlite::Connection, directory_i
 
 pub(crate) fn validate_library_directory_name(name: &str) -> Result<(), DatabaseError> {
     if name.starts_with('.') {
-        return Err(DatabaseError::message("dot-prefixed library directories are unsupported"));
+        return Err(DatabaseError::from("dot-prefixed library directories are unsupported"));
     }
     Ok(())
 }
@@ -452,32 +344,32 @@ pub(crate) fn live_file_name(connection: &rusqlite::Connection, directory: &DirI
 
 pub(crate) fn choose_move_folder_name(connection: &rusqlite::Connection, parent: &str, excluded: &str, requested: &str) -> Result<String, DatabaseError> {
     for number in 1..=8 {
-        let candidate = if number == 1 { library_replica::project_folder_name(requested) } else { library_replica::numbered_folder_name(requested, number) };
-        if !connection.placements_folder_name_occupied(parent, &library_replica::portable_name_key(&candidate), excluded, |row| row.get::<_, bool>(0))? {
+        let candidate = if number == 1 { library_model::project_folder_name(requested) } else { library_model::numbered_folder_name(requested, number) };
+        if !connection.placements_folder_name_occupied(parent, &portable_name_key(&candidate), excluded, |row| row.get::<_, bool>(0))? {
             return Ok(candidate);
         }
     }
     let names = query_rows(|read| connection.placements_sibling_folder_names(parent, excluded, read), |row| row.get::<_, String>(0))?;
-    Ok(library_replica::unique_folder_name(requested, names.iter().map(String::as_str)))
+    Ok(unique_folder_name(requested, names.iter().map(String::as_str)))
 }
 
 /// Records this directory into `dir`, validating it is neither the root nor
 /// its own ancestor.
-pub(crate) fn upsert_dir(transaction: &rusqlite::Transaction<'_>, dir_id: &DirId, parent_id: &DirId, name: &str) -> Result<(), DatabaseError> {
+pub(crate) fn upsert_dir(transaction: &WriteTransaction<'_>, dir_id: &DirId, parent_id: &DirId, name: &str) -> Result<(), DatabaseError> {
     record_directory(transaction, dir_id, parent_id, name)?;
-    project_dirty(transaction)
+    transaction.project()
 }
 
-fn record_directory(transaction: &rusqlite::Transaction<'_>, dir_id: &DirId, parent_id: &DirId, name: &str) -> Result<(), DatabaseError> {
-    if *dir_id == sync_common::ROOT_DIR_ID {
-        return Err(DatabaseError::message("the root directory is reserved"));
+fn record_directory(transaction: &WriteTransaction<'_>, dir_id: &DirId, parent_id: &DirId, name: &str) -> Result<(), DatabaseError> {
+    if *dir_id == library_model::ROOT_DIR_ID {
+        return Err(DatabaseError::from("the root directory is reserved"));
     }
     if dir_id == parent_id {
-        return Err(DatabaseError::message("a directory cannot be its own parent"));
+        return Err(DatabaseError::from("a directory cannot be its own parent"));
     }
     let closes_cycle = is_ancestor_or_self(transaction, &dir_id.to_string(), &parent_id.to_string())?;
     if closes_cycle {
-        return Err(DatabaseError::message("directory move would create a cycle"));
+        return Err(DatabaseError::from("directory move would create a cycle"));
     }
     record_local(transaction, LibraryStateEntry::DirectoryName { dir_id: *dir_id, name: name.to_owned() })?;
     record_local(transaction, LibraryStateEntry::DirectoryParent { dir_id: *dir_id, parent_id: *parent_id })?;
@@ -487,69 +379,27 @@ fn record_directory(transaction: &rusqlite::Transaction<'_>, dir_id: &DirId, par
 
 /// Stage batch edges for child validation, then force display reconciliation
 /// even when record_local found an unchanged canonical winner.
-fn stage_directory(transaction: &Transaction<'_>, id: &DirId, parent: &DirId, name: &str, hidden: bool) -> Result<(), DatabaseError> {
+fn stage_directory(transaction: &WriteTransaction<'_>, id: &DirId, parent: &DirId, name: &str, hidden: bool) -> Result<(), DatabaseError> {
     transaction.execute(
         "INSERT INTO dir(id,parent_id,name,deleted_at) VALUES(?1,?2,?3,?4)
          ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id,name=excluded.name,deleted_at=excluded.deleted_at",
         (id.to_string(), parent.to_string(), name, hidden.then_some(1i64)),
     )?;
-    transaction.execute(
-        "INSERT OR IGNORE INTO sync_projection_dirty SELECT state_kind,state_key,state_subkey FROM sync_state_version
-         WHERE state_kind='directory_parent' AND state_key=CAST(?1 AS BLOB) AND state_subkey=''",
-        [id.to_string()],
-    )?;
+    transaction.mark_projection("directory_parent", &sync_common::StateKey::Text(id.to_string()), "", None);
     Ok(())
 }
 
 /// The relative path a live directory would materialize at, or `None` when
 /// it is not reachable from the library root.
 pub(crate) fn directory_relative_path(connection: &rusqlite::Connection, dir_id: &DirId) -> Result<Option<String>, DatabaseError> {
-    if *dir_id == sync_common::ROOT_DIR_ID {
+    if *dir_id == library_model::ROOT_DIR_ID {
         return Ok(Some(String::new()));
     }
-    let components = dir_path_components(connection, &dir_id.to_string())?;
-    if components.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join("/")))
-}
-
-/// Publishes a directory's queued physical projection to `local_directory_work`.
-pub(crate) fn queue_directory_work(transaction: &rusqlite::Transaction<'_>, dir: &DirId) -> Result<(), DatabaseError> {
-    #[cfg(target_arch = "wasm32")]
-    let _ = (transaction, dir);
-    #[cfg(not(target_arch = "wasm32"))]
-    transaction.shared_placements_queue_directory_work(&dir.to_string())?;
-    Ok(())
-}
-
-/// Publishes a book's queued local file operation. A no-op on wasm, which has
-/// no separate physical file store to reconcile.
-pub(crate) fn queue_materialization(transaction: &rusqlite::Connection, hash: &BookId, directory: &DirId) -> Result<(), DatabaseError> {
-    #[cfg(target_arch = "wasm32")]
-    let _ = (transaction, hash, directory);
-    #[cfg(not(target_arch = "wasm32"))]
-    transaction.shared_queue_materialization(hash, &directory.to_string())?;
-    Ok(())
-}
-
-pub(crate) fn queue_file_removal(transaction: &rusqlite::Connection, hash: &BookId, path: &RelativeBookPath) -> Result<(), DatabaseError> {
-    #[cfg(target_arch = "wasm32")]
-    let _ = (transaction, hash, path);
-    #[cfg(not(target_arch = "wasm32"))]
-    transaction.shared_placements_queue_file_work(hash, path.as_str())?;
-    Ok(())
-}
-
-/// The library-relative path of `name` in `dir`: "/book.epub" at the root,
-/// "/a/b/book.epub" below it. Fails when the folder is not live.
-pub(crate) fn placement_path(connection: &rusqlite::Connection, dir: &DirId, name: &str) -> Result<RelativeBookPath, DatabaseError> {
-    let folder = directory_relative_path(connection, dir)?.ok_or_else(|| DatabaseError::message("placement directory has no path"))?;
-    stored_placement_path(&folder, name)
+    Ok(FolderPaths::batch(connection, &serde_json::to_string(&[dir_id])?, "[]")?.folders.remove(dir_id).flatten())
 }
 
 /// Preserves upload provenance across a metadata-only copy/move. No upload work.
-pub(crate) fn copy_book_baseline(transaction: &rusqlite::Transaction<'_>, source: &DirId, destination: &DirId, hash: &BookId) -> Result<(), DatabaseError> {
+pub(crate) fn copy_book_baseline(transaction: &WriteTransaction<'_>, source: &DirId, destination: &DirId, hash: &BookId) -> Result<(), DatabaseError> {
     transaction.placements_copy_book_baseline(&source.to_string(), &destination.to_string(), hash)?;
     Ok(())
 }
@@ -563,33 +413,45 @@ pub(crate) fn can_recover_import_directory(connection: &rusqlite::Connection, id
     Ok(state.name.is_none() && state.parent.is_none() && state.lifecycle.is_none())
 }
 
-pub(crate) fn register_created_directories(transaction: &Transaction<'_>, directories: &[CreatedDirectory]) -> Result<Vec<Dir>, DatabaseError> {
+pub(crate) fn register_created_directories(transaction: &WriteTransaction<'_>, directories: &[CreatedDirectory]) -> Result<Vec<Dir>, DatabaseError> {
     use crate::native::NativeFileWorkSql;
     let mut result = Vec::new();
     for CreatedDirectory { id, parent_id, name, relative_path: path } in directories {
+        validate_library_directory_name(name)?;
         if !directory_exists_in(transaction, &parent_id.to_string())? {
-            return Err(DatabaseError::message("parent directory does not exist"));
+            return Err(DatabaseError::from("parent directory does not exist"));
         }
-        let parent = directory_relative_path(transaction, parent_id)?.ok_or_else(|| DatabaseError::message("parent directory has no path"))?;
+        let parent = directory_relative_path(transaction, parent_id)?.ok_or_else(|| DatabaseError::from("parent directory has no path"))?;
         let expected = if parent.is_empty() { name.to_owned() } else { format!("{parent}/{name}") };
         if path != &expected || choose_move_folder_name(transaction, &parent_id.to_string(), &id.to_string(), name)? != *name {
-            return Err(DatabaseError::message("folder destination changed during creation"));
+            return Err(DatabaseError::from("folder destination changed during creation"));
         }
         record_directory(transaction, id, parent_id, name)?;
         // Seed the validated display so later children in this batch can resolve
         // their parent. Canonical projection runs once after the entire batch.
         stage_directory(transaction, id, parent_id, name, false)?;
         transaction.native_set_directory_projection(&id.to_string(), &format!("/{}", path.trim_start_matches('/')))?;
-        transaction.directory_clear_work(&(id.to_string()))?;
         result.push(Dir::new(*id, name.to_owned(), 0, 0));
     }
-    project_dirty(transaction)?;
+    transaction.project()?;
     Ok(result)
 }
 
 impl Database {
     pub fn dir_path_components(&self, directory_id: &DirId) -> Result<Vec<DirPathComponent>, DatabaseError> {
-        dir_path_components(&self.connection, &directory_id.to_string())
+        let requested = serde_json::to_string(&[directory_id])?;
+        let mut components = Vec::new();
+        try_for_each_row(
+            |read| self.connection.directory_selected_paths(&requested, "[]", &library_model::ROOT_DIR_ID.to_string(), read),
+            |row| {
+                if let Some(depth) = row.get::<_, Option<i64>>(4)?.filter(|depth| *depth > 0) {
+                    components.push((depth, DirPathComponent { id: parse_dir_id(text_column(row, 0)?)?, name: row.get(2)? }));
+                }
+                Ok(())
+            },
+        )?;
+        components.sort_unstable_by_key(|(depth, _)| *depth);
+        Ok(components.into_iter().map(|(_, component)| component).collect())
     }
 
     /// A destination is usable only when its complete ancestry is live and rooted.
@@ -597,24 +459,59 @@ impl Database {
         Ok(directory_relative_path(&self.connection, directory)?.is_some())
     }
 
-    /// Whether a placement still addresses these bytes through live
-    /// directories. A move, rename, or deletion that landed mid-transfer
-    /// makes the finished bytes belong to a stale path.
-    pub fn book_placement_expects_hash(&self, placement: &BookPlacement, book_id: &BookId) -> Result<bool, DatabaseError> {
-        let Some((stored_hash, dir_id, file_name)) = book_at_path(&self.connection, placement.rel_path.as_str())? else {
-            return Ok(false);
-        };
-        if stored_hash != placement.book_id || stored_hash != *book_id {
-            return Ok(false);
-        }
-        self.connection.placement_expects_hash(&dir_id.to_string(), book_id, &file_name, |row| row.get(0)).map_err(DatabaseError::operation)
-    }
-
     /// The live folder in `parent_id` that a folder named `name` would
     /// collide with, if any.
     pub fn child_directory(&self, parent_id: &DirId, name: &str) -> Result<Option<DirId>, DatabaseError> {
         let child = first_column::<String>(|read| self.connection.placements_child_directory(&parent_id.to_string(), name, read))?;
         child.as_deref().map(parse_dir_id).transpose()
+    }
+
+    /// Reuse or create a selected tree in one transaction, projecting once.
+    /// Invalid child names fail individually; database errors roll back the batch.
+    pub fn import_directories(&self, parent: DirId, name: Option<String>, mut paths: Vec<Vec<String>>) -> Result<(HashMap<Vec<String>, DirId>, Vec<(Vec<String>, DatabaseError)>), DatabaseError> {
+        paths.sort_unstable();
+        paths.dedup();
+        self.write(|tx| {
+            directory_relative_path(tx, &parent)?.ok_or_else(|| DatabaseError::from("import destination no longer exists"))?;
+            let create = |parent: DirId, name: &str| -> Result<DirId, DatabaseError> {
+                if let Some(id) = first_column::<String>(|read| tx.placements_child_directory(&parent.to_string(), name, read))? {
+                    return parse_dir_id(&id);
+                }
+                let id = DirId::new_v4();
+                record_directory(tx, &id, &parent, name)?;
+                // Expose earlier parents to subsequent lookups and cycle checks.
+                stage_directory(tx, &id, &parent, name, false)?;
+                Ok(id)
+            };
+            let validate = |name: &str| -> Result<String, DatabaseError> {
+                let name = library_model::filenames::validate_component(name.trim())?;
+                validate_library_directory_name(&name)?;
+                Ok(name)
+            };
+            let root = match name {
+                Some(name) => create(parent, &validate(&name)?)?,
+                None => parent,
+            };
+            let mut directories = HashMap::from([(Vec::new(), root)]);
+            let mut failures = Vec::new();
+            for path in paths {
+                let Some((name, parent_path)) = path.split_last() else { continue };
+                let Some(parent) = directories.get(parent_path).copied() else {
+                    failures.push((path, DatabaseError::from("parent folder could not be imported")));
+                    continue;
+                };
+                let name = match validate(name) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        failures.push((path, error));
+                        continue;
+                    }
+                };
+                directories.insert(path, create(parent, &name)?);
+            }
+            tx.project()?;
+            Ok((directories, failures))
+        })
     }
 
     /// Whether the folder already holds a live book under this file name,
@@ -634,16 +531,16 @@ impl Database {
     pub fn create_directory_with_id(&self, dir_id: &DirId, parent_id: &DirId, name: &FileName) -> Result<Dir, DatabaseError> {
         validate_library_directory_name(name)?;
         self.write(|transaction| {
-            if *dir_id == sync_common::ROOT_DIR_ID {
-                return Err(DatabaseError::message("the library root cannot be created"));
+            if *dir_id == library_model::ROOT_DIR_ID {
+                return Err(DatabaseError::from("the library root cannot be created"));
             }
             let state = canonical_directory(transaction, dir_id)?;
             if state.name.as_ref().is_some_and(|existing| existing != name) || state.parent.is_some_and(|existing| existing != *parent_id) || state.lifecycle.is_some_and(|existing| existing != DirectoryLifecycleState::Present) {
-                return Err(DatabaseError::message("import directory was changed or deleted"));
+                return Err(DatabaseError::from("import directory was changed or deleted"));
             }
             if state.name.is_none() || state.parent.is_none() || state.lifecycle.is_none() {
                 if !directory_exists_in(transaction, &parent_id.to_string())? {
-                    return Err(DatabaseError::message(format!("parent directory does not exist: {parent_id}")));
+                    return Err(DatabaseError::from(format!("parent directory does not exist: {parent_id}")));
                 }
                 let missing = [
                     state.name.is_none().then(|| LibraryStateEntry::DirectoryName { dir_id: *dir_id, name: name.clone() }),
@@ -654,8 +551,8 @@ impl Database {
                     record_local(transaction, body)?;
                 }
             }
-            project_dirty(transaction)?;
-            directory_relative_path(transaction, dir_id)?.ok_or_else(|| DatabaseError::message("created directory has no path"))?;
+            transaction.project()?;
+            directory_relative_path(transaction, dir_id)?.ok_or_else(|| DatabaseError::from("created directory has no path"))?;
             let projected_name = transaction.directory_projected_name(&(dir_id.to_string()), |row| row.get::<_, String>(0))?;
             Ok(Dir::new(*dir_id, projected_name, 0, 0))
         })
@@ -665,9 +562,9 @@ impl Database {
     pub fn directory_creation_path(&self, parent_id: &DirId, name: &str) -> Result<(String, String), DatabaseError> {
         validate_library_directory_name(name)?;
         if !directory_exists_in(&self.connection, &parent_id.to_string())? {
-            return Err(DatabaseError::message("parent directory does not exist"));
+            return Err(DatabaseError::from("parent directory does not exist"));
         }
-        let parent = directory_relative_path(&self.connection, parent_id)?.ok_or_else(|| DatabaseError::message("parent directory has no path"))?;
+        let parent = directory_relative_path(&self.connection, parent_id)?.ok_or_else(|| DatabaseError::from("parent directory has no path"))?;
         let chosen = choose_move_folder_name(&self.connection, &parent_id.to_string(), "", name)?;
         let path = if parent.is_empty() { chosen.clone() } else { format!("{parent}/{chosen}") };
         Ok((chosen, path))
@@ -676,7 +573,7 @@ impl Database {
     /// Register a folder already created on disk, including its projection.
     /// A crash before this commit is recovered by filesystem discovery.
     pub fn register_created_directory(&self, id: &DirId, parent_id: &DirId, name: &str, path: &str) -> Result<Dir, DatabaseError> {
-        self.register_created_directories(&[CreatedDirectory { id: *id, parent_id: *parent_id, name: name.to_owned(), relative_path: path.to_owned() }])?.pop().ok_or_else(|| DatabaseError::message("created directory was not registered"))
+        self.register_created_directories(&[CreatedDirectory { id: *id, parent_id: *parent_id, name: name.to_owned(), relative_path: path.to_owned() }])?.pop().ok_or_else(|| DatabaseError::from("created directory was not registered"))
     }
 
     /// Register an already-durable tree, parents before children, in one commit.
@@ -698,13 +595,13 @@ impl Database {
         let Some(path) = directory_relative_path(&self.connection, id)? else { return Ok(None) };
         let row = self.connection.query_row("SELECT parent_id,name FROM dir WHERE id=?1 AND deleted_at IS NULL", [id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()?;
         row.map(|(parent, label)| {
-            Ok(LibraryFolderDestination { id: *id, parent_id: if *id == sync_common::ROOT_DIR_ID { None } else { Some(parse_dir_id(&parent)?) }, label, path: if path.is_empty() { "Library".into() } else { format!("Library/{path}") } })
+            Ok(LibraryFolderDestination { id: *id, parent_id: if *id == library_model::ROOT_DIR_ID { None } else { Some(parse_dir_id(&parent)?) }, label, path: if path.is_empty() { "Library".into() } else { format!("Library/{path}") } })
         })
         .transpose()
     }
 
     pub fn folder_destinations(&self) -> Result<Vec<LibraryFolderDestination>, DatabaseError> {
-        let root = sync_common::ROOT_DIR_ID;
+        let root = library_model::ROOT_DIR_ID;
         let root_id = root.to_string();
         let mut destinations = vec![LibraryFolderDestination { id: root, parent_id: None, label: "Library".to_owned(), path: "Library".to_owned() }];
         try_for_each_row(
@@ -717,7 +614,7 @@ impl Database {
                 Ok(())
             },
         )?;
-        destinations[1..].sort_by(|left, right| library_replica::portable_name_key(&left.path).cmp(&library_replica::portable_name_key(&right.path)).then_with(|| left.id.cmp(&right.id)));
+        destinations[1..].sort_by(|left, right| portable_name_key(&left.path).cmp(&portable_name_key(&right.path)).then_with(|| left.id.cmp(&right.id)));
         Ok(destinations)
     }
 
@@ -740,7 +637,7 @@ impl Database {
     /// placement is reused where it still exists, so the book returns under
     /// the file name it had rather than a fresh unique one.
     pub fn restore_book_placement(&self, book_id: &BookId, directory_id: &DirId) -> Result<(), DatabaseError> {
-        self.write(|transaction| restore_book_placement_in(transaction, book_id, directory_id, false))
+        self.write(|transaction| restore_book_placement_in(transaction, book_id, directory_id))
     }
 
     /// Copies from an explicit folder, or any live placement for a flat listing.
@@ -787,7 +684,7 @@ impl Database {
         self.write(|transaction| {
             let live: bool = transaction.directory_live_book_exists(&(&book_id), |row| row.get(0))?;
             if !live {
-                return Err(DatabaseError::message("book does not exist or is already in Trash"));
+                return Err(DatabaseError::from("book does not exist or is already in Trash"));
             }
             record_book_lifecycle(transaction, book_id, library_replica::BookLifecycleState::Deleted { origin_folder_id: None })?;
             Ok(())
@@ -800,7 +697,7 @@ impl Database {
             .restore_book_plan(book_id)?
             .into_iter()
             .map(|candidate| {
-                let target = candidate.ancestry.iter().find(|ancestor| ancestor.live).map(|ancestor| ancestor.id).unwrap_or(sync_common::ROOT_DIR_ID);
+                let target = candidate.ancestry.iter().find(|ancestor| ancestor.live).map(|ancestor| ancestor.id).unwrap_or(library_model::ROOT_DIR_ID);
                 (candidate.original, target)
             })
             .collect::<Vec<_>>();
@@ -809,11 +706,11 @@ impl Database {
 
     pub(crate) fn restore_book_plan(&self, book_id: &BookId) -> Result<Vec<RestorePlacement>, DatabaseError> {
         if !book_is_trashed(&self.connection, book_id)? {
-            return Err(DatabaseError::message("book is not in Trash"));
+            return Err(DatabaseError::from("book is not in Trash"));
         }
         let recoverable = restore_placement_candidates(&self.connection, book_id)?;
         if recoverable.is_empty() {
-            return Err(DatabaseError::message("book has no recoverable placement"));
+            return Err(DatabaseError::from("book has no recoverable placement"));
         }
         let mut plan = Vec::with_capacity(recoverable.len());
         for (original, name) in recoverable {
@@ -821,7 +718,7 @@ impl Database {
             let original = parse_dir_id(&original)?;
             let mut target = original;
             let mut visited = HashSet::new();
-            while target != sync_common::ROOT_DIR_ID {
+            while target != library_model::ROOT_DIR_ID {
                 if !visited.insert(target) {
                     break;
                 }
@@ -840,15 +737,15 @@ impl Database {
     pub(crate) fn restore_book_commit(&self, book_id: &BookId, choices: &[(DirId, DirId)]) -> Result<(), DatabaseError> {
         self.write(|transaction| {
             if !book_is_trashed(transaction, book_id)? {
-                return Err(DatabaseError::message("book is not in Trash"));
+                return Err(DatabaseError::from("book is not in Trash"));
             }
             let recoverable: HashMap<DirId, String> = restore_placement_candidates(transaction, book_id)?.into_iter().map(|(original, name)| parse_dir_id(&original).map(|original| (original, name))).collect::<Result<_, _>>()?;
             if recoverable.is_empty() {
-                return Err(DatabaseError::message("book has no recoverable placement"));
+                return Err(DatabaseError::from("book has no recoverable placement"));
             }
             let mut originals = HashSet::new();
             if choices.len() != recoverable.len() || choices.iter().any(|(original, _)| !recoverable.contains_key(original) || !originals.insert(*original)) {
-                return Err(DatabaseError::message("restore targets do not cover the recoverable placements"));
+                return Err(DatabaseError::from("restore targets do not cover the recoverable placements"));
             }
             // Choosing another folder is an explicit move, not a side effect of
             // trashing. Retain originals that are also selected destinations.
@@ -859,23 +756,23 @@ impl Database {
                 }
             }
             record_book_lifecycle(transaction, book_id, library_replica::BookLifecycleState::Present)?;
-            project_dirty(transaction)?;
+            transaction.project()?;
             for (original, target) in choices {
-                if *target != sync_common::ROOT_DIR_ID
+                if *target != library_model::ROOT_DIR_ID
                     && !{
                         let directory: Option<(String, bool)> = query_last(|read| transaction.restore_book_record_with_parent_select_4(&target.to_string(), read), |row| Ok((row.get(0)?, row.get(1)?)))?;
                         directory.is_some_and(|(_, live)| live)
                     }
                 {
-                    return Err(DatabaseError::message("restore target changed; retry the restore"));
+                    return Err(DatabaseError::from("restore target changed; retry the restore"));
                 }
                 let name = &recoverable[original];
                 let existing = live_file_name(transaction, target, book_id)?;
                 if existing.is_none() {
                     let occupied = occupied_file_names_in(transaction, &target.to_string())?;
-                    let chosen = library_replica::unique_file_name(name, occupied.iter().map(String::as_str));
+                    let chosen = unique_file_name(name, occupied.iter().map(String::as_str));
                     place_book(transaction, target, book_id, &chosen)?;
-                    project_dirty(transaction)?;
+                    transaction.project()?;
                 }
             }
             Ok(())
@@ -896,15 +793,15 @@ impl Database {
         self.write(|transaction| {
             let state = canonical_directory(transaction, directory_id)?;
             if state.lifecycle != Some(DirectoryLifecycleState::Deleted) {
-                return Err(DatabaseError::message("folder is not in Trash"));
+                return Err(DatabaseError::from("folder is not in Trash"));
             }
             let (Some(stored_parent), Some(name)) = (state.parent, state.name) else {
-                return Err(DatabaseError::message("folder state is incomplete; retry after sync"));
+                return Err(DatabaseError::from("folder state is incomplete; retry after sync"));
             };
             let requested_parent = requested_parent.copied().unwrap_or(stored_parent);
-            let parent = if directory_exists_in(transaction, &requested_parent.to_string())? { requested_parent } else { sync_common::ROOT_DIR_ID };
+            let parent = if directory_exists_in(transaction, &requested_parent.to_string())? { requested_parent } else { library_model::ROOT_DIR_ID };
             let occupied = query_rows(|read| transaction.placements_sibling_folder_names(&parent.to_string(), &directory_id.to_string(), read), |row| row.get::<_, String>(0))?;
-            let chosen = library_replica::unique_folder_name(&name, occupied.iter().map(String::as_str));
+            let chosen = unique_folder_name(&name, occupied.iter().map(String::as_str));
             upsert_dir(transaction, directory_id, &parent, &chosen)?;
             let placements = query_rows(|callback| transaction.directory_placements_trashed_from(&(directory_id.to_string()), callback), |row| Ok((row.get::<_, String>(0)?, row.get::<_, BookId>(1)?)))?;
             for (directory, hash) in placements {
@@ -915,14 +812,8 @@ impl Database {
                 record_book_lifecycle(transaction, hash, library_replica::BookLifecycleState::Present)?;
             }
             // Restore the complete tree and book projections in the database.
-            project_dirty(transaction)?;
-            for hash in books {
-                let paths = query_rows(|callback| transaction.directory_unobserved_placements(&(&hash), callback), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-                for (dir, _) in paths {
-                    queue_materialization(transaction, &hash, &parse_dir_id(&dir)?)?;
-                }
-            }
-            directory_relative_path(transaction, directory_id)?.ok_or_else(|| DatabaseError::message("restored directory has no path"))?;
+            transaction.project()?;
+            directory_relative_path(transaction, directory_id)?.ok_or_else(|| DatabaseError::from("restored directory has no path"))?;
             let projected_name = transaction.directory_projected_name(&(directory_id.to_string()), |row| row.get::<_, String>(0))?;
             Ok(projected_name)
         })
@@ -933,13 +824,13 @@ impl Database {
     pub fn purge_directory(&self, directory_id: &DirId) -> Result<(), DatabaseError> {
         self.write(|transaction| {
             if canonical_directory(transaction, directory_id)?.lifecycle != Some(DirectoryLifecycleState::Deleted) {
-                return Err(DatabaseError::message("folder is not in Trash"));
+                return Err(DatabaseError::from("folder is not in Trash"));
             }
             // Hidden descendants are detached in the display tree, so the walk
             // follows retained original parents through suppressed folders.
             let directories = trashed_subtree(transaction, vec![directory_id.to_string()])?;
             if directories.is_empty() {
-                return Err(DatabaseError::message("folder is not in Trash"));
+                return Err(DatabaseError::from("folder is not in Trash"));
             }
             for id in directories {
                 record_local(transaction, LibraryStateEntry::DirectoryLifecycle { dir_id: parse_dir_id(&id)?, value: DirectoryLifecycleState::Purged })?;
@@ -951,7 +842,7 @@ impl Database {
     /// Permanently purges every current Trash entry in one transaction.
     /// Folder purging deliberately does not imply book purging, so both
     /// collections are processed explicitly.
-    pub fn empty_trash(&self) -> Result<(), DatabaseError> {
+    pub fn empty_trash(&self) -> Result<Vec<BookId>, DatabaseError> {
         self.write(|transaction| {
             let roots = query_rows(|read| transaction.empty_trash_roots(read), |row| row.get::<_, String>(0))?;
             let directories = trashed_subtree(transaction, roots)?;
@@ -959,57 +850,43 @@ impl Database {
                 record_local(transaction, LibraryStateEntry::DirectoryLifecycle { dir_id: parse_dir_id(&id)?, value: DirectoryLifecycleState::Purged })?;
             }
             let books = query_rows(|read| transaction.empty_trash_records_select(read), |row| row.get::<_, BookId>(0))?;
-            for hash in books {
-                purge_book_in(transaction, &hash)?;
+            for hash in &books {
+                purge_book_in(transaction, hash)?;
             }
-            Ok(())
+            Ok(books)
         })
     }
 }
 
-pub(crate) fn restore_book_placement_in(transaction: &Transaction<'_>, book_id: &BookId, directory_id: &DirId, materialize_retained: bool) -> Result<(), DatabaseError> {
+pub(crate) fn restore_book_placement_in(transaction: &WriteTransaction<'_>, book_id: &BookId, directory_id: &DirId) -> Result<(), DatabaseError> {
     if !directory_exists_in(transaction, &directory_id.to_string())? {
-        return Err(DatabaseError::message("folder does not exist or is in Trash"));
+        return Err(DatabaseError::from("folder does not exist or is in Trash"));
     }
     let previous = first_column::<Option<String>>(|read| transaction.restore_book_placement_record_select(&directory_id.to_string(), book_id, read))?.flatten();
     let title = first_column::<Option<String>>(|read| transaction.restore_book_placement_record_select_2(book_id, read))?.flatten();
-    let adding = previous.is_none();
-    let requested = previous.or(title).ok_or_else(|| DatabaseError::message("book does not exist"))?;
+    let requested = previous.or(title).ok_or_else(|| DatabaseError::from("book does not exist"))?;
     let occupied = query_rows(|read| transaction.restore_book_placement_record_select_3(&directory_id.to_string(), book_id, read), |row| row.get::<_, String>(0))?;
-    let chosen = library_replica::unique_file_name(&requested, occupied.iter().map(String::as_str));
+    let chosen = unique_file_name(&requested, occupied.iter().map(String::as_str));
     record_book_lifecycle(transaction, book_id, library_replica::BookLifecycleState::Present)?;
-    project_dirty(transaction)?;
+    transaction.project()?;
     place_book(transaction, directory_id, book_id, &chosen)?;
-    project_dirty(transaction)?;
-    #[cfg(target_arch = "wasm32")]
-    let _ = materialize_retained;
-    #[cfg(not(target_arch = "wasm32"))]
-    if adding || materialize_retained {
-        queue_materialization(transaction, book_id, directory_id)?;
-    }
-    if adding {
-        {
-            let transaction: &rusqlite::Transaction<'_> = transaction;
-            let hash: &BookId = book_id;
-            transaction.shared_request_book_download(hash, TransferOrigin::UserInitiated.storage(), unix_millis()?)?;
-        };
-    }
+    transaction.project()?;
     Ok(())
 }
 
-pub(crate) fn move_directory_in(transaction: &Transaction<'_>, directory_id: &DirId, requested_parent: Option<&DirId>, requested_name: Option<&str>) -> Result<String, DatabaseError> {
+pub(crate) fn move_directory_in(transaction: &WriteTransaction<'_>, directory_id: &DirId, requested_parent: Option<&DirId>, requested_name: Option<&str>) -> Result<String, DatabaseError> {
     if let Some(name) = requested_name {
         validate_library_directory_name(name)?;
     }
-    if *directory_id == sync_common::ROOT_DIR_ID {
-        return Err(DatabaseError::message("the library root cannot be renamed or moved"));
+    if *directory_id == library_model::ROOT_DIR_ID {
+        return Err(DatabaseError::from("the library root cannot be renamed or moved"));
     }
     let existing: Option<(String, String)> = query_last(|read| transaction.live_directory_location(&directory_id.to_string(), read), |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let (current_parent, current_name) = existing.ok_or_else(|| DatabaseError::message("folder does not exist or is in Trash"))?;
+    let (current_parent, current_name) = existing.ok_or_else(|| DatabaseError::from("folder does not exist or is in Trash"))?;
     let current_parent = parse_dir_id(&current_parent)?;
     let parent_id = requested_parent.copied().unwrap_or(current_parent);
     if !directory_exists_in(transaction, &parent_id.to_string())? {
-        return Err(DatabaseError::message("destination folder does not exist"));
+        return Err(DatabaseError::from("destination folder does not exist"));
     }
     let requested = requested_name.unwrap_or(&current_name);
     let chosen = choose_move_folder_name(transaction, &parent_id.to_string(), &directory_id.to_string(), requested)?;
@@ -1019,7 +896,7 @@ pub(crate) fn move_directory_in(transaction: &Transaction<'_>, directory_id: &Di
     if parent_changed || name_changed || parent_id != current_parent || chosen != current_name {
         let closes_cycle = is_ancestor_or_self(transaction, &directory_id.to_string(), &parent_id.to_string())?;
         if closes_cycle {
-            return Err(DatabaseError::message("directory move would create a cycle"));
+            return Err(DatabaseError::from("directory move would create a cycle"));
         }
         // A rename must not adopt a repaired parent; a move must not adopt
         // a numbered display name unless it needs a new name at its destination.
@@ -1029,31 +906,30 @@ pub(crate) fn move_directory_in(transaction: &Transaction<'_>, directory_id: &Di
         if name_changed {
             record_local(transaction, LibraryStateEntry::DirectoryName { dir_id: *directory_id, name: chosen.clone() })?;
         }
-        queue_directory_work(transaction, directory_id)?;
     }
-    project_dirty(transaction)?;
+    transaction.project()?;
     // Moving can remove a collision suffix while retaining the name intent.
     let projected_name = transaction.directory_projected_name(&(directory_id.to_string()), |row| row.get::<_, String>(0))?;
     Ok(projected_name)
 }
 
-pub(crate) fn copy_directory_in(transaction: &Transaction<'_>, directory_id: &DirId, destination_parent_id: &DirId, next_id: &mut impl FnMut() -> DirId) -> Result<DirId, DatabaseError> {
-    if *directory_id == sync_common::ROOT_DIR_ID {
-        return Err(DatabaseError::message("the library root cannot be copied"));
+pub(crate) fn copy_directory_in(transaction: &WriteTransaction<'_>, directory_id: &DirId, destination_parent_id: &DirId, next_id: &mut impl FnMut() -> DirId) -> Result<DirId, DatabaseError> {
+    if *directory_id == library_model::ROOT_DIR_ID {
+        return Err(DatabaseError::from("the library root cannot be copied"));
     }
     let name = first_column::<Option<String>>(|read| transaction.copy_directory_record_select(&directory_id.to_string(), read))?.flatten();
-    let name = name.ok_or_else(|| DatabaseError::message("folder does not exist or is in Trash"))?;
+    let name = name.ok_or_else(|| DatabaseError::from("folder does not exist or is in Trash"))?;
     if !directory_exists_in(transaction, &destination_parent_id.to_string())? {
-        return Err(DatabaseError::message("destination folder does not exist"));
+        return Err(DatabaseError::from("destination folder does not exist"));
     }
     // The subtree is read as the copy is written, so a destination inside
     // it would be copying a folder into itself; the same query that
     // rejects a cycle-forming move answers this.
     if is_ancestor_or_self(transaction, &directory_id.to_string(), &destination_parent_id.to_string())? {
-        return Err(DatabaseError::message("a folder cannot be copied into itself"));
+        return Err(DatabaseError::from("a folder cannot be copied into itself"));
     }
     let occupied = query_rows(|read| transaction.copy_directory_record_select_2(&destination_parent_id.to_string(), read), |row| row.get::<_, String>(0))?;
-    let chosen = library_replica::unique_folder_name(&name, occupied.iter().map(String::as_str));
+    let chosen = unique_folder_name(&name, occupied.iter().map(String::as_str));
 
     let copy_id = next_id();
     let mut pending = vec![(*directory_id, copy_id, chosen, *destination_parent_id)];
@@ -1067,7 +943,6 @@ pub(crate) fn copy_directory_in(transaction: &Transaction<'_>, directory_id: &Di
         // Placements reference their directory immediately, before the batched
         // canonical projection. The copy's fresh IDs and names are already checked.
         stage_directory(transaction, &copy_id, &copy_parent, &copy_name, false)?;
-        queue_directory_work(transaction, &copy_id)?;
         let placements = query_rows(|read| transaction.copy_directory_record_select_3(&source_id.to_string(), read), |row| Ok((row.get::<_, BookId>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)))?;
         for (hash, file_name, downloaded) in placements {
             // Names are already unique within the source folder and the
@@ -1080,7 +955,7 @@ pub(crate) fn copy_directory_in(transaction: &Transaction<'_>, directory_id: &Di
             pending.push((parse_dir_id(&child_id)?, next_id(), child_name, copy_id));
         }
     }
-    project_dirty(transaction)?;
+    transaction.project()?;
     for (source, destination, hash, downloaded) in copied_books {
         #[cfg(target_arch = "wasm32")]
         if downloaded {
@@ -1089,15 +964,13 @@ pub(crate) fn copy_directory_in(transaction: &Transaction<'_>, directory_id: &Di
         #[cfg(not(target_arch = "wasm32"))]
         let _ = downloaded;
         copy_book_baseline(transaction, &source, &destination, &hash)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        queue_materialization(transaction, &hash, &destination)?;
     }
     Ok(copy_id)
 }
 
-pub(crate) fn copy_book_to_directory_in(transaction: &Transaction<'_>, book_id: &BookId, source_id: Option<&DirId>, destination_id: &DirId) -> Result<bool, DatabaseError> {
+pub(crate) fn copy_book_to_directory_in(transaction: &WriteTransaction<'_>, book_id: &BookId, source_id: Option<&DirId>, destination_id: &DirId) -> Result<bool, DatabaseError> {
     if !directory_exists_in(transaction, &destination_id.to_string())? {
-        return Err(DatabaseError::message("destination folder does not exist"));
+        return Err(DatabaseError::from("destination folder does not exist"));
     }
     if live_file_name(transaction, destination_id, book_id)?.is_some() {
         return Ok(false);
@@ -1106,28 +979,21 @@ pub(crate) fn copy_book_to_directory_in(transaction: &Transaction<'_>, book_id: 
         Some(source) => *source,
         None => {
             let source = first_column::<String>(|read| transaction.placements_copy_source(book_id, read))?;
-            parse_dir_id(source.as_deref().ok_or_else(|| DatabaseError::message("book has no live folder placement"))?)?
+            parse_dir_id(source.as_deref().ok_or_else(|| DatabaseError::from("book has no live folder placement"))?)?
         }
     };
     transfer_book_placement_in(transaction, book_id, &source_id, destination_id, false)?;
     Ok(true)
 }
 
-pub(crate) fn transfer_book_placement_in(transaction: &Transaction<'_>, book_id: &BookId, source_id: &DirId, destination_id: &DirId, remove_source: bool) -> Result<String, DatabaseError> {
+pub(crate) fn transfer_book_placement_in(transaction: &WriteTransaction<'_>, book_id: &BookId, source_id: &DirId, destination_id: &DirId, remove_source: bool) -> Result<String, DatabaseError> {
     if source_id == destination_id {
-        return Err(DatabaseError::message("source and destination folders are the same"));
+        return Err(DatabaseError::from("source and destination folders are the same"));
     }
-    // Native stores must materialize the requested filesystem placement;
-    // a hash-addressed browser store has no separate physical placement.
-    #[cfg(not(target_arch = "wasm32"))]
-    let old_path = {
-        let name = live_file_name(transaction, source_id, book_id)?.ok_or_else(|| DatabaseError::message("book is not present in the source folder"))?;
-        placement_path(transaction, source_id, &name)?
-    };
     let source: Option<(String, bool)> = query_last(|read| transaction.transfer_book_placement_record_select(&source_id.to_string(), book_id, read), |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let (source_name, downloaded): (String, bool) = source.ok_or_else(|| DatabaseError::message("book is not present in the source folder"))?;
+    let (source_name, downloaded): (String, bool) = source.ok_or_else(|| DatabaseError::from("book is not present in the source folder"))?;
     if !directory_exists_in(transaction, &destination_id.to_string())? {
-        return Err(DatabaseError::message("destination folder does not exist"));
+        return Err(DatabaseError::from("destination folder does not exist"));
     }
     let existing = live_file_name(transaction, destination_id, book_id)?;
     let destination_name = if let Some(existing) = existing {
@@ -1140,9 +1006,9 @@ pub(crate) fn transfer_book_placement_in(transaction: &Transaction<'_>, book_id:
             {
                 let mut chosen = None;
                 for number in 1..=8 {
-                    let candidate = if number == 1 { requested.to_owned() } else { library_replica::numbered_file_name(requested, number) };
+                    let candidate = if number == 1 { requested.to_owned() } else { library_model::numbered_file_name(requested, number) };
                     let mut occupied = false;
-                    connection.placements_file_name_occupied(destination, &library_replica::portable_name_key(&candidate), |row| {
+                    connection.placements_file_name_occupied(destination, &portable_name_key(&candidate), |row| {
                         occupied = row.get(0)?;
                         Ok(())
                     })?;
@@ -1155,13 +1021,13 @@ pub(crate) fn transfer_book_placement_in(transaction: &Transaction<'_>, book_id:
                     Some(name) => name,
                     None => {
                         let names = occupied_file_names_in(connection, destination)?;
-                        library_replica::unique_file_name(requested, names.iter().map(String::as_str))
+                        unique_file_name(requested, names.iter().map(String::as_str))
                     }
                 }
             }
         };
         place_book(transaction, destination_id, book_id, &chosen)?;
-        project_dirty(transaction)?;
+        transaction.project()?;
         #[cfg(target_arch = "wasm32")]
         if downloaded {
             transaction.shared_set_book_hash_downloaded(&book_id, 1)?;
@@ -1171,24 +1037,15 @@ pub(crate) fn transfer_book_placement_in(transaction: &Transaction<'_>, book_id:
         copy_book_baseline(transaction, source_id, destination_id, book_id)?;
         chosen
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // Publish the destination before retiring the source. Only this
-        // book's paths need work; no whole-library projection is needed.
-        queue_materialization(transaction, book_id, destination_id)?;
-        if remove_source && source_id != destination_id {
-            queue_file_removal(transaction, book_id, &old_path)?;
-        }
-    }
     if remove_source {
         remove_placement(transaction, source_id, book_id, None)?;
     }
     Ok(destination_name)
 }
 
-pub(crate) fn purge_book_in(transaction: &rusqlite::Transaction<'_>, book_id: &BookId) -> Result<(), DatabaseError> {
+pub(crate) fn purge_book_in(transaction: &WriteTransaction<'_>, book_id: &BookId) -> Result<(), DatabaseError> {
     let book_row_id = first_column::<Option<i64>>(|read| transaction.purge_book_record_select(book_id, read))?.flatten();
-    let book_row_id = book_row_id.ok_or_else(|| DatabaseError::message("book is not in Trash"))?;
+    let book_row_id = book_row_id.ok_or_else(|| DatabaseError::from("book is not in Trash"))?;
 
     // Publish placement tombstones before removing their disposable local
     // rows. Other replicas use these before the Purged lifecycle arrives.
@@ -1306,7 +1163,7 @@ fn scan_inventory_update(connection: &Connection, snapshot: &ScanSnapshot) -> Re
         }
     }
     let ids = changed_directories.iter().map(ToString::to_string).collect::<Vec<_>>();
-    let ids_json = serde_json::to_string(&ids).map_err(DatabaseError::operation)?;
+    let ids_json = serde_json::to_string(&ids)?;
     let changed = connection
         .prepare_cached(
             "SELECT content_hash FROM local_scan_changed_book INDEXED BY idx_local_scan_changed_revision WHERE revision>?1
@@ -1354,18 +1211,17 @@ impl ScanInventoryUpdate {
 #[cfg(feature = "scanner")]
 fn scan_pending_paths(connection: &Connection, folders: &mut FolderPaths<'_>) -> Result<Vec<String>, DatabaseError> {
     let mut excluded_paths = Vec::new();
-    let pending = serde_json::to_string(&pending_work_directories(connection)?).map_err(DatabaseError::operation)?;
+    let pending = serde_json::to_string(&pending_work_directories(connection)?)?;
     let pending_directories = query_rows(|read| connection.scanner_pending_directories(&pending, read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
     for (id, remembered) in pending_directories {
         let live = folders.folder(&id)?;
         excluded_paths.extend(live.into_iter().chain(remembered.as_deref()).map(|path| path.trim_matches('/').to_owned()));
     }
-    let mut pending_file_paths = query_rows(|read| connection.scanner_pending_files(read), |row| row.get::<_, String>(0))?;
-    let pending_placements = query_rows(|read| connection.scanner_pending_placements(read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-    for (dir_id, file_name) in pending_placements {
-        pending_file_paths.extend(folders.placement(&dir_id, &file_name)?.map(|path| path.to_string()));
+    for operation in crate::native::file_work(connection)? {
+        if let Some(snapshot) = crate::native::file_work_snapshot(connection, operation)? {
+            excluded_paths.extend(snapshot.book_paths.into_iter().chain([snapshot.resolved_path]).map(|path| path.as_str().trim_matches('/').to_owned()));
+        }
     }
-    excluded_paths.extend(pending_file_paths.into_iter().map(|path| path.trim_matches('/').to_owned()));
     Ok(excluded_paths)
 }
 
@@ -1374,15 +1230,7 @@ fn scan_directories(connection: &Connection, folders: &mut FolderPaths<'_>) -> R
     let directories = query_rows(|read| connection.scanner_known_directories(read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, bool>(3)?)))?;
     let directories = directories
         .into_iter()
-        .map(|(id, parent_id, name, live)| {
-            Ok(ScanKnownDirectory {
-                path: if live { folders.folder(&id)?.map(str::to_owned) } else { None },
-                id: DirId::parse_str(&id).map_err(DatabaseError::operation)?,
-                parent_id: DirId::parse_str(&parent_id).map_err(DatabaseError::operation)?,
-                name,
-                deleted: !live,
-            })
-        })
+        .map(|(id, parent_id, name, live)| Ok(ScanKnownDirectory { path: if live { folders.folder(&id)?.map(str::to_owned) } else { None }, id: DirId::parse_str(&id)?, parent_id: DirId::parse_str(&parent_id)?, name, deleted: !live }))
         .collect::<Result<Vec<_>, DatabaseError>>()?;
     Ok(directories)
 }
@@ -1453,21 +1301,15 @@ pub struct ScanKnownBook {
 
 #[derive(Clone, Debug, Default)]
 pub struct FilesystemScan {
-    pub directories: Vec<ScanDirectoryObservation>,
+    pub directories: Vec<CreatedDirectory>,
     pub files: Vec<ScanFileObservation>,
     pub readable: bool,
 }
 
 #[derive(Clone, Debug)]
-pub struct ScanDirectoryObservation {
-    pub id: DirId,
-    pub parent_id: DirId,
-    pub name: String,
-    pub path: String,
-}
-
-#[derive(Clone, Debug)]
 pub struct ScanFileObservation {
+    pub directory_entry: bool,
+    pub physical_size_bytes: Option<u64>,
     pub directory: DirId,
     pub name: String,
     pub path: String,
@@ -1476,30 +1318,23 @@ pub struct ScanFileObservation {
 
 #[derive(Clone, Debug, Default)]
 pub struct InspectedFilesystemScan {
-    pub books: Vec<ScannedBook>,
+    pub books: Vec<ImportCommit>,
     pub readable: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct ScannedBook {
-    pub source_identity: Option<PdfSourceIdentity>,
-    pub audiobook_content_hash: Option<ContentHash>,
-    pub byte_checksum: Option<ContentHash>,
-    pub directory: DirId,
-    pub name: String,
-    pub path: String,
-    pub fingerprint: u64,
-    pub book_id: BookId,
-    pub size_bytes: u64,
-    pub extension: String,
-    /// The book's own metadata (title, authors, TOC, ...), extracted the
-    /// same way an explicit import extracts it. The scanner omits a book
-    /// from a pass entirely rather than including one with no inspection:
-    /// a bare `content_hash`/no metadata here would be indistinguishable
-    /// from "reuse the cached inspection," which does not exist yet for a
-    /// book discovered for the first time.
-    pub inspection: InspectedBook,
-    pub inspection_version: i64,
+/// Database-prepared identities and metadata. The scanner persists proofs
+/// for these exact identities before returning the batch for admission.
+#[cfg(feature = "scanner")]
+pub struct PreparedFilesystemScan {
+    readable: bool,
+    books: Vec<(ImportCommit, BookAddition, ContentHash)>,
+}
+
+#[cfg(feature = "scanner")]
+impl PreparedFilesystemScan {
+    pub fn local_contents(&self) -> Vec<(BookId, ContentHash)> {
+        self.books.iter().map(|(import, _, proof)| (import.book_id, *proof)).collect()
+    }
 }
 
 impl Database {
@@ -1516,11 +1351,21 @@ impl Database {
     /// The scanner supplies its extractor version to select reusable PDF facts.
     #[cfg(feature = "scanner")]
     pub fn scan_snapshot(&self, pdf_inspection_version: i64) -> Result<ScanSnapshot, DatabaseError> {
-        self.with_write_transaction(|transaction| {
+        self.filesystem_snapshot(pdf_inspection_version, true)
+    }
+
+    #[cfg(feature = "scanner")]
+    pub fn import_snapshot(&self, pdf_inspection_version: i64) -> Result<ScanSnapshot, DatabaseError> {
+        self.filesystem_snapshot(pdf_inspection_version, false)
+    }
+
+    #[cfg(feature = "scanner")]
+    fn filesystem_snapshot(&self, pdf_inspection_version: i64, scanning: bool) -> Result<ScanSnapshot, DatabaseError> {
+        self.write(|transaction| {
             let connection = &*transaction;
             let work_revision = connection.scanner_file_work_revision(|row| row.get(0))?;
             let current = first_column::<i64>(|read| connection.shared_scanner_sequence(read))?.unwrap_or(0);
-            let scan_id = current.checked_add(1).ok_or_else(|| DatabaseError::message("scan sequence overflow"))?;
+            let scan_id = current.checked_add(1).ok_or_else(|| DatabaseError::from("scan sequence overflow"))?;
             connection.scanner_set_sequence(scan_id)?;
             let mut folders = FolderPaths::all(connection)?;
             let excluded_paths = scan_pending_paths(connection, &mut folders)?;
@@ -1545,7 +1390,7 @@ impl Database {
             for book in &mut books {
                 if BookFormat::from_file_name(&book.name) == Some(BookFormat::Pdf) && book.inspection_version != Some(pdf_inspection_version) && book.inspection_version.is_none_or(|version| version >= 0) {
                     if let Some(checksum) = self.local_content_hash(book.book_id, book.directory)? {
-                        book.cached_pdf = self.cached_pdf_reader(BookId::from(checksum))?.map(Arc::new);
+                        book.cached_pdf = self.cached_pdf_reader(checksum)?.map(Arc::new);
                     }
                 }
             }
@@ -1557,73 +1402,74 @@ impl Database {
             ({
                 use crate::assets::ActivitySql;
 
-                connection.activity_begin_scan()?;
+                if scanning {
+                    connection.activity_begin_scan()?;
+                }
             });
-            Ok(Commit(ScanSnapshot { work_revision, scan_id, excluded_paths, directories, books, placements, tombstoned_files }))
+            Ok(ScanSnapshot { work_revision, scan_id, excluded_paths, directories, books, placements, tombstoned_files })
         })
     }
 
-    /// Publish inspected books incrementally. Only the final, readable batch
-    /// may reconcile missing files. Concurrent edits exclude affected paths and
-    /// request one follow-up scan; unrelated observations still commit.
+    /// Resolve a complete inspection batch in one database request. Preparing
+    /// once keeps durable checksum proofs and admitted book identities aligned.
     #[cfg(feature = "scanner")]
-    pub fn apply_filesystem_scan_batch(
-        &self, snapshot: &mut ScanSnapshot, discovery: &FilesystemScan, inspected: InspectedFilesystemScan, complete: bool, matcher: Option<crate::ContributorNameMatcher>,
-    ) -> Result<ScanApplyResult, DatabaseError> {
-        let _call = ProfileSpan::new("scan_database_apply", "batch");
-        // Normalize metadata and serialize inspection data before acquiring
-        // the writer. Check concurrent edits under the writer so affected
-        // paths can wait for a follow-up without interrupting this pass.
-        let readable = discovery.readable && inspected.readable;
-        let reconcile_missing = complete && readable;
+    pub fn prepare_filesystem_scan_batch(&self, known: &[ScanKnownBook], inspected: InspectedFilesystemScan) -> Result<PreparedFilesystemScan, DatabaseError> {
         let preparation = ProfileSpan::new("database_batch_preparation", "batch");
         let prepared_books = inspected
             .books
             .into_iter()
-            .map(|book| {
-                let format = BookFormat::from_file_name(&format!("book.{}", book.extension)).ok_or_else(|| DatabaseError::message(format!("unsupported scanned extension: {}", book.extension)))?;
-                let metadata = ProfileSpan::new("metadata_normalization", &book.name);
-                let prepared = crate::import::prepare_inspection(book.inspection, &book.book_id, format)?;
-                drop(metadata);
-                let checksum = book.byte_checksum.or_else(|| if book.audiobook_content_hash.is_none() { book.book_id.content_hash() } else { None });
-                let identity_profile = ProfileSpan::new("database_identity_lookup", &book.name);
-                let identity = if let Some(content_hash) = book.audiobook_content_hash {
-                    let unchanged = snapshot.books.iter().find(|known| known.directory == book.directory && known.name == book.name && known.fingerprint == book.fingerprint).map(|known| known.book_id);
-                    let known = match checksum {
-                        Some(checksum) => self.book_for_local_content(checksum)?.or(unchanged),
-                        None => unchanged,
-                    };
-                    self.resolve_audiobook_content(content_hash, known)?
-                } else {
-                    self.resolve_scanned_content(checksum.ok_or_else(|| DatabaseError::message("scanned bytes require a content checksum"))?, book.source_identity)?
-                };
+            .map(|mut import| {
+                if !import.published.published || import.published.fingerprint.is_none() {
+                    return Err(DatabaseError::from("scanned content requires a published file revision"));
+                }
+                let identity_profile = ProfileSpan::new("database_identity_lookup", &import.published.name);
+                let unchanged = known.iter().find(|known| known.directory == import.parent_id && known.name == import.published.name && Some(known.fingerprint) == import.published.fingerprint).map(|known| known.book_id);
+                import.book_id = self.resolve_observed_content(import.byte_checksum, import.audiobook_content_hash, import.source_identity, unchanged)?;
+                let proof = import.byte_checksum.or(import.audiobook_content_hash).ok_or_else(|| DatabaseError::from("scanned content requires a checksum"))?;
                 drop(identity_profile);
-                let prepared = prepared.with_identity(identity);
-                let catalog = ProfileSpan::new("catalog_lookup", &book.name);
-                let catalog_record = crate::catalog::import_record(book.book_id, format)?;
-                drop(catalog);
-                let import = crate::import::ImportCommit {
-                    source_identity: book.source_identity,
-                    byte_checksum: checksum,
-                    audiobook_content_hash: book.audiobook_content_hash,
-                    parent_id: book.directory,
-                    file_name: book.name.clone(),
-                    format,
-                    book_id: identity,
-                    size_bytes: book.size_bytes,
-                    inspection_version: book.inspection_version,
-                    inspection: None,
-                    published: library_model::PublishedStagedBook { name: book.name, relative_path: book.path, published: true, fingerprint: Some(book.fingerprint) },
-                    request_thumbnail: true,
-                    restore_paths: Vec::new(),
-                };
-                Ok((import, prepared, catalog_record, checksum))
+                let metadata = ProfileSpan::new("metadata_normalization", &import.published.name);
+                let prepared = import.prepare_inspection()?.ok_or_else(|| DatabaseError::from("scanned content requires an inspection"))?;
+                drop(metadata);
+                Ok((import, prepared, proof))
             })
             .collect::<Result<Vec<_>, DatabaseError>>()?;
         drop(preparation);
+        Ok(PreparedFilesystemScan { readable: inspected.readable, books: prepared_books })
+    }
+
+    /// Prepare and publish inspected observations through the same admission
+    /// boundary used when checksum proofs were prepared separately.
+    #[cfg(feature = "scanner")]
+    pub fn apply_filesystem_scan_batch(
+        &self, snapshot: &mut ScanSnapshot, discovery: &FilesystemScan, inspected: InspectedFilesystemScan, complete: bool, matcher: Option<crate::ContributorNameMatcher>,
+    ) -> Result<ScanApplyResult, DatabaseError> {
+        let prepared = self.prepare_filesystem_scan_batch(&snapshot.books, inspected)?;
+        self.apply_prepared_filesystem_scan_batch(snapshot, discovery, prepared, complete, matcher)
+    }
+
+    /// Publish prepared books incrementally. Only the final, readable batch
+    /// may reconcile missing files. Concurrent edits exclude affected paths and
+    /// request one follow-up scan; unrelated observations still commit.
+    #[cfg(feature = "scanner")]
+    pub fn apply_prepared_filesystem_scan_batch(
+        &self, snapshot: &mut ScanSnapshot, discovery: &FilesystemScan, prepared: PreparedFilesystemScan, complete: bool, matcher: Option<crate::ContributorNameMatcher>,
+    ) -> Result<ScanApplyResult, DatabaseError> {
+        self.apply_filesystem_observations(snapshot, discovery, prepared, complete, false, matcher).map(|(result, _)| result)
+    }
+
+    /// Common admission for discovery and explicit imports. Explicit imports
+    /// may restore removed books and never reconcile missing unselected files.
+    #[cfg(feature = "scanner")]
+    pub fn apply_filesystem_observations(
+        &self, snapshot: &mut ScanSnapshot, discovery: &FilesystemScan, prepared: PreparedFilesystemScan, complete: bool, importing: bool, matcher: Option<crate::ContributorNameMatcher>,
+    ) -> Result<(ScanApplyResult, Vec<ImportedBook>), DatabaseError> {
+        let _call = ProfileSpan::new("scan_database_apply", "batch");
+        let readable = discovery.readable && prepared.readable;
+        let reconcile_missing = complete && !importing && readable;
+        let prepared_books = prepared.books;
         let mut next_guard = None;
         let waiting = ProfileSpan::new("database_writer_wait", "batch");
-        let result = self.with_write_transaction(|transaction| {
+        let result = self.write(|transaction| {
             drop(waiting);
             let _body = ProfileSpan::new("scan_transaction_body", "batch");
             let guard = ProfileSpan::new("placement_guard", "batch");
@@ -1641,25 +1487,20 @@ impl Database {
                 excluded_paths.dedup();
                 log::debug!(target: "library_add_profile", "follow_up_scan=file_work_or_placements expected_revision={} actual_revision={current_revision} excluded_paths={}", snapshot.work_revision, excluded_paths.len());
             }
-            // Import projection also queues work for requested filesystem
-            // changes. A scan observes files already in place, so acknowledge
-            // only the new work its own admission creates, preserving commands
-            // that were queued before this transaction acquired the writer.
-            let pending_book_work = query_rows(|read| transaction.scanner_pending_book_work(read), |row| row.get::<_, BookId>(0))?.into_iter().collect::<HashSet<_>>();
             drop(guard);
             let directories = ProfileSpan::new("directory_updates", "batch");
             for directory in &discovery.directories {
-                if excluded_paths.iter().any(|excluded| Path::new(&directory.path).starts_with(Path::new(excluded))) {
+                if excluded_paths.iter().any(|excluded| Path::new(&directory.relative_path).starts_with(Path::new(excluded))) {
                     continue;
                 }
                 if canonical_directory(transaction, &directory.id)?.lifecycle.is_some_and(|state| state != DirectoryLifecycleState::Present) {
-                    excluded_paths.push(directory.path.clone());
+                    excluded_paths.push(directory.relative_path.clone());
                     needs_rescan = true;
                     continue;
                 }
                 // A retained physical path can be a local collision alias after
                 // relocation. Observing it again must not rewrite synced intent.
-                let retained: bool = transaction.scanner_directory_projection_retained(&directory.id.to_string(), &directory.parent_id.to_string(), &directory.path, |row| row.get(0))?;
+                let retained: bool = transaction.scanner_directory_projection_retained(&directory.id.to_string(), &directory.parent_id.to_string(), &directory.relative_path, |row| row.get(0))?;
                 if !retained {
                     record_directory(transaction, &directory.id, &directory.parent_id, &directory.name)?;
                     // Keep earlier edges visible to subsequent cycle checks.
@@ -1672,47 +1513,43 @@ impl Database {
                     stage_directory(transaction, &directory.id, &directory.parent_id, &directory.name, true)?;
                 }
             }
-            project_dirty(transaction)?;
+            transaction.project()?;
             drop(directories);
+            let mut admitted = Vec::new();
+            let mut context = ImportContext::default();
+            let mut catalog_records = Vec::new();
             let mut refreshed = HashSet::new();
             let mut pending = Vec::with_capacity(prepared_books.len());
             let mut pending_books = HashSet::new();
             let mut pending_names = HashSet::new();
-            let flush = |pending: &mut Vec<(ImportObservation, BookId, DirId, Option<ContentHash>)>| -> Result<(), DatabaseError> {
+            let flush = |pending: &mut Vec<(ImportCommit, BookId, Option<ContentHash>)>, context: &mut ImportContext| -> Result<(), DatabaseError> {
                 if pending.is_empty() {
                     return Ok(());
                 }
                 // File observations require live placement rows. Project the
                 // admitted metadata together before recording those observations.
-                project_dirty(transaction)?;
-                for (observation, book_id, directory, checksum) in pending.drain(..) {
+                transaction.project_with_contributors(&mut context.contributors)?;
+                for (observation, book_id, checksum) in pending.drain(..) {
                     observation.record(transaction)?;
-                    if !pending_book_work.contains(&book_id) {
-                        transaction.scanner_acknowledge_observed_book(&book_id)?;
-                    }
-                    let observation = ProfileSpan::new("checksum_observation", "book");
-                    if let Some(checksum) = checksum {
-                        crate::content_identity::observe_content(transaction, book_id, directory, checksum)?;
-                    }
-                    drop(observation);
                     if checksum.is_some() && crate::content_identity::expected_hash(transaction, book_id)?.is_none() {
                         transaction.execute("UPDATE book_transfer SET upload_checksum=?2 WHERE content_hash=?1 AND upload_id IS NOT NULL", rusqlite::params![book_id, checksum])?;
                     }
                 }
                 Ok(())
             };
-            'books: for (import, prepared, catalog_record, checksum) in prepared_books {
-                let _book = ProfileSpan::new("book_import", &import.file_name);
+            'books: for (import, prepared, _) in prepared_books {
+                let checksum = import.byte_checksum;
+                let _book = ProfileSpan::new("book_import", &import.published.name);
                 if scan_path_in(&excluded_paths, &import.published.relative_path) {
                     continue;
                 }
-                if directory_relative_path(transaction, &import.parent_id)?.is_none() {
+                if !context.directory_is_live(transaction, &import.parent_id)? {
                     needs_rescan = true;
                     continue;
                 }
                 if let Some((body, _)) = canonical_body(transaction, "book_lifecycle", &StateKey::Book(import.book_id), "")? {
-                    let state: LibraryStateEntry = wire::decode(&body, wire::MAX_DECODED_REQUEST_BYTES).map_err(DatabaseError::operation)?;
-                    if matches!(state, LibraryStateEntry::BookLifecycle { value, .. } if value != library_replica::BookLifecycleState::Present) {
+                    let state: LibraryStateEntry = storage::decode(&body)?;
+                    if !importing && matches!(state, LibraryStateEntry::BookLifecycle { value, .. } if value != library_replica::BookLifecycleState::Present) {
                         needs_rescan = true;
                         continue;
                     }
@@ -1724,53 +1561,68 @@ impl Database {
                 if reconcile_missing {
                     refreshed.insert((import.parent_id, book_id));
                 }
-                let name = (import.parent_id, library_replica::portable_name_key(&import.published.name));
+                let name = (import.parent_id, portable_name_key(&import.published.name));
                 // Repeated identities need their original projected facts;
                 // repeated destination names need live collision checks.
                 if pending_books.contains(&book_id) || pending_names.contains(&name) {
-                    flush(&mut pending)?;
+                    flush(&mut pending, &mut context)?;
                     pending_books.clear();
                     pending_names.clear();
                 }
-                // Only scanning may replace the old identity at a path already
-                // observed on disk. Ordinary imports retain their collision check.
-                for old in snapshot.placements.iter().filter(|old| old.directory == import.parent_id && old.name == import.file_name && old.book_id != book_id) {
+                // Observed bytes may replace an old identity at this exact path.
+                // Staged imports check collisions before publishing their bytes.
+                for old in snapshot.placements.iter().filter(|old| old.directory == import.parent_id && old.name == import.published.name && old.book_id != book_id) {
                     if scan_path_in(&excluded_paths, &old.path) {
                         continue 'books;
                     }
                     // Finish observations before removing a placement that an
                     // earlier book in this batch may still refer to.
-                    flush(&mut pending)?;
+                    flush(&mut pending, &mut context)?;
                     pending_books.clear();
                     pending_names.clear();
                     remove_placement(transaction, &old.directory, &old.book_id, None)?;
                     transaction.directory_clear_placement_hash(&(old.directory.to_string()), &(&old.book_id))?;
-                    project_dirty(transaction)?;
+                    transaction.project()?;
                     forget_file(transaction, &old.directory.to_string(), &old.book_id)?;
                 }
-                let directory = import.parent_id;
                 let admission = ProfileSpan::new("book_admission", "book");
-                let (_, observation) = crate::import::admit_import(transaction, import, Some(prepared), matcher, None)?;
+                if importing {
+                    if let Some(record) = import.byte_checksum.map(|checksum| crate::catalog::import_record(checksum, import.format)).transpose()?.flatten() {
+                        catalog_records.push((book_id, record));
+                    }
+                }
+                let created = importing && self.transfer_destination_name(&book_id, &import.parent_id)?.is_none();
+                let (_, observation) = admit_import(transaction, import, Some(prepared), matcher, None, Some(&mut context))?;
+                admitted.push(ImportedBook { book_id, created });
                 drop(admission);
-                pending.push((observation, book_id, directory, checksum));
+                pending.push((observation, book_id, checksum));
                 pending_books.insert(book_id);
                 pending_names.insert(name);
-                if let Some(record) = catalog_record {
-                    crate::enrichment::facts::record_catalog_answer(transaction, &book_id, record)?;
-                }
             }
-            flush(&mut pending)?;
+            flush(&mut pending, &mut context)?;
+            for (book, record) in catalog_records {
+                crate::enrichment::facts::record_catalog_answer(transaction, &book, record)?;
+            }
             let finalization = ProfileSpan::new("scan_reconciliation", "batch");
             if complete {
                 let known: HashMap<_, _> = snapshot.placements.iter().map(|old| ((old.directory, old.name.as_str()), old)).collect();
-                for file in &discovery.files {
-                    if scan_path_in(&excluded_paths, &file.path) {
-                        continue;
-                    }
-                    if let Some(old) = known.get(&(file.directory, file.name.as_str())).filter(|old| old.fingerprint == Some(file.fingerprint))
-                        && (!old.downloaded || old.projected_path.as_deref().map(|path| path.trim_matches('/')) != Some(file.path.trim_matches('/')))
-                    {
-                        crate::native::observations::record_file(transaction, &file.directory.to_string(), &old.book_id, &file.path, old.fingerprint, crate::native::observations::Revision::Retained)?;
+                {
+                    let mut sizes = transaction.prepare_cached(
+                        "UPDATE local_file_projection SET physical_size_bytes=?3
+                         WHERE content_hash=?1 AND dir_id=?2 AND relative_path='/'||ltrim(?4,'/') AND physical_size_bytes IS NOT ?3
+                         AND EXISTS(SELECT 1 FROM book_dir bd JOIN book b ON b.row_id=bd.book_row_id WHERE b.content_hash=?1 AND bd.dir_id=?2 AND bd.local_hash=?5)",
+                    )?;
+                    for file in &discovery.files {
+                        if scan_path_in(&excluded_paths, &file.path) {
+                            continue;
+                        }
+                        let Some(old) = known.get(&(file.directory, file.name.as_str())).filter(|old| old.fingerprint == Some(file.fingerprint)) else { continue };
+                        if !old.downloaded || old.projected_path.as_deref().map(|path| path.trim_matches('/')) != Some(file.path.trim_matches('/')) {
+                            let publication = PublishedStagedBook { physical_size_bytes: file.physical_size_bytes, name: file.name.clone(), relative_path: file.path.clone(), published: true, fingerprint: old.fingerprint };
+                            crate::native::observations::record_file(transaction, &file.directory.to_string(), &old.book_id, &publication, crate::native::observations::Revision::Retained)?;
+                        } else if let Some(size) = file.physical_size_bytes {
+                            sizes.execute(rusqlite::params![old.book_id, file.directory.to_string(), i64::try_from(size)?, file.path, file.fingerprint.to_le_bytes()])?;
+                        }
                     }
                 }
                 if reconcile_missing && !needs_rescan {
@@ -1803,22 +1655,21 @@ impl Database {
             }
             // Include our own writes in the next guard, retaining exclusions for
             // concurrent edits until the follow-up walk sees their final paths.
-            project_dirty(transaction)?;
+            transaction.project()?;
             #[cfg(not(target_arch = "wasm32"))]
             for directory in &discovery.directories {
-                if excluded_paths.iter().any(|excluded| Path::new(&directory.path).starts_with(Path::new(excluded))) {
+                if excluded_paths.iter().any(|excluded| Path::new(&directory.relative_path).starts_with(Path::new(excluded))) {
                     continue;
                 }
-                if directory_relative_path(transaction, &directory.id)?.as_deref() == Some(directory.path.trim_matches('/')) {
+                if directory_relative_path(transaction, &directory.id)?.as_deref() == Some(directory.relative_path.trim_matches('/')) {
                     use crate::native::NativeFileWorkSql;
-                    transaction.native_set_directory_projection(&directory.id.to_string(), &directory.path)?;
-                    transaction.directory_clear_work(&(directory.id.to_string()))?;
+                    transaction.native_set_directory_projection(&directory.id.to_string(), &directory.relative_path)?;
                 }
             }
             let _refresh = ProfileSpan::new("scan_guard_refresh", "batch");
             let inventory = scan_inventory_update(transaction, snapshot)?;
             next_guard = Some((transaction.scanner_file_work_revision(|row| row.get(0))?, inventory, excluded_paths));
-            Ok(Commit(if needs_rescan { ScanApplyResult::AppliedNeedsRescan } else { ScanApplyResult::Applied }))
+            Ok((if needs_rescan { ScanApplyResult::AppliedNeedsRescan } else { ScanApplyResult::Applied }, admitted))
         })?;
         if let Some((revision, inventory, excluded_paths)) = next_guard {
             // Merge the in-memory inventory after releasing the database writer.
@@ -1857,13 +1708,13 @@ pub struct LocalBookInfo {
 impl Database {
     pub fn pdf_metadata(&self, hash: &BookId) -> Result<Option<PdfReaderMetadata>, DatabaseError> {
         let bytes = first_column::<Vec<u8>>(|read| self.connection.stored_pdf_metadata(hash, read))?;
-        Ok(bytes.and_then(|bytes| crate::stored_document::decode::<PdfReaderMetadata>(&bytes).ok()).filter(|metadata| metadata.valid_for(&hash.to_hex())))
+        Ok(bytes.and_then(|bytes| crate::stored_document::decode::<PdfReaderMetadata>(&bytes).ok()).filter(|metadata| metadata.valid_for(&hash)))
     }
 
     pub fn local_book_info(&self, hash: &BookId) -> Result<LocalBookInfo, DatabaseError> {
         let connection = &self.connection;
         let format = first_column::<Option<i64>>(|read| connection.shared_book_format(hash, read))?;
-        let format = format.flatten().and_then(BookFormat::from_code).ok_or_else(|| DatabaseError::message("book format missing"))?;
+        let format = format.flatten().and_then(BookFormat::from_code).ok_or_else(|| DatabaseError::from("book format missing"))?;
         let placements = query_rows(|read| connection.readable_placements(hash, read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)))?;
         // Prefer a placement with local bytes, so the reader opens bytes that
         // are present instead of failing on an arbitrarily chosen empty one.
@@ -1920,22 +1771,23 @@ impl Database {
         Ok(files)
     }
 
-    /// Paths that contribute to local book storage usage.
-    pub fn local_book_paths(&self) -> Result<Vec<RelativeBookPath>, DatabaseError> {
-        let connection = &self.connection;
-        let mut paths = query_rows(|read| connection.local_book_projection_paths(read), |row| stored_book_path_column(row, 0))?;
-        let placements = query_rows(|read| connection.local_book_placements(read), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        let mut resolver = FolderPaths::for_directories(connection, placements.iter().map(|(id, _)| id.as_str()))?;
-        for (dir_id, file_name) in placements {
-            paths.extend(resolver.placement(&dir_id, &file_name)?);
-        }
-        let mut seen = HashSet::new();
-        paths.retain(|path| seen.insert(path.clone()));
-        Ok(paths)
+    /// Sum observed physical files, counting a physical path once. Unknown
+    /// sizes are filled by the next normal scan rather than a settings walk.
+    pub fn local_book_storage_bytes(&self) -> Result<Option<u64>, DatabaseError> {
+        let (missing, total): (i64, i64) = self.connection.query_row(
+            "SELECT COALESCE(SUM(bytes IS NULL),0),COALESCE(SUM(bytes),0) FROM (
+                SELECT p.relative_path,MAX(p.physical_size_bytes) AS bytes
+                FROM local_file_projection p JOIN book b ON b.content_hash=p.content_hash
+                WHERE b.deleted_at IS NULL GROUP BY p.relative_path
+            )",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((missing == 0).then_some(total as u64))
     }
 
     /// Load cached PDF metadata for the selected placement without checking the file.
-    pub fn local_pdf_metadata(&self, hash: &BookId, relative_path: &str) -> Result<Option<pdf_view_common::PdfReaderMetadata>, DatabaseError> {
+    pub fn local_pdf_metadata(&self, hash: &BookId, relative_path: &str) -> Result<Option<PdfReaderMetadata>, DatabaseError> {
         let Some((current, directory, _)) = book_at_path(&self.connection, relative_path)? else { return Ok(None) };
         if current != *hash {
             return Ok(None);
@@ -1966,21 +1818,21 @@ impl Database {
 
 include_sql!("src/placements/sql/book_paths.sql");
 
-fn record_book_lifecycle(connection: &rusqlite::Connection, hash: &BookId, value: library_replica::BookLifecycleState) -> Result<(), DatabaseError> {
+fn record_book_lifecycle(connection: &WriteTransaction<'_>, hash: &BookId, value: library_replica::BookLifecycleState) -> Result<(), DatabaseError> {
     record_local(connection, LibraryStateEntry::BookLifecycle { book_id: *hash, value })
 }
 
-fn remove_placement(connection: &rusqlite::Connection, directory: &DirId, hash: &BookId, origin_folder_id: Option<String>) -> Result<(), DatabaseError> {
+fn remove_placement(connection: &WriteTransaction<'_>, directory: &DirId, hash: &BookId, origin_folder_id: Option<String>) -> Result<(), DatabaseError> {
     connection.directory_clear_placement_download(&(directory.to_string()), &(&hash))?;
     record_local(connection, LibraryStateEntry::Placement { dir_id: *directory, book_id: *hash, present: false, origin_folder_id })
 }
 
 include_sqlite_sql::include_sql!("src/placements/sql/directory_operations.sql");
 
-/// Transaction-scoped source removal shared with cross-library moves.
-pub(crate) fn remove_book_placement_in(transaction: &rusqlite::Transaction<'_>, book_id: &BookId, source_id: &DirId) -> Result<bool, DatabaseError> {
+/// WriteTransaction-scoped source removal shared with cross-library moves.
+pub(crate) fn remove_book_placement_in(transaction: &WriteTransaction<'_>, book_id: &BookId, source_id: &DirId) -> Result<bool, DatabaseError> {
     if !transaction.remove_book_placement_record_select(&source_id.to_string(), book_id, |row| row.get::<_, bool>(0))? {
-        return Err(DatabaseError::message("book is not present in this folder"));
+        return Err(DatabaseError::from("book is not present in this folder"));
     }
     let orphaned = transaction.remove_book_placement_record_select_2(book_id, &source_id.to_string(), |row| row.get(0))?;
     if orphaned {
@@ -1993,196 +1845,25 @@ pub(crate) fn remove_book_placement_in(transaction: &rusqlite::Transaction<'_>, 
     Ok(orphaned)
 }
 
-/// Transaction-scoped source removal shared with cross-library moves.
-pub(crate) fn trash_directory_in(transaction: &rusqlite::Transaction<'_>, directory_id: &DirId) -> Result<(), DatabaseError> {
-    if *directory_id == sync_common::ROOT_DIR_ID {
-        return Err(DatabaseError::message("the library root cannot be moved to Trash"));
+/// WriteTransaction-scoped source removal shared with cross-library moves.
+pub(crate) fn trash_directory_in(transaction: &WriteTransaction<'_>, directory_id: &DirId) -> Result<(), DatabaseError> {
+    if *directory_id == library_model::ROOT_DIR_ID {
+        return Err(DatabaseError::from("the library root cannot be moved to Trash"));
     }
     if !directory_exists_in(transaction, &directory_id.to_string())? {
-        return Err(DatabaseError::message("folder does not exist or is already in Trash"));
+        return Err(DatabaseError::from("folder does not exist or is already in Trash"));
     }
-    let subtree = serde_json::to_string(&walk_down(transaction, vec![directory_id.to_string()], false)?).map_err(DatabaseError::operation)?;
+    let subtree = serde_json::to_string(&walk_down(transaction, vec![directory_id.to_string()], false)?)?;
     let hashes = query_rows(|read| transaction.trash_subtree_only_books(&subtree, read), |row| row.get::<_, BookId>(0))?;
     for hash in hashes {
         record_book_lifecycle(transaction, &hash, library_replica::BookLifecycleState::Deleted { origin_folder_id: Some(directory_id.to_string()) })?;
     }
     // Only books still present elsewhere need independent placement removals.
-    project_dirty(transaction)?;
+    transaction.project()?;
     let removed = query_rows(|callback| transaction.directory_live_subtree_placements(&(&subtree), callback), |row| Ok((row.get::<_, String>(0)?, row.get::<_, BookId>(1)?)))?;
     for (directory, hash) in removed {
         remove_placement(transaction, &parse_dir_id(&directory)?, &hash, Some(directory_id.to_string()))?;
     }
     record_local(transaction, LibraryStateEntry::DirectoryLifecycle { dir_id: *directory_id, value: DirectoryLifecycleState::Deleted })?;
     Ok(())
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn dir_path_components(directory_id: &DirId) -> Vec<DirPathComponent>;
-    arguments (DirId,) = (directory_id.clone(),);
-    execute database, arguments => database.dir_path_components(&arguments.0);
-
-    fn is_live_destination(directory: &DirId) -> bool;
-    arguments (DirId,) = (directory.clone(),);
-    execute database, arguments => database.is_live_destination(&arguments.0);
-
-    fn book_placement_expects_hash(placement: &BookPlacement, book_id: &BookId) -> bool;
-    arguments (BookPlacement, BookId,) = (placement.clone(), book_id.clone(),);
-    execute database, arguments => database.book_placement_expects_hash(&arguments.0, &arguments.1);
-
-    fn child_directory(parent_id: &DirId, name: &str) -> Option<DirId>;
-    arguments (DirId, String,) = (parent_id.clone(), name.to_owned(),);
-    execute database, arguments => database.child_directory(&arguments.0, &arguments.1);
-
-    fn has_book_named(dir_id: &DirId, file_name: &str) -> bool;
-    arguments (DirId, String,) = (dir_id.clone(), file_name.to_owned(),);
-    execute database, arguments => database.has_book_named(&arguments.0, &arguments.1);
-
-    fn create_directory(parent_id: &DirId, name: &FileName) -> Dir;
-    arguments (DirId, FileName,) = (parent_id.clone(), name.clone(),);
-    execute database, arguments => database.create_directory(&arguments.0, &arguments.1);
-
-    fn create_directory_with_id(dir_id: &DirId, parent_id: &DirId, name: &FileName) -> Dir;
-    arguments (DirId, DirId, FileName,) = (dir_id.clone(), parent_id.clone(), name.clone(),);
-    execute database, arguments => database.create_directory_with_id(&arguments.0, &arguments.1, &arguments.2);
-
-    fn directory_creation_path(parent_id: &DirId, name: &str) -> (String, String);
-    arguments (DirId, String,) = (parent_id.clone(), name.to_owned(),);
-    execute database, arguments => database.directory_creation_path(&arguments.0, &arguments.1);
-
-    fn register_created_directory(id: &DirId, parent_id: &DirId, name: &str, path: &str) -> Dir;
-    arguments (DirId, DirId, String, String,) = (id.clone(), parent_id.clone(), name.to_owned(), path.to_owned(),);
-    execute database, arguments => database.register_created_directory(&arguments.0, &arguments.1, &arguments.2, &arguments.3);
-
-    fn register_created_directories(directories: &[CreatedDirectory]) -> Vec<Dir>;
-    arguments (Vec<CreatedDirectory>,) = (directories.to_vec(),);
-    execute database, arguments => database.register_created_directories(&arguments.0);
-
-    fn can_recover_import_directory(id: DirId) -> bool;
-    arguments (DirId,) = (id,);
-    execute database, arguments => database.can_recover_import_directory(arguments.0);
-
-    fn folder_destination(id: &DirId) -> Option<LibraryFolderDestination>;
-    arguments (DirId,) = (*id,);
-    execute database, arguments => database.folder_destination(&arguments.0);
-
-    fn folder_destinations() -> Vec<LibraryFolderDestination>;
-    arguments () = ();
-    execute database, arguments => database.folder_destinations();
-
-    fn move_directory(directory_id: &DirId, requested_parent: Option<&DirId>, requested_name: Option<&str>) -> String;
-    arguments (DirId, Option<DirId>, Option<String>,) = (directory_id.clone(), requested_parent.cloned(), requested_name.map(str::to_owned),);
-    execute database, arguments => database.move_directory(&arguments.0, arguments.1.as_ref(), arguments.2.as_deref());
-
-    fn copy_directory(directory_id: &DirId, destination_parent_id: &DirId) -> DirId;
-    arguments (DirId, DirId,) = (directory_id.clone(), destination_parent_id.clone(),);
-    execute database, arguments => database.copy_directory(&arguments.0, &arguments.1);
-
-    fn restore_book_placement(book_id: &BookId, directory_id: &DirId) -> ();
-    arguments (BookId, DirId,) = (book_id.clone(), directory_id.clone(),);
-    execute database, arguments => database.restore_book_placement(&arguments.0, &arguments.1);
-
-    fn copy_book_to_directory(book_id: &BookId, source_id: Option<&DirId>, destination_id: &DirId) -> bool;
-    arguments (BookId, Option<DirId>, DirId,) = (book_id.clone(), source_id.cloned(), destination_id.clone(),);
-    execute database, arguments => database.copy_book_to_directory(&arguments.0, arguments.1.as_ref(), &arguments.2);
-
-    fn move_book_placement(book: &BookId, source: &DirId, destination: &DirId) -> bool;
-    arguments (BookId, DirId, DirId,) = (book.clone(), source.clone(), destination.clone(),);
-    execute database, arguments => database.move_book_placement(&arguments.0, &arguments.1, &arguments.2);
-
-    fn remove_book_placement(book_id: &BookId, source_id: &DirId) -> bool;
-    arguments (BookId, DirId,) = (book_id.clone(), source_id.clone(),);
-    execute database, arguments => database.remove_book_placement(&arguments.0, &arguments.1);
-
-    fn library_trash() -> LibraryTrashView;
-    arguments () = ();
-    execute database, arguments => database.library_trash();
-
-    fn trash_book(book_id: &BookId) -> ();
-    arguments (BookId,) = (book_id.clone(),);
-    execute database, arguments => database.trash_book(&arguments.0);
-
-    fn restore_book(book_id: &BookId) -> ();
-    arguments (BookId,) = (book_id.clone(),);
-    execute database, arguments => database.restore_book(&arguments.0);
-
-    fn purge_book(book_id: &BookId) -> ();
-    arguments (BookId,) = (book_id.clone(),);
-    execute database, arguments => database.purge_book(&arguments.0);
-
-    fn trash_directory(directory_id: &DirId) -> ();
-    arguments (DirId,) = (directory_id.clone(),);
-    execute database, arguments => database.trash_directory(&arguments.0);
-
-    fn restore_directory(directory_id: &DirId, requested_parent: Option<&DirId>) -> String;
-    arguments (DirId, Option<DirId>,) = (directory_id.clone(), requested_parent.cloned(),);
-    execute database, arguments => database.restore_directory(&arguments.0, arguments.1.as_ref());
-
-    fn purge_directory(directory_id: &DirId) -> ();
-    arguments (DirId,) = (directory_id.clone(),);
-    execute database, arguments => database.purge_directory(&arguments.0);
-
-    fn empty_trash() -> ();
-    arguments () = ();
-    execute database, arguments => database.empty_trash();
-
-    #[cfg(feature = "scanner")]
-    fn scan_content_revision() -> i64;
-    arguments () = ();
-    execute database, arguments => database.scan_content_revision();
-
-    #[cfg(feature = "scanner")]
-    fn scan_snapshot(pdf_inspection_version: i64) -> ScanSnapshot;
-    arguments (i64,) = (pdf_inspection_version,);
-    execute database, arguments => database.scan_snapshot(arguments.0);
-
-    fn pdf_metadata(hash: &BookId) -> Option<PdfReaderMetadata>;
-    arguments (BookId,) = (hash.clone(),);
-    execute database, arguments => database.pdf_metadata(&arguments.0);
-
-    fn local_book_info(hash: &BookId) -> LocalBookInfo;
-    arguments (BookId,) = (hash.clone(),);
-    execute database, arguments => database.local_book_info(&arguments.0);
-
-    fn book_paths(hash: &BookId) -> Vec<RelativeBookPath>;
-    arguments (BookId,) = (hash.clone(),);
-    execute database, arguments => database.book_paths(&arguments.0);
-
-    fn registered_library_directory_ids() -> HashSet<DirId>;
-    arguments () = ();
-    execute database, arguments => database.registered_library_directory_ids();
-
-    fn registered_library_files() -> Vec<(BookId, RelativeBookPath)>;
-    arguments () = ();
-    execute database, arguments => database.registered_library_files();
-
-    fn local_book_paths() -> Vec<RelativeBookPath>;
-    arguments () = ();
-    execute database, arguments => database.local_book_paths();
-
-    fn local_pdf_metadata(hash: &BookId, relative_path: &str) -> Option<pdf_view_common::PdfReaderMetadata>;
-    arguments (BookId, String,) = (hash.clone(), relative_path.to_owned(),);
-    execute database, arguments => database.local_pdf_metadata(&arguments.0, &arguments.1);
-
-    fn shared_occupied_file_names(destination: &DirId) -> Vec<String>;
-    arguments (DirId,) = (destination.clone(),);
-    execute database, arguments => database.shared_occupied_file_names(&arguments.0);
-}
-
-#[cfg(all(feature = "scanner", not(target_arch = "wasm32")))]
-impl crate::DatabaseClient {
-    pub async fn apply_filesystem_scan_batch(
-        &self, snapshot: &mut ScanSnapshot, discovery: &FilesystemScan, inspected: InspectedFilesystemScan, complete: bool, matcher: Option<crate::ContributorNameMatcher>,
-    ) -> Result<ScanApplyResult, DatabaseError> {
-        let mut next = snapshot.clone();
-        let discovery = discovery.clone();
-        let (next, result) = self
-            .run(move |database| {
-                let result = database.apply_filesystem_scan_batch(&mut next, &discovery, inspected, complete, matcher)?;
-                Ok((next, result))
-            })
-            .await?;
-        *snapshot = next;
-        Ok(result)
-    }
 }

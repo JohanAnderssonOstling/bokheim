@@ -5,7 +5,7 @@ fn missing_folder_and_selected_file_are_distinct() {
     let root = tempfile::tempdir().unwrap();
     let (step, error) = check_library_folder(&root.path().join("missing")).unwrap_err();
     assert_eq!(step, LibraryFolderStep::CheckFolder);
-    assert_eq!(error.failure(), Some(Failure::LibraryFolderUnavailable));
+    assert_eq!(Failure::from_error(error.as_ref()), Some(Failure::LibraryFolderUnavailable));
     let file = root.path().join("book.epub");
     fs::write(&file, "book").unwrap();
     assert_eq!(check_library_folder(&file).unwrap_err().0, LibraryFolderStep::NotAFolder);

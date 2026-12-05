@@ -1,7 +1,7 @@
 //! The publication tree and its resolved source locations, shared by readers
 //! and annotation exports. UI rows and format-specific parsers adapt this index.
 
-use book_model::BookTocEntry;
+use book_model::{BookTocEntry, BookLocation};
 use std::collections::{HashMap, HashSet};
 
 /// A destination's entry is its preorder position in the full publisher tree.
@@ -24,19 +24,58 @@ pub struct BookToc {
     pub resolutions: Vec<ResolvedTocEntry>,
     pub source_positions: TocSourcePositions,
     pub document_count: usize,
+    entry_paths: Vec<Vec<usize>>,
+    by_target: HashMap<BookLocation, usize>,
+    resolved_by_entry: HashMap<usize, usize>,
     pub(super) packages: HashMap<Vec<usize>, usize>,
 }
 
 impl BookToc {
     pub fn new(entries: Vec<BookTocEntry>, resolutions: Vec<ResolvedTocEntry>) -> Self {
         let document_count = resolutions.iter().map(|entry| entry.document + 1).max().unwrap_or(0);
-        Self { entries, resolutions, document_count, ..Self::default() }
+        fn index(entries: &[BookTocEntry], path: &mut Vec<usize>, paths: &mut Vec<Vec<usize>>, targets: &mut HashMap<BookLocation, usize>) {
+            for (child, entry) in entries.iter().enumerate() {
+                path.push(child);
+                targets.entry(entry.target.clone()).or_insert(paths.len());
+                paths.push(path.clone());
+                index(&entry.children, path, paths, targets);
+                path.pop();
+            }
+        }
+        let mut toc = Self { entries, resolutions, document_count, ..Self::default() };
+        index(&toc.entries, &mut Vec::new(), &mut toc.entry_paths, &mut toc.by_target);
+        toc.resolved_by_entry = toc.resolutions.iter().enumerate().filter_map(|(ordinal, resolved)| Some((toc.ordinal_for_target(&toc.entry(resolved.entry)?.target)?, ordinal))).rev().collect();
+        toc
     }
 
-    /// Resolutions retain publisher order, so both iterators advance together.
+    /// Publisher ordinals and resolved ordinals remain distinct, including duplicates.
+    pub fn entry(&self, ordinal: usize) -> Option<&BookTocEntry> {
+        let (first, children) = self.entry_paths.get(ordinal)?.split_first()?;
+        let mut entry = self.entries.get(*first)?;
+        for child in children {
+            entry = entry.children.get(*child)?;
+        }
+        Some(entry)
+    }
+
+    pub fn ordinal_for_target(&self, target: &BookLocation) -> Option<usize> {
+        self.by_target.get(target).copied()
+    }
+
+    pub fn resolved_ordinal_for_target(&self, target: &BookLocation) -> Option<usize> {
+        self.resolved_ordinal_for_entry(self.ordinal_for_target(target)?)
+    }
+
+    pub fn resolved_ordinal_for_entry(&self, entry: usize) -> Option<usize> {
+        self.resolved_by_entry.get(&entry).copied()
+    }
+
+    pub fn resolved_entry(&self, ordinal: usize) -> Option<&BookTocEntry> {
+        self.entry(self.resolutions.get(ordinal)?.entry)
+    }
+
     pub fn resolved_entries(&self) -> impl Iterator<Item = &BookTocEntry> {
-        let mut entries = toc_entries(&self.entries).map(|(_, entry)| entry).enumerate();
-        self.resolutions.iter().filter_map(move |resolved| entries.find(|(order, _)| *order == resolved.entry).map(|(_, entry)| entry))
+        self.resolutions.iter().filter_map(|resolved| self.entry(resolved.entry))
     }
 
     /// Nearest preceding source anchor, then a document entry, then the first
@@ -57,7 +96,7 @@ impl BookToc {
     pub fn chapter_ordinals(&self) -> Vec<usize> {
         fn visit(toc: &BookToc, entries: &[BookTocEntry], result: &mut Vec<usize>) {
             for entry in entries {
-                if let Some(ordinal) = toc.resolved_entries().position(|resolved| resolved.target == entry.target) {
+                if let Some(ordinal) = toc.resolved_ordinal_for_target(&entry.target) {
                     if !result.contains(&ordinal) {
                         result.push(ordinal);
                     }
@@ -75,7 +114,7 @@ impl BookToc {
         toc_entries(entries)
             .enumerate()
             .filter_map(|(entry, (_, node))| {
-                let (document, anchor) = resolve(&node.target)?;
+                let (document, anchor) = resolve(node.target.document()?)?;
                 Some(ResolvedTocEntry { entry, document, anchor })
             })
             .collect()

@@ -5,15 +5,19 @@ edition = "2024"
 
 [features]
 default = ["graph"]
-graph = ["ui-components/graph"]
+graph = ["ui-components/graph", "dep:ui-graph-layout"]
 filesystem-libraries = []
-kobo = ["mobile", "app/kobo", "dep:gpui_kobo", "dep:kobo-device", "dep:kobo-update", "ui-components/kobo", "ui-paginator/kobo", "gpui-image-eviction/kobo"]
+kobo = ["mobile", "annotation-editor/kobo", "app/kobo", "dep:gpui_kobo", "dep:kobo-device", "dep:kobo-update", "ui-components/kobo", "ui-paginator/kobo", "gpui-image-eviction/kobo"]
 mobile = ["ui-components/mobile", "ui-paginator/mobile"]
 
 [dependencies]
-ui-html-components = { path = "../../client/ui/html-components" }
-ui-paginator = { path = "../../client/ui/paginator" }
-operation-failure = { path = "../../client/client-protocol/crates/operation-failure" }
+library-database = { path = "../../client/library-backend/crates/library-database" }
+annotation-editor = { path = "../../client/annotation-editor" }
+content-address = { path = "../../shared/content-address" }
+ui-html-components = { path = "../ui/html-components" }
+ui-paginator = { path = "../ui/paginator" }
+ui-graph-layout = { path = "../ui/graph-layout", optional = true }
+operation-failure = { path = "../../client/operation-failure" }
 ui-text = { path = "../ui-text" }
 dictionary-settings = { path = "../dictionary-settings" }
 update-client = { path = "../../client/updates/core" }
@@ -40,7 +44,6 @@ sys-locale = { version = "0.3", features = ["js"] }
 futures-util = { version = "0.3", features = ["io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sync-common = { path = "../../shared/sync-common" }
 uuid = { version = "1", features = ["v4"] }
 web-time = "1"
 zune-core = "0.5"

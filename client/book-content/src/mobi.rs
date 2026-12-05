@@ -245,14 +245,13 @@ impl MobiContainer {
     }
 
     pub(crate) async fn prepare_reading(mut self) -> io::Result<ReadingBook> {
-        let text = self.prepare_text().await?;
+        let mut text = self.prepare_text().await?;
         let navigation_complete = self.navigation_complete;
         let source = ResourceSource::Mobi(Arc::new(self.into_resources().await?));
-        let mut reading = text.into_reading(source);
         if !navigation_complete {
-            reading.prevent_caching();
+            text.prevent_caching();
         }
-        Ok(reading)
+        Ok(text.into_reading(source))
     }
 
     pub(crate) async fn into_resources(self) -> io::Result<MobiResources> {
@@ -550,7 +549,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let book = futures_lite::future::block_on(async { MobiContainer::open(Source::from_reader(std::io::Cursor::new(bytes))).await.unwrap().prepare_reading().await.unwrap() });
         assert!(!book.document_uris().is_empty());
-        let first = String::from_utf8(book.resources.read_bytes(&book.document_uris()[0]).unwrap()).unwrap();
+        let first = String::from_utf8(book.text.resources.read_bytes(&book.document_uris()[0]).unwrap()).unwrap();
         assert!(first.contains("<body>"));
         assert!(first.len() > 100);
     }

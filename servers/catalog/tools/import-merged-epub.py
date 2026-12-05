@@ -13,7 +13,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unicodedata
 
 
@@ -257,7 +256,7 @@ def main():
     try:
         receipt = run(args)
         if args.publish:
-            module('refine_subjects_publish', 'refine-subjects.py').publish(SimpleNamespace(catalog=args.catalog, binary=args.binary, output=args.report.parent))
+            module('catalog_publish', 'ingest-gutenberg.py').publish(args, args.report.parent)
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as error:
         parser.exit(1, f'Import failed: {error}\n')
     print(json.dumps(receipt, ensure_ascii=False))

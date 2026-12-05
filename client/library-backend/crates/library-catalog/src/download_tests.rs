@@ -41,12 +41,12 @@ async fn streamed_download_reports_actual_bytes_with_and_without_a_total() {
         assert_eq!(downloaded, expected);
         let observations = observations.into_inner();
         let expected_total = known_total.then_some(total);
-        assert_eq!(observations.last(), Some(&CatalogImportProgress::Downloading { downloaded_bytes: total, total_bytes: expected_total }));
-        assert!(observations.iter().any(|progress| matches!(progress, CatalogImportProgress::Downloading { downloaded_bytes, total_bytes } if *downloaded_bytes > 0 && *downloaded_bytes < total && *total_bytes == expected_total)));
+        assert_eq!(observations.last(), Some(&ImportProgress::Downloading { downloaded_bytes: total, total_bytes: expected_total }));
+        assert!(observations.iter().any(|progress| matches!(progress, ImportProgress::Downloading { downloaded_bytes, total_bytes } if *downloaded_bytes > 0 && *downloaded_bytes < total && *total_bytes == expected_total)));
         let counts = observations
             .iter()
             .filter_map(|progress| match progress {
-                CatalogImportProgress::Downloading { downloaded_bytes, .. } => Some(*downloaded_bytes),
+                ImportProgress::Downloading { downloaded_bytes, .. } => Some(*downloaded_bytes),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -67,7 +67,7 @@ async fn interrupted_download_returns_an_error_without_reporting_completion() {
     let observations = RefCell::new(Vec::new());
     assert!(download_with_progress(&url, &|progress| observations.borrow_mut().push(progress)).await.is_err());
     server.join().unwrap();
-    assert!(!observations.borrow().iter().any(|progress| matches!(progress, CatalogImportProgress::Downloading { downloaded_bytes: 4096, .. } | CatalogImportProgress::Importing)));
+    assert!(!observations.borrow().iter().any(|progress| matches!(progress, ImportProgress::Downloading { downloaded_bytes: 4096, .. } | ImportProgress::Importing { .. })));
 }
 
 #[tokio::test]

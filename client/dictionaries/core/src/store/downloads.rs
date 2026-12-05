@@ -1,7 +1,7 @@
 //! Explicit curated downloads and metadata-only recommendations.
 use super::{DictionaryFile, DictionaryInfo, DictionaryStore, Storage};
+use crate::catalog::{dictionaries, download, find, for_language};
 use crate::{DictionaryDownloads, OperationError, OperationResult as Result};
-use dictionary_catalog::{dictionaries, find, for_language};
 use std::collections::BTreeSet;
 use std::sync::PoisonError;
 
@@ -51,7 +51,7 @@ impl<S: Storage> DictionaryStore<S> {
         self.wake.send_replace(());
         let url = spec.download_url();
         let result = async {
-            let bytes = dictionary_catalog::download(spec, &url).await?;
+            let bytes = download(spec, &url).await?;
             self.install(vec![DictionaryFile { name: format!("{id}.zip"), bytes }], Some(spec)).await
         }
         .await;

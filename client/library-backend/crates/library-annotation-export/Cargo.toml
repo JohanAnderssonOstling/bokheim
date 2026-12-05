@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 annotation-format = { path = "../../../annotation-format" }
-operation-failure = { path = "../../../client-protocol/crates/operation-failure" }
+operation-failure = { path = "../../../operation-failure" }
 book-model = { path = "../../../../shared/book-model" }
 content-address = { path = "../../../../shared/content-address" }
 library-model = { path = "../../../library-model" }
@@ -15,7 +15,6 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 futures-lite = "2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-sync-common = { path = "../../../../shared/sync-common" }
 blake3.workspace = true
 thiserror = "2"
 

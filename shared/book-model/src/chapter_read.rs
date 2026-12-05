@@ -2,25 +2,28 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BookTocEntry, ReadingPosition, audiobook_toc_position, pdf_toc_page};
+use crate::{BookLocation, BookTocEntry};
 
 /// Leaves finish only after being entered and passed. A parent finishes when
 /// all its children have finished; jumping over unopened leaves leaves them unread.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChapterReadStatus {
-    pub completed: BTreeSet<String>,
-    #[serde(default)]
-    active: Option<String>,
+    pub completed: BTreeSet<BookLocation>,
+    active: Option<BookLocation>,
 }
 
 impl ChapterReadStatus {
     /// Reconstruct the synchronized chapter register, including its active leaf.
-    pub fn from_parts(completed: BTreeSet<String>, active: Option<String>) -> Self {
+    pub fn from_parts(completed: BTreeSet<BookLocation>, active: Option<BookLocation>) -> Self {
         Self { completed, active }
     }
 
-    pub fn active_target(&self) -> Option<&str> {
-        self.active.as_deref()
+    pub fn active_target(&self) -> Option<&BookLocation> {
+        self.active.as_ref()
+    }
+
+    pub fn is_completed(&self, target: &BookLocation) -> bool {
+        self.completed.contains(target)
     }
 
     pub fn reset(&mut self) {
@@ -30,7 +33,7 @@ impl ChapterReadStatus {
     /// Every chapter read, or none, and none under way: what marking the whole
     /// book read or unread leaves.
     pub fn mark_all(&mut self, entries: &[BookTocEntry], read: bool) {
-        fn complete(entries: &[BookTocEntry], completed: &mut BTreeSet<String>) {
+        fn complete(entries: &[BookTocEntry], completed: &mut BTreeSet<BookLocation>) {
             for entry in entries {
                 if !entry.target.is_empty() {
                     completed.insert(entry.target.clone());
@@ -45,20 +48,6 @@ impl ChapterReadStatus {
         self.active = None;
     }
 
-    pub fn reset_chapter(&mut self, entries: &[BookTocEntry], target: &str) {
-        fn clear(entries: &[BookTocEntry], target: &str, inherited: bool, completed: &mut BTreeSet<String>) {
-            for entry in entries {
-                let reset = inherited || entry.target == target;
-                if reset {
-                    completed.remove(&entry.target);
-                }
-                clear(&entry.children, target, reset, completed);
-            }
-        }
-        clear(entries, target, false, &mut self.completed);
-        self.update_parents(entries);
-    }
-
     pub fn update_parents(&mut self, entries: &[BookTocEntry]) -> bool {
         let mut changed = false;
         for entry in entries {
@@ -66,46 +55,42 @@ impl ChapterReadStatus {
                 continue;
             }
             changed |= self.update_parents(&entry.children);
-            if entry.children.iter().all(|child| self.completed.contains(&child.target)) {
-                changed |= self.completed.insert(entry.target.clone());
+            if entry.children.iter().all(|child| self.is_completed(&child.target)) {
+                if !self.is_completed(&entry.target) {
+                    changed |= self.completed.insert(entry.target.clone());
+                }
             } else {
-                changed |= self.completed.remove(&entry.target);
+                let previous = self.completed.len();
+                self.completed.retain(|target| target != &entry.target);
+                changed |= self.completed.len() != previous;
             }
         }
         changed
     }
 
-    pub fn update_position(&mut self, entries: &[BookTocEntry], position: &ReadingPosition, entry: Option<&str>, at_end: bool) -> bool {
-        fn target_at<'a>(entries: &'a [BookTocEntry], position: &ReadingPosition, current: u64, best: &mut Option<(u64, &'a str)>) {
+    pub fn update_position(&mut self, entries: &[BookTocEntry], position: &BookLocation, entry: Option<&BookLocation>, at_end: bool) -> bool {
+        fn target_at<'a>(entries: &'a [BookTocEntry], position: &BookLocation, best: &mut Option<(u64, &'a BookLocation)>) {
             for entry in entries {
-                let start = match position {
-                    ReadingPosition::Audiobook(_) => audiobook_toc_position(&entry.target),
-                    ReadingPosition::Pdf(_) | ReadingPosition::PdfAtPoint { .. } => pdf_toc_page(&entry.target).map(|page| page as u64),
-                    ReadingPosition::Cbz { .. } => crate::cbz_toc_page(&entry.target).map(|page| page as u64),
+                let bounds = match (position, &entry.target) {
+                    (BookLocation::Audiobook(current), BookLocation::Audiobook(start)) => Some((*start, *current)),
+                    (BookLocation::Page(page), BookLocation::Page(start)) => Some((u64::from(*start), u64::from(*page))),
                     _ => None,
                 };
-                if let Some(start) = start.filter(|start| *start <= current) {
+                if let Some((start, _)) = bounds.filter(|(start, current)| start <= current) {
                     if best.is_none_or(|(previous, _)| start >= previous) {
                         *best = Some((start, &entry.target));
                     }
                 }
-                target_at(&entry.children, position, current, best);
+                target_at(&entry.children, position, best);
             }
         }
         let mut target = None;
-        let current = match position {
-            ReadingPosition::Audiobook(millis) => Some(*millis),
-            ReadingPosition::Pdf(page) | ReadingPosition::PdfAtPoint { page, .. } | ReadingPosition::Cbz { page, .. } => Some(u64::from(*page)),
-            ReadingPosition::Epub(_) => None,
-        };
-        if let Some(current) = current {
-            target_at(entries, position, current, &mut target);
-        }
+        target_at(entries, position, &mut target);
         self.update(entries, target.map(|(_, target)| target).or(entry), at_end)
     }
 
-    pub fn update(&mut self, entries: &[BookTocEntry], target: Option<&str>, at_end: bool) -> bool {
-        fn flatten<'a>(entries: &'a [BookTocEntry], ordered: &mut Vec<(&'a str, usize)>) {
+    pub fn update(&mut self, entries: &[BookTocEntry], target: Option<&BookLocation>, at_end: bool) -> bool {
+        fn flatten<'a>(entries: &'a [BookTocEntry], ordered: &mut Vec<(&'a BookLocation, usize)>) {
             for entry in entries {
                 let index = ordered.len();
                 ordered.push((&entry.target, index + 1));
@@ -116,7 +101,7 @@ impl ChapterReadStatus {
         let mut ordered = Vec::new();
         flatten(entries, &mut ordered);
         let Some(current) = target.and_then(|target| ordered.iter().position(|(id, _)| *id == target)) else { return false };
-        let previous = self.active.as_deref().and_then(|active| ordered.iter().position(|(id, _)| *id == active));
+        let previous = self.active.as_ref().and_then(|active| ordered.iter().position(|(id, _)| *id == active));
         let mut changed = false;
         if let Some(previous) = previous {
             let (id, end) = ordered[previous];
@@ -124,11 +109,11 @@ impl ChapterReadStatus {
             // status from their children; skipped leaves remain unread.
             let entered = end == previous + 1;
             let passed_end = end <= current || (at_end && end == ordered.len());
-            if entered && passed_end && !id.is_empty() {
+            if entered && passed_end && !id.is_empty() && !self.is_completed(id) {
                 changed |= self.completed.insert(id.to_owned());
             }
         }
-        self.active = target.filter(|_| !at_end).map(str::to_owned);
+        self.active = target.filter(|_| !at_end).cloned();
         changed |= self.update_parents(entries);
         changed
     }
@@ -139,7 +124,7 @@ mod tests {
     use super::*;
 
     fn chapters() -> Vec<BookTocEntry> {
-        (0..5).map(|index| BookTocEntry { title: format!("Chapter {index}"), target: crate::audiobook_toc_target(index * 1000), children: vec![] }).collect()
+        (0..5).map(|index| BookTocEntry { title: format!("Chapter {index}"), target: BookLocation::Audiobook(index * 1000), children: vec![] }).collect()
     }
 
     #[test]
@@ -175,7 +160,7 @@ mod tests {
         let mut toc = chapters();
         toc[0].children = vec![BookTocEntry { title: "Section".into(), target: "section".into(), children: vec![] }];
         let mut status = ChapterReadStatus::default();
-        status.update(&toc, Some("section"), false);
+        status.update(&toc, Some(&"section".into()), false);
         status.update(&toc, Some(&toc[2].target), false);
         assert_eq!(status.completed, BTreeSet::from([toc[0].target.clone(), "section".into()]));
     }
@@ -184,10 +169,10 @@ mod tests {
     fn audio_boundaries_finish_only_the_chapter_that_was_entered() {
         let toc = chapters();
         let mut status = ChapterReadStatus::default();
-        status.update_position(&toc, &ReadingPosition::Audiobook(2500), None, false);
-        status.update_position(&toc, &ReadingPosition::Audiobook(2999), None, false);
+        status.update_position(&toc, &BookLocation::Audiobook(2500), None, false);
+        status.update_position(&toc, &BookLocation::Audiobook(2999), None, false);
         assert!(status.completed.is_empty());
-        status.update_position(&toc, &ReadingPosition::Audiobook(4000), None, false);
+        status.update_position(&toc, &BookLocation::Audiobook(4000), None, false);
         assert_eq!(status.completed, BTreeSet::from([toc[2].target.clone()]));
         let restored: ChapterReadStatus = serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
         assert_eq!(restored, status);
@@ -195,15 +180,14 @@ mod tests {
 
     #[test]
     fn skipping_from_chapter_five_to_ten_leaves_six_through_nine_unread() {
-        for format in ["epub", "pdf", "pdf-point", "cbz", "audiobook"] {
+        for format in ["epub", "page", "audiobook"] {
             let toc: Vec<_> = (0..12)
                 .map(|index| BookTocEntry {
                     title: format!("Chapter {}", index + 1),
                     target: match format {
-                        "pdf" | "pdf-point" => crate::pdf_toc_target(index * 10),
-                        "cbz" => crate::cbz_toc_target(index * 10),
-                        "audiobook" => crate::audiobook_toc_target(index as u64 * 1000),
-                        _ => format!("chapter-{}.xhtml", index + 1),
+                        "page" => BookLocation::Page((index * 10).try_into().expect("publication page index fits u32")),
+                        "audiobook" => BookLocation::Audiobook(index as u64 * 1000),
+                        _ => format!("chapter-{}.xhtml", index + 1).into(),
                     },
                     children: vec![],
                 })
@@ -211,16 +195,14 @@ mod tests {
             let mut status = ChapterReadStatus::default();
             for index in [4, 9] {
                 let position = match format {
-                    "pdf" => ReadingPosition::pdf_page(index as u32 * 10 + 5),
-                    "pdf-point" => ReadingPosition::PdfAtPoint { page: index as u32 * 10 + 5, full_page_position: 0.5 },
-                    "cbz" => ReadingPosition::Cbz { page: index as u32 * 10 + 5, full_page_position: 0.5 },
-                    "audiobook" => ReadingPosition::Audiobook(index as u64 * 1000 + 500),
-                    _ => ReadingPosition::epub_cfi(&format!("epubcfi(/6/{})", (index + 1) * 2)).unwrap(),
+                    "page" => BookLocation::Page(index as u32 * 10 + 5),
+                    "audiobook" => BookLocation::Audiobook(index as u64 * 1000 + 500),
+                    _ => BookLocation::Epub(crate::EpubCfi::parse(&format!("epubcfi(/6/{})", (index + 1) * 2)).unwrap()),
                 };
                 status.update_position(&toc, &position, Some(&toc[index].target), false);
             }
             assert_eq!(status.completed, BTreeSet::from([toc[4].target.clone()]), "{format}: only the chapter navigated out of should finish");
-            assert_eq!(status.active_target(), Some(toc[9].target.as_str()));
+            assert_eq!(status.active_target(), Some(&toc[9].target));
             assert!(toc[5..9].iter().all(|chapter| !status.completed.contains(&chapter.target)), "{format}: skipped chapters must remain unread");
         }
     }
@@ -239,28 +221,21 @@ mod tests {
     }
 
     #[test]
-    fn parents_require_all_children_and_resetting_one_child_keeps_its_siblings_read() {
+    fn parents_require_all_children() {
         let leaf = |target: &str| BookTocEntry { title: target.into(), target: target.into(), children: vec![] };
         let toc = vec![BookTocEntry { title: "Book".into(), target: "book".into(), children: vec![BookTocEntry { title: "Part".into(), target: "part".into(), children: vec![leaf("one"), leaf("two")] }, leaf("three")] }, leaf("after")];
         let mut status = ChapterReadStatus::default();
-        status.update(&toc, Some("part"), false);
-        status.update(&toc, Some("after"), false);
+        status.update(&toc, Some(&"part".into()), false);
+        status.update(&toc, Some(&"after".into()), false);
         assert!(status.completed.is_empty());
-        status.update(&toc, Some("one"), false);
-        status.update(&toc, Some("after"), false);
+        status.update(&toc, Some(&"one".into()), false);
+        status.update(&toc, Some(&"after".into()), false);
         assert_eq!(status.completed, BTreeSet::from(["one".into()]));
-        status.update(&toc, Some("two"), false);
-        status.update(&toc, Some("three"), false);
-        assert!(status.completed.contains("part"));
-        assert!(!status.completed.contains("book"));
-        status.update(&toc, Some("after"), false);
-        assert!(status.completed.contains("book"));
-        status.reset_chapter(&toc, "one");
-        assert_eq!(status.completed, BTreeSet::from(["two".into(), "three".into()]));
-        assert_eq!(status.active_target(), Some("after"));
-        status.update(&toc, Some("after"), false);
-        assert!(!status.completed.contains("one"));
-        status.reset_chapter(&toc, "part");
-        assert_eq!(status.completed, BTreeSet::from(["three".into()]));
+        status.update(&toc, Some(&"two".into()), false);
+        status.update(&toc, Some(&"three".into()), false);
+        assert!(status.completed.contains(&BookLocation::from("part")));
+        assert!(!status.completed.contains(&BookLocation::from("book")));
+        status.update(&toc, Some(&"after".into()), false);
+        assert!(status.completed.contains(&BookLocation::from("book")));
     }
 }

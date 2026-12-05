@@ -7,11 +7,13 @@ edition = "2024"
 default = ["graph"]
 graph = ["canvas", "dep:ui-graph-layout"]
 canvas = ["gpui/infinite-canvas"]
-kobo = ["mobile", "dep:gpui_kobo", "dep:kobo-profile"]
-mobile = []
+kobo = ["mobile", "ui-paginator/kobo", "dep:gpui_kobo", "dep:kobo-profile"]
+mobile = ["ui-paginator/mobile"]
 
 [dependencies]
-ui-graph-layout = { path = "../../client/ui/graph-layout", optional = true }
+ui-paginator = { path = "../ui/paginator" }
+reader-types = { path = "../../client/reader-types" }
+ui-graph-layout = { path = "../ui/graph-layout", optional = true }
 html-fonts = { path = "../../../HtmlEngine/adapters/html-fonts" }
 html-style-model = { package = "skrift-style-model", path = "../../../HtmlEngine/crates/html-style-model" }
 ui-text = { path = "../ui-text" }
@@ -21,8 +23,7 @@ log = "0.4"
 base64 = "0.22"
 web-time = "1"
 library-model = { path = "../../client/library-model", default-features = false }
-operation-failure = { path = "../../client/client-protocol/crates/operation-failure", features = ["web"] }
-path-label = { path = "../../client/ui/path-label" }
+operation-failure = { path = "../../client/operation-failure", features = ["web"] }
 app-preferences = { path = "../../client/preferences" }
 gpui.workspace = true
 gpui-component.workspace = true

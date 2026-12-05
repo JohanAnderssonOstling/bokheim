@@ -36,7 +36,8 @@ fn main() {
     let backend = BackendLaunch::initialize(AppDataLocation::native_path(&directory)).expect("open isolated data");
     let reader: Option<ReaderSession> = fs::read(directory.join("profile-reader.json")).ok().map(|bytes| serde_json::from_slice(&bytes).expect("reader session"));
     gpui_platform::application().with_assets(ui_components::Assets).run(move |cx| {
-        let root = desktop_gpui::open_ui(backend, desktop_gpui::UiLaunchOptions::DESKTOP, None, None, cx).expect("open UI");
+        let (root, backend) = desktop_gpui::open_ui(backend, desktop_gpui::UiLaunchOptions::DESKTOP, None, None, cx).expect("open UI");
+        backend.start_background();
         let window = cx.windows()[0];
         cx.spawn(async move |cx| {
             let mut consumed = 0;

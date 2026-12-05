@@ -8,14 +8,15 @@ use client_platform_runtime::executor;
 pub use library_management::management::{LibraryFolderError, LibraryFolderStep, NotificationLease};
 pub(crate) mod hosting;
 
+pub use account_contract::LibraryStorage;
 pub use app::{API_SERVER_ORIGIN, METADATA_SERVER_ORIGIN, Url, api_server_url, metadata_server_url};
 pub use app::{APP_NAME, APP_NAME_LOWER};
 pub use app::{AccountSnapshot, AppClient, AppStartupState};
 pub use app::{AccountStatus, AppDataLocation, LibraryEntry, ServerBookStorageUsage, ServerLibraryStorageUsage};
-pub use client_protocol::{BackendError, Classified, Failure, WifiFailure};
+pub type StartupError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) use library_management::account::AccountSession as DeviceAccountSession;
 pub use library_management::management::LocalLibraryStorageUsage;
-pub use sync_common::storage::LibraryStorage;
+pub use operation_failure::{Classified, Failure};
 
 /// Initialize the logging system. Call this once at the start of your application.
 ///
@@ -42,7 +43,3 @@ pub(crate) use app::BackendContext;
 
 #[cfg(target_arch = "wasm32")]
 mod web;
-
-#[cfg(test)]
-#[path = "../tests/library_folder_error/tests.rs"]
-mod library_folder_error_tests;

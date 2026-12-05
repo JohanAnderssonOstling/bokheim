@@ -1,53 +1,24 @@
-//! Capability-based byte-range access to browser-backed readers.
+//! Owned byte-range access to browser-backed readers.
 
 use crate::web_storage::{FileReader, StorageError};
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    io::{Seek, SeekFrom},
-};
+use std::io::{Seek, SeekFrom};
 
-thread_local! {
-    static READERS: RefCell<HashMap<String, FileReader>> = RefCell::new(HashMap::new());
-}
-
-/// The public description of a registered reader. This is safe to send over
-/// the library protocol; the reader itself remains a thread-local resource.
-pub struct ReaderSource {
-    pub capability: String,
-    pub length: u64,
-}
-
-/// Keeps a browser reader registered until the owning subscription is dropped.
+/// Pins a stored generation until the owning subscription is dropped.
 pub struct ReaderLease {
-    capability: String,
+    reader: FileReader,
 }
 
-impl Drop for ReaderLease {
-    fn drop(&mut self) {
-        let capability = self.capability.clone();
-        client_platform_runtime::executor::storage_cleanup(move || {
-            READERS.with(|readers| readers.borrow_mut().remove(&capability));
-        });
+impl ReaderLease {
+    pub fn new(mut reader: FileReader) -> Result<(u64, Self), StorageError> {
+        let length = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(0))?;
+        Ok((length, Self { reader }))
     }
-}
 
-pub fn register(mut reader: FileReader) -> Result<(ReaderSource, ReaderLease), StorageError> {
-    let length = reader.seek(SeekFrom::End(0)).map_err(StorageError::from)?;
-    reader.seek(SeekFrom::Start(0)).map_err(StorageError::from)?;
-    let capability = uuid::Uuid::new_v4().to_string();
-    let lease = ReaderLease { capability: capability.clone() };
-    READERS.with(|readers| readers.borrow_mut().insert(capability.clone(), reader));
-    Ok((ReaderSource { capability, length }, lease))
-}
-
-pub fn read_range(capability: &str, offset: u64, length: usize) -> Result<Vec<u8>, StorageError> {
-    if length > 256 * 1024 {
-        return Err("book range exceeds limit".into());
+    pub fn read_range(&mut self, offset: u64, length: usize) -> Result<Vec<u8>, StorageError> {
+        if length > 256 * 1024 {
+            return Err("book range exceeds limit".into());
+        }
+        crate::reader::read_range(&mut self.reader, offset, length).map_err(StorageError::from)
     }
-    READERS.with(|readers| {
-        let mut readers = readers.borrow_mut();
-        let reader = readers.get_mut(capability).ok_or("book source closed; reopen the book")?;
-        crate::reader::read_range(reader, offset, length).map_err(StorageError::from)
-    })
 }

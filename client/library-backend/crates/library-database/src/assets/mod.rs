@@ -7,7 +7,7 @@ mod presence;
 mod transfer;
 pub(crate) mod uploads;
 
-pub use uploads::{BookStorageMetadata, BookUploadSnapshot};
+pub use uploads::BookUploadSnapshot;
 
 use content_address::{BookId, ContentHash};
 use include_sqlite_sql::include_sql;

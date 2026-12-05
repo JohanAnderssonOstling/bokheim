@@ -2,57 +2,45 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-mod annotation_aliases;
-pub use annotation_aliases::annotation_alias_controls;
-mod annotation_editor;
-pub use annotation_editor::{
-    ANNOTATION_EDITOR_MAX_HEIGHT, ANNOTATION_EDITOR_WIDTH_REM, AnnotationEditorTarget, EditorBook, RecurringEditorContext, annotation_editor_controls, annotation_editor_passage, annotation_note_input, recurring_annotation_editor_controls,
-};
+use reader::annotation_editor;
+pub use annotation_editor::{ANNOTATION_EDITOR_MAX_HEIGHT, ANNOTATION_EDITOR_WIDTH_REM, annotation_editor_passage, annotation_note_input, recurring_scope_label};
 
 pub mod account;
 pub mod assets;
 pub mod audiobook;
-mod book_metadata;
-pub mod book_overlay;
-mod book_transfer_error;
-pub mod browse_profile;
+pub mod book;
+pub use book::overlay as book_overlay;
+use book::transfer_error as book_transfer_error;
+pub use browser::profile as browse_profile;
 pub mod browser;
-pub mod browser_download;
-pub mod browser_start;
-mod button;
-pub mod buttons;
-pub mod contents;
-pub mod detail;
+pub use browser::downloads as browser_download;
+pub use browser::start as browser_start;
+pub mod standard;
+pub use standard::{button, buttons, layout, menu_items, modal, responsive, scroll, searchable_picker, settings_choice, settings_stepper, tokens, trail};
+pub use book::contents;
 mod errors;
+use browser::folder_picker;
 mod fonts;
 mod languages;
-pub use languages::LANGUAGE_NAMES;
+pub use languages::{LANGUAGES, translation_languages};
 #[cfg(all(feature = "graph", not(feature = "kobo")))]
 pub mod graph;
 #[cfg(all(feature = "canvas", not(feature = "kobo")))]
 pub mod infinite_canvas;
 pub mod keyboard;
-pub mod keyboard_settings;
-mod keyboard_shortcut_editor;
-pub mod layout;
+pub use keyboard::settings as keyboard_settings;
+use keyboard::shortcut_editor as keyboard_shortcut_editor;
 pub mod library;
-mod menu_items;
-pub mod modal;
-#[cfg(test)]
-mod overlay_tests;
-pub mod player_dock;
+mod paginator;
+pub use paginator::*;
+pub use audiobook::player_dock;
 pub mod reader;
-pub mod responsive;
-pub mod scroll;
-pub mod settings_choice;
-pub mod settings_stepper;
+use reader::reading_ruler;
 pub mod swipe;
 pub mod theme;
-pub mod theme_picker;
-pub mod tokens;
+pub use theme::picker as theme_picker;
 mod touchpad;
-pub mod trail;
-pub mod trash;
+pub use browser::trash;
 
 pub use account::*;
 pub use assets::*;
@@ -62,12 +50,13 @@ pub use book_transfer_error::book_transfer_error_message;
 pub use browser::*;
 pub use browser_download::*;
 pub use browser_start::*;
-pub use button::Button;
+pub use button::*;
 pub use buttons::*;
 pub use contents::*;
-pub use detail::*;
-pub use errors::{AccountAction, authentication_error, user_facing_error, wifi_error_message};
+pub use errors::{AccountAction, authentication_error, user_facing_error};
+pub use folder_picker::*;
 pub use fonts::{
+    width_in_ch,
     BundledFontLoader, BundledFontRequest, CJK_FONT_FAMILY, FontCatalog, FontPicker, FontPickerEvent, SystemFontFamilies, bundled_font_loader, configured_ui_font_name, ensure_bundled_font, ensure_cjk_fonts, ensure_text_fonts,
     equal_choice_group_width, interface_label_width, register_fonts, register_interface_fonts,
 };
@@ -82,12 +71,13 @@ pub use layout::*;
 pub use library::*;
 pub use menu_items::*;
 pub use modal::*;
-pub use operation_failure::{Classified, Failure, WifiFailure};
-pub use path_label::path_label;
+pub use operation_failure::{Classified, Failure};
 pub use player_dock::*;
 pub use reader::*;
+pub use reading_ruler::{ReadingRulerState, reading_ruler_controls};
 pub use responsive::*;
 pub use scroll::*;
+pub use searchable_picker::{PickerPopoverOptions, SearchablePicker};
 pub use settings_choice::*;
 pub use settings_stepper::*;
 pub use swipe::*;
@@ -97,6 +87,7 @@ pub use tokens::*;
 pub use touchpad::TouchpadNavigation;
 pub use trail::*;
 pub use trash::*;
+pub use ui_text::path_label;
 #[cfg(feature = "kobo")]
 pub mod kobo;
 
@@ -107,3 +98,6 @@ pub use fonts::{InterfaceFontFace, interface_font_faces};
 
 mod image_save;
 pub use image_save::{image_saving_available, save_image};
+
+use library::labels as library_labels;
+pub use library_labels::{browse_book_sort_label, browse_chip_sort_label, browse_location_label, library_file_type_label};

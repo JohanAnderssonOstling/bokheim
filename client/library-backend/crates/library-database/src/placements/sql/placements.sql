@@ -54,9 +54,6 @@ WHERE dir_id = :destination_dir_id AND book_row_id = (SELECT row_id FROM book WH
   AND EXISTS(SELECT 1 FROM book_dir source
              WHERE source.dir_id = :source_dir_id AND source.book_row_id = book_dir.book_row_id AND source.size_bytes IS NOT NULL);
 
--- name: placements_live_folders?
-SELECT id,parent_id,name FROM dir WHERE deleted_at IS NULL AND id!=parent_id;
-
 -- name: copy_directory_record_select?
 -- param: dir_id: &str
 SELECT name FROM dir WHERE id=:dir_id AND deleted_at IS NULL;
@@ -154,17 +151,21 @@ WHERE bd.dir_id IN (SELECT value FROM json_each(:subtree)) AND bd.deleted_at IS 
   AND NOT EXISTS(SELECT 1 FROM book_dir outside WHERE outside.book_row_id=book.row_id AND outside.deleted_at IS NULL
                  AND outside.dir_id NOT IN (SELECT value FROM json_each(:subtree)));
 
--- name: placement_expects_hash ->
--- param: dir_id: &str
--- param: content_hash: &BookId
+-- name: book_at_path?
+-- param: folders: &str
 -- param: file_name: &str
-SELECT EXISTS(SELECT 1 FROM book_dir JOIN book ON book.row_id = book_dir.book_row_id WHERE book_dir.dir_id = :dir_id AND book.content_hash = :content_hash AND book_dir.file_name = :file_name AND book_dir.deleted_at IS NULL AND book.deleted_at IS NULL);
-
--- name: book_at_placement?
--- param: dir_id: &str
--- param: file_name: &str
-SELECT book.content_hash FROM book_dir JOIN book ON book.row_id = book_dir.book_row_id
-WHERE book_dir.dir_id = :dir_id AND book_dir.file_name = :file_name
+-- param: root_id: &str
+WITH RECURSIVE path(id,depth) AS (
+    SELECT id,0 FROM dir WHERE id=:root_id AND deleted_at IS NULL
+    UNION ALL
+    SELECT child.id,parent.depth+1 FROM path parent
+    JOIN dir child ON child.parent_id=parent.id AND child.name=json_extract(:folders,'$['||parent.depth||']')
+    WHERE child.deleted_at IS NULL AND child.id!=child.parent_id
+)
+SELECT book.content_hash,path.id FROM path
+CROSS JOIN book_dir ON book_dir.dir_id=path.id AND book_dir.file_name=:file_name
+CROSS JOIN book ON book.row_id=book_dir.book_row_id
+WHERE path.depth=json_array_length(:folders)
   AND book_dir.deleted_at IS NULL AND book.deleted_at IS NULL LIMIT 1;
 
 -- name: placements_child_directory?

@@ -1,19 +1,16 @@
-//! GPUI state scoped to the selected library.
+//! Library workflows and GPUI state shared by browser pages and navigation.
 
+pub(crate) mod browser;
 mod context;
-mod undo;
+mod imports;
 mod update_bridge;
 
-#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "kobo")))]
-pub(crate) use context::empty_detail;
-pub(crate) use context::{LibraryContext, OpenBook};
-pub(crate) use undo::{UndoEntry, UndoStack, UndoStep};
+pub(crate) use context::LibraryContext;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use imports::import_update;
+pub(crate) use imports::{present_import, watch_import};
+pub(crate) use library_backend::client::undo::{UndoEntry, UndoStack};
 pub(crate) use update_bridge::LibraryAnnotationsChanged;
-pub(crate) use update_bridge::{CoverSubscription, DownloadSubscription, LibraryContentsChanged, LibraryDownloadChanged, LibraryFileActionsChanged, LibraryUpdateBridge, initial_download_state};
+pub(crate) use update_bridge::{LibraryContentsChanged, LibraryFileActionsChanged, LibraryUpdateBridge, initial_download_state};
 
-/// How selected books or folders are placed in their chosen destination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FolderPlacement {
-    Copy,
-    Move,
-}
+pub(crate) use library_backend::client::organization::FolderPlacement;

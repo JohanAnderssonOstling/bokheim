@@ -1,8 +1,8 @@
 //! Browser storage adapter for the shared immutable taxonomy lifecycle.
 use super::download_bundle;
+use crate::StartupError;
 use crate::executor::spawn_detached;
-use client_platform_web::web_storage;
-use client_protocol::BackendError;
+use client_platform_runtime::web::{cpu_host, reserve_database_capacity, web_storage};
 use std::path::Path;
 use subject_projection::{installed, runtime_format};
 use update_client::{
@@ -29,12 +29,12 @@ impl Store for BrowserStore {
     }
 }
 
-fn publish(selected: &Selection) -> Result<(), BackendError> {
-    let record = serde_json::to_string(selected).map_err(BackendError::operation)?;
-    web_storage::publish_reference_database(RECORD, &record).map_err(BackendError::operation)
+fn publish(selected: &Selection) -> Result<(), StartupError> {
+    let record = serde_json::to_string(selected)?;
+    web_storage::publish_reference_database(RECORD, &record).map_err(StartupError::from)
 }
 
-pub(crate) async fn install() -> Result<(), BackendError> {
+pub(crate) async fn install() -> Result<(), StartupError> {
     let bundled_release = installed::BUNDLED_RELEASE_ID;
     let bundled_path = format!("taxonomy-{}.sqlite3", installed::bundled_source().replace(':', "-"));
     let stored = web_storage::reference_database(RECORD)?.and_then(|record| serde_json::from_str::<Selection>(&record).ok());
@@ -46,7 +46,7 @@ pub(crate) async fn install() -> Result<(), BackendError> {
             if reference.validate().is_err() {
                 let image = download_bundle(STORED).await?;
                 installed::validate_image(&image, (reference.release, reference.format))?;
-                client_platform_web::reserve_database_capacity(1).await?;
+                reserve_database_capacity(1).await?;
                 web_storage::import_reference_database(&reference.path, &image)?;
             }
             Selection::new(reference)
@@ -59,7 +59,7 @@ pub(crate) async fn install() -> Result<(), BackendError> {
     }
     web_storage::prune_reference_databases_except("taxonomy-", &retained)?;
     if let Some(artifact) = &selected.current.artifact {
-        client_platform_web::cpu_host::set_taxonomy(artifact.clone());
+        cpu_host::set_taxonomy(artifact.clone());
     }
     installed::activate(Path::new(&selected.current.path))?;
     spawn_detached(async move {
@@ -70,15 +70,15 @@ pub(crate) async fn install() -> Result<(), BackendError> {
     Ok(())
 }
 
-pub async fn install_bundled_matching() -> Result<(), BackendError> {
-    installed::install_snapshot(&download_bundle(STORED).await?).map_err(BackendError::operation)
+pub async fn install_bundled_matching() -> Result<(), StartupError> {
+    installed::install_snapshot(&download_bundle(STORED).await?).map_err(StartupError::from)
 }
 
-async fn download_newer(selected: Selection) -> Result<(), BackendError> {
+async fn download_newer(selected: Selection) -> Result<(), StartupError> {
     let config = DiscoveryConfig::bundled()?;
-    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(BackendError::operation)?.as_secs();
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH)?.as_secs();
     let mut device = DeviceVersion {
-        application: update_client::APPLICATION_VERSION.parse().map_err(BackendError::operation)?,
+        application: update_client::APPLICATION_VERSION.parse()?,
         schema: library_database::LIBRARY_SCHEMA_VERSION as u32,
         taxonomy_formats: subject_projection::runtime_format::DOWNLOAD_FORMATS.to_vec(),
         taxonomy_release: selected.current.release,
@@ -119,7 +119,7 @@ async fn download_newer(selected: Selection) -> Result<(), BackendError> {
             }
         };
         update_client::taxonomy::validate_download(&snapshot, release)?;
-        client_platform_web::reserve_database_capacity(1).await?;
+        reserve_database_capacity(1).await?;
         web_storage::import_reference_database(&reference.path, &snapshot)?;
     }
     if updates.needs_preparation() {

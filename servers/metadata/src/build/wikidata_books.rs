@@ -28,7 +28,7 @@ fn books(c: &Connection, isbn: &str) -> Result<Vec<WikidataBookEvidence>, Metada
     let mut stmt = c.prepare_cached("SELECT book FROM isbn WHERE isbn13=?1 ORDER BY book LIMIT 65").map_err(error)?;
     let ids = stmt.query_map([isbn], |r| r.get::<_, String>(0)).map_err(error)?.collect::<Result<Vec<_>, _>>().map_err(error)?;
     if ids.len() > 64 {
-        return Err(MetadataError("Wikidata ISBN candidate limit exceeded; refusing a partial identity result".into()));
+        return Err(MetadataError::from("Wikidata ISBN candidate limit exceeded; refusing a partial identity result"));
     }
     let mut result = Vec::new();
     for id in ids {
@@ -41,7 +41,7 @@ fn books(c: &Connection, isbn: &str) -> Result<Vec<WikidataBookEvidence>, Metada
             .map_err(error)?;
         let ids = stmt.query_map([isbn, &id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(error)?.collect::<Result<Vec<_>, _>>().map_err(error)?;
         if ids.len() > 128 {
-            return Err(MetadataError("Wikidata author candidate limit exceeded".into()));
+            return Err(MetadataError::from("Wikidata author candidate limit exceeded"));
         }
         for (qid, source) in ids {
             book.authors.push(profile(c, &qid, &source)?);
@@ -55,7 +55,7 @@ fn books(c: &Connection, isbn: &str) -> Result<Vec<WikidataBookEvidence>, Metada
             .collect::<Result<_, _>>()
             .map_err(error)?;
         if book.classifications.len() > 128 {
-            return Err(MetadataError("Wikidata classification evidence limit exceeded".into()));
+            return Err(MetadataError::from("Wikidata classification evidence limit exceeded"));
         }
         result.push(book);
     }
@@ -229,7 +229,7 @@ pub(crate) fn reconcile(c: &Connection, core: &Connection, authors: &mut [Author
                 wd.open_library_author_id = Some(authors[index].open_library_author_id.clone());
                 wd.shared_work_count = count;
                 if accepted {
-                    let id = AuthorIdentifier { authority: "wikidata".into(), value: wd.wikidata_id.clone() };
+                    let id = AuthorityIdentifier { authority: "wikidata".into(), value: wd.wikidata_id.clone() };
                     if !authors[index].identifiers.contains(&id) {
                         authors[index].identifiers.push(id);
                     }
@@ -245,8 +245,8 @@ fn wd_author(author: &WikidataAuthorEvidence, position: usize) -> AuthorMetadata
     AuthorMetadata {
         open_library_author_id: String::new(),
         name: author.name.clone(),
-        identifiers: vec![AuthorIdentifier { authority: "wikidata".into(), value: author.wikidata_id.clone() }],
-        source: AuthorSource::Work,
+        identifiers: vec![AuthorityIdentifier { authority: "wikidata".into(), value: author.wikidata_id.clone() }],
+        source: EvidenceScope::Work,
         position: position as u32,
     }
 }
@@ -265,7 +265,7 @@ pub(crate) fn direct_codes(book: &WikidataBookEvidence, isbn: &str) -> Vec<Class
             Some(Classification {
                 scheme,
                 notation,
-                source: if c.source_entity == book.wikidata_id { ClassificationSource::ExactEdition } else { ClassificationSource::Work },
+                source: if c.source_entity == book.wikidata_id { EvidenceScope::ExactEdition } else { EvidenceScope::Work },
                 evidence: vec![ClassificationEvidence {
                     method: metadata_contract::ClassificationMethod::WikidataDirect { entity: c.source_entity.clone(), property: c.property.clone() },
                     isbn13: isbn.into(),
@@ -333,7 +333,7 @@ mod tests {
         c
     }
     fn ol(name: &str, id: &str) -> AuthorMetadata {
-        AuthorMetadata { open_library_author_id: id.into(), name: Some(name.into()), identifiers: Vec::new(), source: AuthorSource::Work, position: 0 }
+        AuthorMetadata { open_library_author_id: id.into(), name: Some(name.into()), identifiers: Vec::new(), source: EvidenceScope::Work, position: 0 }
     }
     fn wd(name: &str, qid: &str) -> WikidataAuthorEvidence {
         WikidataAuthorEvidence { name: Some(name.into()), wikidata_id: qid.into(), identity_match: "unlinked".into(), ..Default::default() }
@@ -351,9 +351,9 @@ mod tests {
         let c = index();
         let core = core();
         let mut authors = vec![ol("Pen Name", "OL1A")];
-        authors[0].identifiers.push(AuthorIdentifier { authority: "isni".into(), value: "0000 0001 2281 955X".into() });
+        authors[0].identifiers.push(AuthorityIdentifier { authority: "isni".into(), value: "0000 0001 2281 955X".into() });
         let mut author = wd("Different legal name", "Q1");
-        author.identifiers.push(WikidataAuthorityId { authority: "isni".into(), value: "000000012281955X".into() });
+        author.identifiers.push(AuthorityIdentifier { authority: "isni".into(), value: "000000012281955X".into() });
         let mut books = book(author.clone());
         reconcile(&c, &core, &mut authors, &mut books).unwrap();
         assert_eq!(books[0].authors[0].identity_match, "authority");
@@ -367,8 +367,8 @@ mod tests {
         assert_eq!(authors[0].identifiers.len(), 1);
         c.execute("DELETE FROM ol_profile", []).unwrap();
         author.birth_year = None;
-        author.identifiers.push(WikidataAuthorityId { authority: "viaf".into(), value: "999".into() });
-        authors[0].identifiers.push(AuthorIdentifier { authority: "viaf".into(), value: "111".into() });
+        author.identifiers.push(AuthorityIdentifier { authority: "viaf".into(), value: "999".into() });
+        authors[0].identifiers.push(AuthorityIdentifier { authority: "viaf".into(), value: "111".into() });
         let mut books = book(author);
         reconcile(&c, &core, &mut authors, &mut books).unwrap();
         assert_eq!(books[0].authors[0].identity_match, "conflict");
@@ -398,12 +398,12 @@ mod tests {
         let c = index();
         let core = core();
         let mut authors = vec![ol("Alex Smith", "OL1A"), ol("Jane Jones", "OL2A")];
-        authors[0].identifiers.push(AuthorIdentifier { authority: "viaf".into(), value: "100".into() });
-        authors[1].identifiers.push(AuthorIdentifier { authority: "viaf".into(), value: "200".into() });
+        authors[0].identifiers.push(AuthorityIdentifier { authority: "viaf".into(), value: "100".into() });
+        authors[1].identifiers.push(AuthorityIdentifier { authority: "viaf".into(), value: "200".into() });
         let mut a = wd("Jane Jones", "Q2");
-        a.identifiers.push(WikidataAuthorityId { authority: "viaf".into(), value: "200".into() });
+        a.identifiers.push(AuthorityIdentifier { authority: "viaf".into(), value: "200".into() });
         let mut b = wd("Alex Smith", "Q1");
-        b.identifiers.push(WikidataAuthorityId { authority: "viaf".into(), value: "100".into() });
+        b.identifiers.push(AuthorityIdentifier { authority: "viaf".into(), value: "100".into() });
         let mut books = book(a);
         books[0].authors.push(b.clone());
         reconcile(&c, &core, &mut authors, &mut books).unwrap();

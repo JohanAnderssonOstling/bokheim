@@ -1,12 +1,12 @@
 use crate::cleanup::{lock_publication, repair_unbound_aliases};
 use crate::{BookStorageUsage, LibraryStorageUsage, StorageUsage};
+use content_address::ContentHash;
 use server_asset_store::{AssetError, AssetKind, FsAssetStore, PreparedCatalogBook};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use sync_common::api::assets::{BlobManifestEntry, BlobManifestRejectionReason, BlobManifestResponse, RejectedBlobManifestEntry};
 use sync_common::{BookId, LibraryId};
-use content_address::ContentHash;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BookUploadReservation {
@@ -66,11 +66,7 @@ async fn require_cloud_storage(transaction: &mut Transaction<'_, Postgres>, user
     let phase_started = Instant::now();
     let enabled: Option<bool> = sqlx::query_scalar(include_str!("sql/cloud_storage/require_enabled.sql")).bind(library.to_string()).bind(user).fetch_optional(&mut **transaction).await.map_err(storage)?;
     tracing::debug!(target: "sync_performance", phase = "asset_library_authorize", elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
-    if enabled == Some(true) {
-        Ok(())
-    } else {
-        Err(AssetError::Forbidden)
-    }
+    if enabled == Some(true) { Ok(()) } else { Err(AssetError::Forbidden) }
 }
 
 async fn ensure_account(transaction: &mut Transaction<'_, Postgres>, user_id: &str) -> Result<(), AssetError> {
@@ -145,9 +141,10 @@ async fn insert_blob_object(transaction: &mut Transaction<'_, Postgres>, hash: &
     let hash_str = hash.as_bytes();
     let canonical: Option<Vec<u8>> = sqlx::query_scalar("INSERT INTO canonical_blob_object(byte_checksum,size_bytes) VALUES($1,$2) ON CONFLICT(byte_checksum) DO UPDATE SET size_bytes=canonical_blob_object.size_bytes WHERE canonical_blob_object.size_bytes=excluded.size_bytes RETURNING byte_checksum")
         .bind(checksum.as_bytes().as_slice()).bind(size_bytes).fetch_optional(&mut **transaction).await.map_err(storage)?;
-    if canonical.is_none() { return Err(AssetError::HashMismatch); }
-    let inserted: Option<Vec<u8>> = sqlx::query_scalar(include_str!("sql/assets/insert_blob_object.sql"))
-        .bind(hash_str).bind(size_bytes).bind(checksum.as_bytes().as_slice()).fetch_optional(&mut **transaction).await.map_err(storage)?;
+    if canonical.is_none() {
+        return Err(AssetError::HashMismatch);
+    }
+    let inserted: Option<Vec<u8>> = sqlx::query_scalar(include_str!("sql/assets/insert_blob_object.sql")).bind(hash_str).bind(size_bytes).bind(checksum.as_bytes().as_slice()).fetch_optional(&mut **transaction).await.map_err(storage)?;
     if inserted.is_some() {
         Ok(())
     } else {
@@ -156,20 +153,30 @@ async fn insert_blob_object(transaction: &mut Transaction<'_, Postgres>, hash: &
     }
 }
 
-async fn link_canonical_revision(transaction: &mut Transaction<'_,Postgres>, store: &FsAssetStore, destination: BookId, checksum: ContentHash, size: u64) -> Result<bool,AssetError> {
-    let canonical = BookId::from(checksum);
-    if canonical != destination && store.link_book_revision(&canonical,&destination,checksum,size).await? { return Ok(true); }
-    let sources: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_hash FROM blob_object WHERE byte_checksum=$1 AND content_hash<>$2 ORDER BY content_hash").bind(checksum.as_bytes().as_slice()).bind(destination.as_bytes()).fetch_all(&mut **transaction).await.map_err(storage)?;
+async fn link_canonical_revision(transaction: &mut Transaction<'_, Postgres>, store: &FsAssetStore, destination: BookId, checksum: ContentHash, size: u64) -> Result<bool, AssetError> {
+    if store.link_book_revision(&destination, &destination, checksum, size).await? {
+        return Ok(true);
+    }
+    let sources: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_hash FROM blob_object WHERE byte_checksum=$1 AND content_hash<>$2 ORDER BY content_hash")
+        .bind(checksum.as_bytes().as_slice())
+        .bind(destination.as_bytes())
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(storage)?;
     for source in sources {
         let source = BookId::try_from(source.as_slice()).map_err(storage)?;
-        if store.link_book_revision(&source, &destination, checksum, size).await? { return Ok(true); }
+        if store.link_book_revision(&source, &destination, checksum, size).await? {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
 
 /// Negotiate ownership under the shared publication lock. Destructive orphan
 /// repair precedes it; catalog-copy consolidation follows commit via the queue.
-pub(super) async fn negotiate_books(pool: &PgPool, user_id: &str, library_id: &LibraryId, blobs: &[BlobManifestEntry], store: &FsAssetStore, mut catalog: HashMap<ContentHash, PreparedCatalogBook>) -> Result<BlobManifestResponse, AssetError> {
+pub(super) async fn negotiate_books(
+    pool: &PgPool, user_id: &str, library_id: &LibraryId, blobs: &[BlobManifestEntry], store: &FsAssetStore, mut catalog: HashMap<ContentHash, PreparedCatalogBook>,
+) -> Result<BlobManifestResponse, AssetError> {
     let books = blobs.iter().filter(|blob| blob.size_bytes > 0).map(|blob| blob.book_id).collect::<Vec<_>>();
     repair_unbound_aliases(pool, store, &books).await?;
     let mut transaction = begin_asset_transaction(pool).await?;
@@ -193,7 +200,7 @@ pub(super) async fn negotiate_books(pool: &PgPool, user_id: &str, library_id: &L
         }
         hashes.push(blob.book_id.as_bytes().to_vec());
         sizes.push(size_i64(blob.size_bytes)?);
-        checksums.push(blob.byte_checksum.or_else(|| blob.book_id.content_hash()).map(|hash| hash.as_bytes().to_vec()));
+        checksums.push(blob.byte_checksum.map(|hash| hash.as_bytes().to_vec()));
     }
     if hashes.is_empty() {
         transaction.commit().await.map_err(storage)?;
@@ -232,7 +239,7 @@ pub(super) async fn negotiate_books(pool: &PgPool, user_id: &str, library_id: &L
             continue;
         }
         // Size validation must not reveal another account's stored objects.
-        if owned && !hash.is_local() && requested_checksum == stored_checksum && stored_size.is_some_and(|size| size != requested_size) {
+        if owned && requested_checksum == stored_checksum && stored_size.is_some_and(|size| size != requested_size) {
             response.rejected.push(RejectedBlobManifestEntry { book_id: hash, reason: BlobManifestRejectionReason::SizeMismatch });
             continue;
         }
@@ -246,10 +253,14 @@ pub(super) async fn negotiate_books(pool: &PgPool, user_id: &str, library_id: &L
                         catalog_hashes.push(checksum.as_bytes().to_vec());
                     }
                     response.owned.push(hash);
-                } else if link_canonical_revision(&mut transaction,store,hash,checksum,size).await? {
+                } else if link_canonical_revision(&mut transaction, store, hash, checksum, size).await? {
                     response.owned.push(hash);
-                } else { response.upload.push(hash); }
-            } else { response.upload.push(hash); }
+                } else {
+                    response.upload.push(hash);
+                }
+            } else {
+                response.upload.push(hash);
+            }
             continue;
         }
         if canonical_owned {
@@ -263,12 +274,16 @@ pub(super) async fn negotiate_books(pool: &PgPool, user_id: &str, library_id: &L
                     catalog_hashes.push(checksum.as_bytes().to_vec());
                 }
                 true
-            } else { link_canonical_revision(&mut transaction,store,hash,checksum,requested_size as u64).await? };
+            } else {
+                link_canonical_revision(&mut transaction, store, hash, checksum, requested_size as u64).await?
+            };
             if linked {
-                insert_blob_object(&mut transaction,&hash,requested_size,checksum).await?;
+                insert_blob_object(&mut transaction, &hash, requested_size, checksum).await?;
                 sqlx::query(include_str!("sql/assets/insert_charge_idempotent.sql")).bind(user_id).bind(hash.as_bytes()).execute(&mut *transaction).await.map_err(storage)?;
                 response.owned.push(hash);
-            } else { response.upload.push(hash); }
+            } else {
+                response.upload.push(hash);
+            }
             continue;
         }
         if reservation_id.is_some() {
@@ -299,8 +314,12 @@ pub(super) async fn negotiate_books(pool: &PgPool, user_id: &str, library_id: &L
         } else {
             // This is an admission preview. The ordinary PUT reservation makes
             // the quota decision durable immediately before bytes are accepted.
-            if preview_size.is_none() { available -= requested_size; }
-            if let Some(checksum) = requested_checksum { previewed.insert(checksum, requested_size); }
+            if preview_size.is_none() {
+                available -= requested_size;
+            }
+            if let Some(checksum) = requested_checksum {
+                previewed.insert(checksum, requested_size);
+            }
             response.upload.push(hash);
         }
     }
@@ -310,8 +329,7 @@ pub(super) async fn negotiate_books(pool: &PgPool, user_id: &str, library_id: &L
         sqlx::query(include_str!("sql/cloud_storage/claim_batch.sql")).bind(library_id.to_string()).bind(user_id).bind(&owned_hashes).execute(&mut *transaction).await.map_err(storage)?;
     }
     if !catalog_hashes.is_empty() {
-        sqlx::query("INSERT INTO asset_cleanup_queue(kind, content_hash) SELECT DISTINCT 'catalog', hash FROM UNNEST($1::bytea[]) AS hashes(hash)")
-            .bind(&catalog_hashes).execute(&mut *transaction).await.map_err(storage)?;
+        sqlx::query("INSERT INTO asset_cleanup_queue(kind, content_hash) SELECT DISTINCT 'catalog', hash FROM UNNEST($1::bytea[]) AS hashes(hash)").bind(&catalog_hashes).execute(&mut *transaction).await.map_err(storage)?;
     }
     transaction.commit().await.map_err(storage)?;
     Ok(response)
@@ -324,8 +342,7 @@ pub(super) async fn reserve_book_upload(pool: &PgPool, user_id: &str, library_id
     ensure_account(&mut transaction, user_id).await?;
     expire_reservations(&mut transaction, user_id).await?;
     let hash_str = hash.as_bytes();
-    let admission = sqlx::query(include_str!("sql/assets/inspect_upload_admission.sql"))
-        .bind(user_id).bind(hash_str).bind(checksum.as_bytes().as_slice()).fetch_one(&mut *transaction).await.map_err(storage)?;
+    let admission = sqlx::query(include_str!("sql/assets/inspect_upload_admission.sql")).bind(user_id).bind(hash_str).bind(checksum.as_bytes().as_slice()).fetch_one(&mut *transaction).await.map_err(storage)?;
     let owned: bool = admission.try_get("owned").map_err(storage)?;
     if owned {
         transaction.commit().await.map_err(storage)?;
@@ -355,8 +372,7 @@ pub(super) async fn reserve_book_upload(pool: &PgPool, user_id: &str, library_id
 pub(super) async fn abort_book_upload(pool: &PgPool, reservation: &BookUploadReservation) -> Result<(), AssetError> {
     let mut transaction = pool.begin().await.map_err(storage)?;
     ensure_account(&mut transaction, &reservation.user_id).await?;
-    sqlx::query(include_str!("sql/assets/abort_reservation.sql"))
-        .bind(&reservation.id).bind(&reservation.user_id).execute(&mut *transaction).await.map_err(storage)?;
+    sqlx::query(include_str!("sql/assets/abort_reservation.sql")).bind(&reservation.id).bind(&reservation.user_id).execute(&mut *transaction).await.map_err(storage)?;
     transaction.commit().await.map_err(storage)
 }
 
@@ -378,8 +394,7 @@ async fn require_thumbnail_book(transaction: &mut Transaction<'_, Postgres>, lib
 pub(super) async fn validate_thumbnail(pool: &PgPool, user_id: &str, library_id: &LibraryId, hash: &BookId, size_bytes: u64) -> Result<(), AssetError> {
     // A single snapshot checks ownership and lifecycle without a read-only
     // transaction's BEGIN/COMMIT round trips or any lifecycle row locks.
-    let present: Option<bool> = sqlx::query_scalar(include_str!("sql/assets/thumbnail_read_access.sql"))
-        .bind(library_id.to_string()).bind(user_id).bind(hash.as_bytes()).fetch_optional(pool).await.map_err(storage)?;
+    let present: Option<bool> = sqlx::query_scalar(include_str!("sql/assets/thumbnail_read_access.sql")).bind(library_id.to_string()).bind(user_id).bind(hash.as_bytes()).fetch_optional(pool).await.map_err(storage)?;
     let present = present.ok_or(AssetError::Forbidden)?;
     if size_bytes > sync_common::MAX_THUMBNAIL_BYTES {
         return Err(AssetError::TooLarge { limit: sync_common::MAX_THUMBNAIL_BYTES });
@@ -443,10 +458,14 @@ pub(super) async fn finish_book_upload(transaction: &mut Transaction<'_, Postgre
     insert_blob_object(transaction, hash, size_i64(actual)?, checksum).await?;
     let charged = sqlx::query(include_str!("sql/assets/insert_charge_idempotent.sql")).bind(user).bind(hash.as_bytes()).execute(&mut **transaction).await.map_err(storage)?.rows_affected() == 1;
     if let BookUploadAdmission::Reserved(reservation) = admission {
-        if actual != reservation.expected_size_bytes { return Err(AssetError::LengthMismatch { expected: reservation.expected_size_bytes, actual }); }
+        if actual != reservation.expected_size_bytes {
+            return Err(AssetError::LengthMismatch { expected: reservation.expected_size_bytes, actual });
+        }
         let released: Option<i64> = sqlx::query_scalar(include_str!("sql/assets/delete_reservation_by_id_and_user_returning_size.sql")).bind(&reservation.id).bind(user).fetch_optional(&mut **transaction).await.map_err(storage)?;
         let released = released.ok_or_else(|| AssetError::Storage("book upload reservation expired".into()))?;
-        if released != size_i64(actual)? { return Err(AssetError::LengthMismatch { expected: released.max(0) as u64, actual }); }
+        if released != size_i64(actual)? {
+            return Err(AssetError::LengthMismatch { expected: released.max(0) as u64, actual });
+        }
         sqlx::query(include_str!("sql/assets/finish_upload_update_account.sql")).bind(user).bind(released).bind(charged).execute(&mut **transaction).await.map_err(storage)?;
     } else if charged {
         // Ownership may have been released while the body was streaming.

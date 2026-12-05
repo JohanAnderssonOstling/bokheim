@@ -184,33 +184,20 @@ fn temporary_service_loss_keeps_recovery_polling_for_an_enabled_radio() {
 }
 
 #[test]
-fn connection_waits_for_status_changes_and_unchanged_snapshots_do_not_wake_observers() {
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-    let (sender, receiver) = watch::channel(Snapshot::default());
-    let mut observer = receiver.clone();
-    let waiting = wait_for_connection_changes(receiver);
-    let mut waiting = pin!(waiting);
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+fn unchanged_snapshots_do_not_wake_observers() {
+    let (sender, mut observer) = watch::channel(Snapshot::default());
     publish_snapshot(&sender, &Snapshot::default());
     assert!(!observer.has_changed().unwrap());
     let mut snapshot = Snapshot { phase: Phase::ObtainingAddress, ..Snapshot::default() };
     publish_snapshot(&sender, &snapshot);
     assert!(observer.has_changed().unwrap());
     observer.borrow_and_update();
-    assert!(waiting.as_mut().poll(&mut cx).is_pending());
     snapshot.phase = Phase::Connected;
     publish_snapshot(&sender, &snapshot);
-    assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    assert!(observer.has_changed().unwrap());
     observer.borrow_and_update();
     publish_snapshot(&sender, &snapshot);
     assert!(!observer.has_changed().unwrap());
-    snapshot.phase = Phase::Off;
-    publish_snapshot(&sender, &snapshot);
-    let mut offline_again = pin!(wait_for_connection_changes(observer));
-    assert!(offline_again.as_mut().poll(&mut cx).is_pending());
 }
 
 #[test]

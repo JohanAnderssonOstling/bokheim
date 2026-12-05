@@ -23,14 +23,6 @@ DELETE FROM local_file_projection WHERE dir_id=:dir_id AND content_hash=:content
 -- param: relative_path: &SqlParam<'_>
 SELECT dir_id FROM local_file_projection WHERE content_hash=:content_hash AND relative_path=:relative_path;
 
--- name: observations_purge_work ->
--- param: content_hash: &SqlParam<'_>
-SELECT id FROM local_purge_work WHERE content_hash=:content_hash;
-
--- name: observations_has_file_work ->
--- param: content_hash: &SqlParam<'_>
-SELECT EXISTS(SELECT 1 FROM local_file_work WHERE content_hash=:content_hash);
-
 -- name: observations_directory_path ->
 -- param: dir_id: &SqlParam<'_>
 SELECT '/' || ltrim(relative_path,'/') FROM local_directory_projection WHERE dir_id=:dir_id;

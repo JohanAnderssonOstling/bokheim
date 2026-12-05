@@ -1,7 +1,5 @@
 //! Start Linux writeback while the importer copies and inspects other books.
 //! These are optional hints; the batch's final filesystem sync provides durability.
-#[cfg(not(target_arch = "wasm32"))]
-use client_platform_runtime::filesystem as fs;
 use client_platform_runtime::filesystem::File;
 use std::io::{self, Error, ErrorKind};
 use std::sync::mpsc::{self, SyncSender};

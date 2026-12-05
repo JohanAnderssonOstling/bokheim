@@ -7,17 +7,17 @@ use std::{
 };
 
 use axum::{
-    extract::State,
-    http::{header, HeaderMap, StatusCode},
-    routing::get,
     Router,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    routing::get,
 };
-use book_access::{remote_file, AsyncBookSource, FetchFuture, RemoteFileError, SparseBookSource};
+use book_access::{AsyncBookSource, FetchFuture, RemoteFileError, SparseBookSource, remote_file};
 use book_content::{Book, BookFormat, EpubOpeningPlan, ReadingBook};
+use content_address::BookId;
 use server_asset_store::{AssetKind, StoredAsset};
-use sync_common::BookId;
 
-use super::{stream_asset, TransferGovernor};
+use super::{TransferGovernor, stream_asset};
 
 #[derive(Clone)]
 pub(super) struct Fixture {
@@ -65,7 +65,7 @@ fn epub(unusual_name: bool, max_comment: bool) -> Vec<u8> {
 }
 
 async fn open(bytes: Vec<u8>) -> Vec<(String, u64)> {
-    let fixture = Fixture { bytes: bytes.into(), requests: Arc::default(), hash: BookId::new(&"d".repeat(64)), legacy: false, delay_ms: 0 };
+    let fixture = Fixture { bytes: bytes.into(), requests: Arc::default(), hash: BookId::from_bytes([0xdd; 32]), legacy: false, delay_ms: 0 };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     run(fixture, listener).await
 }
@@ -73,9 +73,9 @@ async fn open(bytes: Vec<u8>) -> Vec<(String, u64)> {
 async fn run(fixture: Fixture, listener: tokio::net::TcpListener) -> Vec<(String, u64)> {
     let (reading, requests, _) = prepare(fixture, listener, true).await;
     assert_eq!(reading.document_uris().len(), 1);
-    assert_eq!(reading.document_weights.iter().sum::<u64>(), b"<html><body>Exact remote chapter</body></html>".len() as u64);
-    assert_eq!(reading.resources.read_bytes(&reading.document_uris()[0]).unwrap(), b"<html><body>Exact remote chapter</body></html>");
-    assert_eq!(reading.resources.read_bytes("style.css").unwrap(), b"body { color: black; }");
+    assert_eq!(reading.text.document_weights.iter().sum::<u64>(), b"<html><body>Exact remote chapter</body></html>".len() as u64);
+    assert_eq!(reading.text.resources.read_bytes(&reading.document_uris()[0]).unwrap(), b"<html><body>Exact remote chapter</body></html>");
+    assert_eq!(reading.text.resources.read_bytes("style.css").unwrap(), b"body { color: black; }");
     requests
 }
 
@@ -144,7 +144,7 @@ async fn maximum_zip_comment_fetches_the_directory_without_redownloading_the_tai
 
 #[tokio::test]
 async fn older_servers_fall_back_to_exact_single_ranges() {
-    let fixture = Fixture { bytes: epub(false, false).into(), requests: Arc::default(), hash: BookId::new(&"d".repeat(64)), legacy: true, delay_ms: 0 };
+    let fixture = Fixture { bytes: epub(false, false).into(), requests: Arc::default(), hash: BookId::from_bytes([0xdd; 32]), legacy: true, delay_ms: 0 };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let requests = run(fixture, listener).await;
     assert_eq!(requests.len(), 4, "{requests:?}");
@@ -162,13 +162,13 @@ async fn profile_remote_epub_fixture() {
             // Pair trials and alternate their order to limit load/order bias.
             let modes = if iteration % 2 == 0 { [false, true] } else { [true, false] };
             for optimized in modes {
-                let fixture = Fixture { bytes: bytes.clone(), requests: Arc::default(), hash: BookId::new(&"d".repeat(64)), legacy: false, delay_ms };
+                let fixture = Fixture { bytes: bytes.clone(), requests: Arc::default(), hash: BookId::from_bytes([0xdd; 32]), legacy: false, delay_ms };
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let (reading, requests, elapsed) = prepare(fixture, listener, optimized).await;
                 assert_eq!(reading.document_uris(), expected.document_uris());
-                assert_eq!(reading.document_weights, expected.document_weights);
+                assert_eq!(reading.text.document_weights, expected.text.document_weights);
                 for uri in expected.document_uris() {
-                    assert_eq!(reading.resources.read_bytes(uri).unwrap(), expected.resources.read_bytes(uri).unwrap());
+                    assert_eq!(reading.text.resources.read_bytes(uri).unwrap(), expected.text.resources.read_bytes(uri).unwrap());
                 }
                 let mode = if optimized { "zip_ranges" } else { "range_baseline" };
                 csv.push_str(&format!(
@@ -177,7 +177,7 @@ async fn profile_remote_epub_fixture() {
                     requests.len(),
                     requests.iter().map(|(_, count)| count).sum::<u64>(),
                     reading.document_uris().len(),
-                    reading.document_weights.iter().sum::<u64>()
+                    reading.text.document_weights.iter().sum::<u64>()
                 ));
             }
         }
@@ -208,15 +208,15 @@ async fn remote_corpus_matches_local_eager_preparation() {
             }
         };
         println!("CORPUS_START {path}");
-        let fixture = Fixture { bytes: bytes.clone(), requests: Arc::default(), hash: BookId::new(&"d".repeat(64)), legacy: false, delay_ms: 0 };
+        let fixture = Fixture { bytes: bytes.clone(), requests: Arc::default(), hash: BookId::from_bytes([0xdd; 32]), legacy: false, delay_ms: 0 };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (actual, requests, _) = prepare(fixture, listener, true).await;
         assert_eq!(actual.document_uris(), expected.document_uris(), "{path}");
-        assert_eq!(actual.document_weights, expected.document_weights, "{path}");
+        assert_eq!(actual.text.document_weights, expected.text.document_weights, "{path}");
         let zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         for name in zip.file_names() {
-            if let Ok(expected) = expected.resources.read_bytes(name) {
-                assert_eq!(actual.resources.read_bytes(name).unwrap(), expected, "{path}: {name}");
+            if let Ok(expected) = expected.text.resources.read_bytes(name) {
+                assert_eq!(actual.text.resources.read_bytes(name).unwrap(), expected, "{path}: {name}");
             }
         }
         checked += 1;

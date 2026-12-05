@@ -1,14 +1,5 @@
-use book_model::{BookFormat, ReadingPosition, UnixMillis};
+use book_model::{BookFormat, ReadProgress, BookLocation, UnixMillis};
 use serde::{Deserialize, Serialize};
-
-use unicode_normalization::UnicodeNormalization;
-
-/// Portable sibling-name identity used for folders and materialized files.
-/// Display casing and accents are retained separately; comparison uses
-/// compatibility normalization plus locale-independent lowercase mapping.
-pub fn portable_name_key(value: &str) -> String {
-    value.nfkc().flat_map(char::to_lowercase).collect()
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +34,6 @@ pub enum DirectoryLifecycleState {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReadingPositionState {
-    pub location: ReadingPosition,
-    pub progress: f32,
+    pub location: BookLocation,
+    pub progress: ReadProgress,
 }

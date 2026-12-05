@@ -1,7 +1,7 @@
-//! Continuous rows of comic pages, anchored by page and row-relative position.
+//! Continuous rows of comic pages and temporary pixel scroll offsets.
 
 use book_content::comic::ComicPage;
-use fixed_page::{PageLayout, PageZoom};
+use fixed_page::{PageLayout, PageZoom, effective_page_gap};
 use std::ops::Range;
 
 pub(super) const MAX_COLUMNS: usize = 6;
@@ -31,9 +31,9 @@ impl ComicLayout {
         let mut top = 0.0;
         while first < pages.len() {
             let count = if pages[first].double_page { 1 } else { pages[first..].iter().take(columns).take_while(|page| !page.double_page).count() };
-            let gap = if count <= 1 { 0.0 } else { page_gap.max(0.0).min(((viewport.0 - 100.0) / (count - 1) as f32).max(0.0)) };
+            let gap = effective_page_gap(count, viewport.0, page_gap);
             let cell_width = (viewport.0 - gap * count.saturating_sub(1) as f32) / count as f32;
-            let height = (first..first + count).map(|index| size(index).map(|size| PageLayout::new(size, (cell_width, viewport.1), zoom, 0.0, 0.0).height).unwrap_or(viewport.1)).fold(1.0, f32::max);
+            let height = (first..first + count).map(|index| size(index).map(|size| PageLayout::new(size, (cell_width, viewport.1), zoom, 0.0).height).unwrap_or(viewport.1)).fold(1.0, f32::max);
             let height = if zoom == PageZoom::FitPage { height.max(viewport.1) } else { height };
             rows.push(PageRow { first, count, top, height, cell_width, gap });
             top += height;
@@ -46,15 +46,15 @@ impl ComicLayout {
         self.rows.partition_point(|row| row.first <= page).saturating_sub(1)
     }
 
-    pub fn scroll_top(&self, page: usize, offset: f32) -> f32 {
+    pub fn scroll_top(&self, page: usize, scroll_y: f32) -> f32 {
         let row = self.rows[self.row_for_page(page)];
-        (row.top + offset * row.height).clamp(0.0, self.max_scroll)
+        (row.top + scroll_y).clamp(0.0, self.max_scroll)
     }
 
     pub fn anchor(&self, scroll_top: f32) -> (usize, f32) {
         let top = scroll_top.clamp(0.0, self.max_scroll);
         let row = self.rows[self.rows.partition_point(|row| row.top <= top).saturating_sub(1)];
-        (row.first, (top - row.top) / row.height)
+        (row.first, top - row.top)
     }
 
     pub fn visible_rows(&self, scroll_top: f32) -> Range<usize> {
@@ -72,15 +72,12 @@ impl ComicLayout {
 
     pub fn requested_pages(&self, scroll_top: f32) -> Vec<usize> {
         let visible = self.visible_rows(scroll_top);
-        let mut pages: Vec<_> = self.visible_pages(scroll_top).collect();
-        if let Some(row) = self.rows.get(visible.end) {
-            pages.extend(row.first..row.first + row.count);
-        }
-        if visible.start > 0 {
-            let row = self.rows[visible.start - 1];
-            pages.extend(row.first..row.first + row.count);
-        }
-        pages
+        let rows = visible.clone().chain((visible.end < self.rows.len()).then_some(visible.end)).chain(visible.start.checked_sub(1));
+        rows.flat_map(|index| {
+            let row = self.rows[index];
+            row.first..row.first + row.count
+        })
+        .collect()
     }
 }
 
@@ -111,27 +108,27 @@ mod tests {
     fn viewport_steps_reveal_a_tall_page_before_advancing_and_reverse_exactly() {
         let flow = ComicLayout::new(&pages(3), 1, (800.0, 600.0), PageZoom::FitWidth, 0.0, |_| Some((800, 1600)));
         for top in [0.0, 600.0, 1200.0] {
-            let (page, offset) = flow.anchor(top);
+            let (page, scroll_y) = flow.anchor(top);
             assert_eq!(page, 0);
-            assert!((flow.scroll_top(page, offset) - top).abs() < 0.001);
+            assert!((flow.scroll_top(page, scroll_y) - top).abs() < 0.001);
         }
-        let (page, offset) = flow.anchor(1800.0);
+        let (page, scroll_y) = flow.anchor(1800.0);
         assert_eq!(page, 1);
-        assert!((offset - 0.125).abs() < 0.001);
-        let (page, offset) = flow.anchor(flow.scroll_top(page, offset) - 600.0);
+        assert!((scroll_y - 200.0).abs() < 0.001);
+        let (page, scroll_y) = flow.anchor(flow.scroll_top(page, scroll_y) - 600.0);
         assert_eq!(page, 0);
-        assert!((offset - 0.75).abs() < 0.001);
+        assert!((scroll_y - 1200.0).abs() < 0.001);
     }
 
     #[test]
     fn scrolling_across_a_boundary_keeps_the_remainder_and_both_pages_visible() {
         let flow = ComicLayout::new(&pages(3), 1, (800.0, 600.0), PageZoom::FitWidth, 0.0, |_| Some((800, 1000)));
         assert_eq!(flow.visible_pages(950.0), 0..2);
-        let (page, offset) = flow.anchor(1050.0);
+        let (page, scroll_y) = flow.anchor(1050.0);
         assert_eq!(page, 1);
-        assert!((offset - 0.05).abs() < 0.001);
-        assert_eq!(flow.scroll_top(page, offset), 1050.0);
-        assert_eq!(flow.anchor(950.0), (0, 0.95));
+        assert!((scroll_y - 50.0).abs() < 0.001);
+        assert_eq!(flow.scroll_top(page, scroll_y), 1050.0);
+        assert_eq!(flow.anchor(950.0), (0, 950.0));
     }
 
     #[test]
@@ -159,7 +156,7 @@ mod tests {
         let flow = ComicLayout::new(&pages, 3, (900.0, 600.0), PageZoom::FitWidth, 0.0, |index| Some((300, if index == 1 { 1200 } else { 600 })));
         assert_eq!(flow.rows.iter().map(|row| (row.first, row.count)).collect::<Vec<_>>(), [(0, 3), (3, 1), (4, 3), (7, 2)]);
         assert_eq!(flow.rows[0].height, 1200.0);
-        assert_eq!(flow.anchor(600.0), (0, 0.5));
+        assert_eq!(flow.anchor(600.0), (0, 600.0));
         assert_eq!(flow.row_for_page(5), 2);
     }
 

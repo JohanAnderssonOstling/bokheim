@@ -5,45 +5,42 @@
 //! keeping them together gives one picker, one confirmation and one error path
 //! for a selection that mixes the two.
 
+use crate::ui::{NameEntry, notify_error};
+use gpui_component::WindowExt;
+
 use ui_text::text;
 
 use ui_components::user_facing_error;
 
 use library_backend::DownloadState;
-use library_backend::{BackendError, LibraryClient};
+use library_backend::LibraryError;
+pub(crate) use library_backend::client::organization::FolderTargets;
+use library_backend::client::organization::TargetOperation;
 use library_model::BrowseLocation;
 
-use crate::services::{BookCommand, notify_error};
-
+use content_address::BookId;
 use gpui::prelude::*;
-use gpui::{Anchor, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, Focusable, IntoElement, SharedString, Subscription, Task, Window, div, px};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui::{Anchor, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, Focusable, IntoElement, SharedString, Task, Window};
+use gpui_component::dialog::Dialog;
+use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_component::{Disableable, IconName};
-use sync_common::{BookId, DirId, ROOT_DIR_ID};
+use library_model::{DirId, ROOT_DIR_ID};
 use ui_components as components;
 
 use super::clipboard::BookClipboard;
 use super::folder_picker::{FolderPicker, FolderPickerEvent};
 use super::listing::BrowseItem;
-use crate::library::services::{FolderPlacement, LibraryContext, UndoEntry, UndoStep};
+use crate::library::services::{FolderPlacement, LibraryContext};
 use crate::library::widgets::SelectionAction;
 
 /// Names a set of targets the way a notification would: "3 books", "1 folder
 /// and 2 books".
 pub(super) fn describe(targets: &FolderTargets) -> String {
-    [(targets.folders.len(), text!(browse::folder_noun)), (targets.books.len(), text!(browse::book_noun))]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, noun)| if count == 1 { format!(text!(browse::count_1_noun), noun = noun) } else { format!(text!(browse::count_noun_s), count = count, noun = noun) })
-        .collect::<Vec<_>>()
-        .join(text!(browse::and_2))
+    if targets.is_empty() { String::new() } else { crate::ui::selection_count(targets.folders.len(), targets.books.len()) }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum FolderActionsEvent {
-    Moved(Vec<DirId>),
-}
+pub(crate) struct FoldersMoved(pub Vec<DirId>);
 
 struct FolderNameDialog {
     /// The folder being renamed, or the parent a new folder is created under.
@@ -52,144 +49,39 @@ struct FolderNameDialog {
     target_id: DirId,
     /// Present when renaming: the name that undo puts back. None creates a folder.
     previous_name: Option<String>,
-    input: Entity<InputState>,
-    error: Option<SharedString>,
-    busy: bool,
-    _subscription: Subscription,
-}
-
-#[derive(Clone, Copy)]
-enum TargetOperation {
-    Place(FolderPlacement, DirId),
-    Remove,
+    name: NameEntry,
 }
 
 struct TargetOutcome {
-    result: Result<(), BackendError>,
+    result: Result<(), LibraryError>,
     completed_books: Vec<BookId>,
     changed: bool,
 }
 
-impl TargetOperation {
-    async fn apply(self, library: &LibraryClient, targets: FolderTargets, entry: &mut UndoEntry, completed_books: &mut Vec<BookId>) -> Result<(), BackendError> {
-        let source = targets.source;
-        entry
-            .record(targets.folders, |folder| {
-                let parent = targets.folder_parents.get(&folder).copied().or(source);
-                async move {
-                    match self {
-                        Self::Place(FolderPlacement::Copy, destination) => library.copy_directory(folder, destination).await.map(|copy| UndoStep::TrashDirectory { directory: copy }),
-                        Self::Place(FolderPlacement::Move, destination) => {
-                            let parent = parent.ok_or("folder move requires a source folder")?;
-                            library.move_directory(folder, destination).await.map(|_| UndoStep::MoveDirectory { directory: folder, parent })
-                        }
-                        Self::Remove => library.move_directory_to_trash(folder).await.map(|_| UndoStep::RestoreDirectory { directory: folder, parent }),
+/// Translate the displayed selection into library command targets.
+pub(super) fn targets_from_items<'a>(items: impl IntoIterator<Item = &'a BrowseItem>, source: DirId) -> Option<FolderTargets> {
+    let mut targets = FolderTargets { source: Some(source), ..FolderTargets::default() };
+    for item in items {
+        match item {
+            BrowseItem::Child { row, parent } => {
+                if let BrowseLocation::Folder(id) = row.id {
+                    targets.folders.push(id);
+                    if let Some(parent) = parent {
+                        targets.folder_parents.insert(id, *parent);
                     }
                 }
-            })
-            .await?;
-        for book in targets.books {
-            let step = match self {
-                Self::Place(FolderPlacement::Copy, destination) => library.copy_book_to_directory(book, source, destination).await?.then_some(UndoStep::RemoveBookFromDirectory { book, directory: destination }),
-                Self::Place(FolderPlacement::Move, destination) => {
-                    let source = match source {
-                        Some(source) => source,
-                        None => library.book_detail(book).await?.source_directory_id.ok_or("book has no source folder")?.parse().map_err(BackendError::operation)?,
-                    };
-                    if source == destination {
-                        completed_books.push(book);
-                        continue;
-                    }
-                    if library.move_book_placement(book, source, destination).await? {
-                        entry.push(UndoStep::RemoveBookFromDirectory { book, directory: destination });
-                    }
-                    Some(UndoStep::RestoreBookPlacement { book, directory: source })
-                }
-                Self::Remove => {
-                    let source = source.ok_or("book removal requires a source folder")?;
-                    library.remove_book_from_directory(book, source).await?;
-                    Some(UndoStep::RestoreBookPlacement { book, directory: source })
-                }
-            };
-            if let Some(step) = step {
-                entry.push(step);
             }
-            completed_books.push(book);
+            BrowseItem::Book(book) => targets.books.extend(book.book_id()),
         }
-        Ok(())
     }
-}
-
-/// What a command acts on: one item from a context menu, or everything a
-/// rubber band picked up.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FolderTargets {
-    pub(crate) folders: Vec<DirId>,
-    pub(crate) folder_parents: std::collections::HashMap<DirId, DirId>,
-    pub(crate) books: Vec<BookId>,
-    /// The holder of listed books and fallback parent for ordinary folder chips.
-    /// Promoted chips record their actual parents separately. Flat book copies
-    /// resolve each source in the backend instead.
-    pub(crate) source: Option<DirId>,
-}
-
-impl FolderTargets {
-    pub(super) fn from_items<'a>(items: impl IntoIterator<Item = &'a BrowseItem>, source: DirId, cx: &App) -> Option<Self> {
-        let mut targets = Self { source: Some(source), ..Self::default() };
-        for item in items {
-            match item {
-                BrowseItem::Child { row, parent } => {
-                    if let BrowseLocation::Folder(id) = row.id {
-                        targets.folders.push(id);
-                        if let Some(parent) = parent {
-                            targets.folder_parents.insert(id, *parent);
-                        }
-                    }
-                }
-                BrowseItem::Book(book) => targets.books.extend(book.read(cx).book_id()),
-            }
-        }
-        if targets.books.is_empty()
-            && let Some(parent) = targets.folders.first().and_then(|id| targets.folder_parents.get(id)).copied()
-            && targets.folders.iter().all(|id| targets.folder_parents.get(id).copied().unwrap_or(source) == parent)
-        {
-            targets.source = Some(parent);
-            targets.folder_parents.clear();
-        }
-        (!targets.is_empty()).then_some(targets)
-    }
-
-    /// Whether dropping these into `destination` would do anything: a folder
-    /// cannot go into itself, and a drop that leaves everything where it is
-    /// has nothing to ask about.
-    pub(crate) fn accepts(&self, destination: DirId) -> bool {
-        !self.folders.contains(&destination) && !self.all_in_folder(destination)
-    }
-
-    pub(crate) fn all_in_folder(&self, directory: DirId) -> bool {
-        (self.books.is_empty() || self.source == Some(directory)) && self.folders.iter().all(|folder| self.folder_parents.get(folder).copied().or(self.source) == Some(directory))
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.folders.len() + self.books.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-struct MoveFolderDialog {
-    placement: FolderPlacement,
-    targets: FolderTargets,
-    picker: Entity<FolderPicker>,
-    _subscription: Subscription,
+    targets.normalize_source();
+    (!targets.is_empty()).then_some(targets)
 }
 
 /// The one modal the folder commands can have up at a time.
 enum FolderDialog {
     Name(FolderNameDialog),
-    Move(MoveFolderDialog),
+    Move,
 }
 
 /// Owns folder commands and book-copy destination selection. The shared browse page
@@ -203,7 +95,7 @@ pub(crate) struct FolderActions {
     move_request: Option<Task<()>>,
 }
 
-impl EventEmitter<FolderActionsEvent> for FolderActions {}
+impl EventEmitter<FoldersMoved> for FolderActions {}
 
 impl FolderActions {
     pub(crate) fn new(ui: LibraryContext) -> Self {
@@ -229,12 +121,6 @@ impl FolderActions {
             #[cfg(target_arch = "wasm32")]
             notify_error("book-paste-error", text!(browse::books_can_only_be_pasted_within_the_same_library_in_the_web), window, cx);
         }
-    }
-
-    /// A completed cut consumes only its own clipboard, preserving anything
-    /// the reader copied while the transfer was running.
-    fn clear_pasted_clipboard(expected: Option<String>, cx: &mut Context<Self>) {
-        Self::update_pasted_clipboard(expected, None, cx);
     }
 
     /// On failure, keep only unfinished books so a retry starts after the
@@ -275,18 +161,24 @@ impl FolderActions {
         }
     }
 
-    pub(crate) fn dismiss_modal(&mut self, cx: &mut Context<Self>) {
-        if matches!(&self.dialog, Some(FolderDialog::Name(dialog)) if dialog.busy) {
-            return;
+    pub(crate) fn dismiss_modal(&mut self, cx: &mut Context<Self>) -> bool {
+        if matches!(&self.dialog, Some(FolderDialog::Name(dialog)) if dialog.name.saving) {
+            return false;
         }
         self.dialog = None;
-        self.cancel_move_selection(cx);
+        self.move_request = None;
+        cx.notify();
+        true
     }
 
     pub(crate) fn cancel_move_selection(&mut self, cx: &mut Context<Self>) {
         self.move_request = None;
-        if matches!(self.dialog, Some(FolderDialog::Move(_))) {
+        if matches!(self.dialog, Some(FolderDialog::Move)) {
             self.dialog = None;
+            let owner = cx.entity_id();
+            cx.defer(move |cx| {
+                cx.with_window(owner, |window, cx| window.close_dialog(cx));
+            });
         }
         cx.notify();
     }
@@ -304,7 +196,7 @@ impl FolderActions {
     /// context menu passes the chip's folder; the toolbar passes the folder the
     /// page is currently inside.
     fn open_name_dialog_for(&mut self, target_id: DirId, previous_name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui.files_busy(cx) {
+        if self.ui.files_busy() {
             return;
         }
         if self.dialog.is_some() {
@@ -312,62 +204,54 @@ impl FolderActions {
         }
         // A name dialog supersedes any destination lookup still in flight.
         self.move_request = None;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(text!(common::folder_name)));
-        if let Some(name) = &previous_name {
-            input.update(cx, |input, cx| input.set_value(name, window, cx));
-        }
-        let subscription = cx.subscribe_in(&input, window, |actions, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                actions.submit_name_dialog(window, cx);
-            }
-        });
-        input.read(cx).focus_handle(cx).focus(window, cx);
-        self.dialog = Some(FolderDialog::Name(FolderNameDialog { target_id, previous_name, input, error: None, busy: false, _subscription: subscription }));
+        let name = NameEntry::new(previous_name.clone().unwrap_or_default(), text!(common::folder_name), window, cx, Self::submit_name_dialog);
+        let focus = name.input.focus_handle(cx);
+        self.dialog = Some(FolderDialog::Name(FolderNameDialog { target_id, previous_name, name }));
+        let actions = cx.entity();
+        window.open_dialog(cx, move |dialog, window, cx| actions.read(cx).render_name_dialog(actions.clone(), dialog, window, cx));
+        focus.focus(window, cx);
         cx.notify();
     }
 
-    fn submit_name_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui.files_busy(cx) {
+    fn submit_name_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.files_busy() {
             return;
         }
         let Some(dialog) = self.name_dialog() else { return };
-        if dialog.busy {
+        if dialog.name.saving {
             return;
         }
-        let name = dialog.input.read(cx).value().trim().to_owned();
-        if let Some(message) = crate::services::name_error(&name, text!(browse::enter_a_folder_name)) {
-            dialog.error = Some(message.into());
+        let Some(name) = dialog.name.submit(text!(browse::enter_a_folder_name), cx) else {
             cx.notify();
             return;
-        }
-        dialog.busy = true;
-        dialog.error = None;
+        };
         let (target_id, previous_name) = (dialog.target_id, dialog.previous_name.clone());
         let session = self.ui.session();
         let library = self.ui.backend().clone();
-        cx.spawn(async move |actions, cx| {
-            let result = match &previous_name {
-                None => library.create_directory(target_id, name).await,
-                Some(_) => library.rename_directory(target_id, name).await.map(|_| ()),
-            };
-            let undo_label = previous_name.filter(|_| result.is_ok()).map(|previous| {
+        cx.spawn_in(window, async move |actions, cx| {
+            let mut undo = None;
+            let result = if previous_name.is_some() { library.rename_directory_undoable(target_id, name).await.map(|entry| undo = Some(entry)) } else { library.create_directory(target_id, name).await.map(|_| ()) };
+            let undo_label = undo.map(|(previous, mut entry)| {
                 let label = format!(text!(browse::renamed), previous = previous);
-                let _ = session.update(cx, |session, _| session.push_undo(UndoEntry::new(label.clone()).with(UndoStep::RenameDirectory { directory: target_id, name: previous })));
+                entry.label = label.clone();
+                let _ = session.update(cx, |session, _| session.push_undo(entry));
                 label
             });
-            let _ = actions.update(cx, |actions, cx| {
+            let _ = actions.update_in(cx, |actions, window, cx| {
                 match result {
-                    Ok(()) => actions.dialog = None,
+                    Ok(()) => {
+                        actions.dialog = None;
+                        window.close_dialog(cx);
+                    }
                     Err(error) => {
                         if let Some(dialog) = actions.name_dialog() {
-                            dialog.busy = false;
-                            dialog.error = Some(user_facing_error(&error, text!(browse::could_not_save_the_folder_name_please_try_again)).into());
+                            dialog.name.saving = false;
+                            dialog.name.error = Some(user_facing_error(&error, text!(browse::could_not_save_the_folder_name_please_try_again)).into());
                         }
                     }
                 }
                 if let Some(label) = undo_label {
-                    let owner = cx.entity_id();
-                    cx.with_window(owner, |window, cx| crate::services::notify_undoable("folder-rename", label, window, cx));
+                    crate::ui::notify_undoable("folder-rename", label, window, cx);
                 }
                 cx.notify();
             });
@@ -377,55 +261,50 @@ impl FolderActions {
 
     /// Chooses a destination for copies or moves. Copies retain existing book
     /// placements and exclude them from undo.
-    pub(super) fn open_placement_picker(&mut self, placement: FolderPlacement, targets: FolderTargets, cx: &mut Context<Self>) {
-        if self.ui.files_busy(cx) {
+    pub(super) fn open_placement_picker(&mut self, placement: FolderPlacement, targets: FolderTargets, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.files_busy() {
             return;
         }
         if targets.is_empty() || targets.folders.contains(&ROOT_DIR_ID) || self.dialog.is_some() {
             return;
         }
         let library = self.ui.backend().clone();
-        let task = cx.spawn(async move |actions, cx| {
+        let task = cx.spawn_in(window, async move |actions, cx| {
             let result = library.folder_destinations().await;
-            let _ = actions.update(cx, |actions, cx| {
-                match result {
-                    Ok(mut destinations) => {
-                        // No folder can land inside itself, either way, so every
-                        // selected subtree is dropped. A folder copy may land
-                        // beside its original; an existing book assignment is
-                        // skipped when the copy runs.
-                        for folder in &targets.folders {
-                            let Some(path) = destinations.iter().find(|destination| destination.id == *folder).map(|destination| destination.path.clone()) else { continue };
-                            let prefix = format!(text!(browse::path), path = path);
-                            destinations.retain(|destination| destination.id != *folder && destination.path != path && !destination.path.starts_with(&prefix));
+            let _ = actions.update_in(cx, |actions, window, cx| match result {
+                Ok(mut destinations) => {
+                    targets.retain_destinations(&mut destinations);
+                    let picker = cx.new(|cx| FolderPicker::new(targets.source.unwrap_or(ROOT_DIR_ID), destinations, cx));
+                    cx.subscribe_in(&picker, window, move |actions, _, event, window, cx| {
+                        if !matches!(actions.dialog, Some(FolderDialog::Move)) {
+                            return;
                         }
-                        let picker = cx.new(|cx| {
-                            let picker = FolderPicker::new(ROOT_DIR_ID, destinations, cx);
-                            match targets.source {
-                                Some(source) if placement == FolderPlacement::Move && targets.all_in_folder(source) => picker.disabling(source),
-                                _ => picker,
-                            }
-                        });
-                        let subscription = cx.subscribe(&picker, |actions, _, event, cx| actions.move_destination_selected(*event, cx));
-                        actions.dialog = Some(FolderDialog::Move(MoveFolderDialog { placement, targets, picker, _subscription: subscription }));
+                        actions.dialog = None;
+                        window.close_dialog(cx);
+                        if let FolderPickerEvent::Selected(destination) = *event
+                            && !targets.all_in_folder(destination)
+                        {
+                            actions.place_targets(placement, targets.clone(), destination, None, cx);
+                        }
                         cx.notify();
-                    }
-                    Err(error) => {
-                        cx.with_window(cx.entity_id(), |window, cx| notify_error("folder-destinations-error", user_facing_error(&error, text!(browse::could_not_finish_the_library_action_please_try_again)), window, cx));
-                    }
+                    })
+                    .detach();
+                    let focus = picker.focus_handle(cx);
+                    let owner = cx.entity();
+                    window.open_dialog(cx, move |dialog, _, _| {
+                        let owner = owner.clone();
+                        dialog.close_button(false).keyboard_confirm(false).on_cancel(move |_, _, cx| owner.update(cx, |actions, cx| actions.dismiss_modal(cx))).child(picker.clone())
+                    });
+                    focus.focus(window, cx);
+                    actions.dialog = Some(FolderDialog::Move);
+                    cx.notify();
+                }
+                Err(error) => {
+                    notify_error("folder-destinations-error", user_facing_error(&error, text!(browse::could_not_finish_the_library_action_please_try_again)), window, cx);
                 }
             });
         });
         self.move_request = Some(task);
-    }
-
-    fn move_destination_selected(&mut self, event: FolderPickerEvent, cx: &mut Context<Self>) {
-        let Some(FolderDialog::Move(dialog)) = self.dialog.take() else { return };
-        let FolderPickerEvent::Selected(destination_id) = event else {
-            cx.notify();
-            return;
-        };
-        self.place_targets(dialog.placement, dialog.targets, destination_id, None, cx);
     }
 
     /// Transfer resource bytes first; source removal and undo use their owning library.
@@ -451,39 +330,26 @@ impl FolderActions {
                 Ok(source) => source,
                 Err(error) => {
                     let _ = actions.update_in(cx, |_, window, cx| {
-                        crate::services::notify_error("library-transfer", user_facing_error(&error, text!(browse::could_not_finish_the_library_action_please_try_again)), window, cx);
+                        crate::ui::notify_error("library-transfer", user_facing_error(&error, text!(browse::could_not_finish_the_library_action_please_try_again)), window, cx);
                     });
                     return;
                 }
             };
             let selection = library_backend::client::TransferSelection { folders: targets.folders, books: targets.books, source: targets.source };
             let outcome = library.transfer_from(&source, selection, destination, placement == FolderPlacement::Move).await;
-            let mut entry = UndoEntry::new(if outcome.error.is_some() { text!(browse::copied_items_between_libraries).to_owned() } else { label });
-            for directory in outcome.created_folders {
-                entry.push(UndoStep::TrashDirectory { directory });
-            }
-            for (book, directory) in outcome.created_placements {
-                entry.push(UndoStep::RemoveBookFromDirectory { book, directory });
-            }
-            // Undo restores the source before it removes destination placements.
-            for (directory, parent) in outcome.removed_folders {
-                entry.push_in(&source, UndoStep::RestoreDirectory { directory, parent });
-            }
-            for (book, directory) in outcome.removed_placements {
-                entry.push_in(&source, UndoStep::RestoreBookPlacement { book, directory });
-            }
+            let entry = outcome.undo_entry(&source, if outcome.error.is_some() { text!(browse::copied_items_between_libraries).to_owned() } else { label });
             let changed = !entry.is_empty();
             let _ = session.update(cx, |session, _| session.push_undo(entry));
             let _ = actions.update_in(cx, |_, window, cx| {
                 if let Some(error) = outcome.error {
                     if changed {
-                        crate::services::notify_undoable("library-transfer-partial", text!(browse::copied_items_transfer_did_not_finish), window, cx);
+                        crate::ui::notify_undoable("library-transfer-partial", text!(browse::copied_items_transfer_did_not_finish), window, cx);
                     }
                     notify_error("library-transfer-error", format!(text!(browse::could_not_finish_the_transfer_some_items_may_already_have_been_copied), user_facing_error(&error, "")), window, cx);
                 } else {
-                    Self::clear_pasted_clipboard(clear_clipboard, cx);
+                    Self::update_pasted_clipboard(clear_clipboard, None, cx);
                     if changed {
-                        crate::services::notify_undoable("library-transfer", confirmation, window, cx);
+                        crate::ui::notify_undoable("library-transfer", confirmation, window, cx);
                     }
                 }
                 cx.notify();
@@ -507,7 +373,7 @@ impl FolderActions {
     }
 
     fn place_targets_with_clipboard(&mut self, placement: FolderPlacement, targets: FolderTargets, destination_id: DirId, destination_name: Option<SharedString>, clear_clipboard: Option<String>, cx: &mut Context<Self>) {
-        if targets.is_empty() || targets.folders.contains(&destination_id) || self.ui.files_busy(cx) {
+        if targets.is_empty() || targets.folders.contains(&destination_id) || self.ui.files_busy() {
             return;
         }
         let moved = if placement == FolderPlacement::Move { targets.folders.clone() } else { Vec::new() };
@@ -528,8 +394,8 @@ impl FolderActions {
                 }
                 match outcome.result {
                     Ok(()) => {
-                        cx.emit(FolderActionsEvent::Moved(moved));
-                        crate::services::notify_undoable("folder-placement", confirmation, window, cx);
+                        cx.emit(FoldersMoved(moved));
+                        crate::ui::notify_undoable("folder-placement", confirmation, window, cx);
                     }
                     Err(error) => {
                         // Items are placed one at a time, so a failure part-way
@@ -584,28 +450,26 @@ impl FolderActions {
         self.run_targets(targets, TargetOperation::Remove, label, move |outcome, window, cx| Self::finish_removal(outcome.result, report, "folder-remove", text!(browse::remove_everything_selected_from_the_folder), window, cx), cx);
     }
 
-    fn finish_removal(result: Result<(), BackendError>, label: String, id: &'static str, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_removal(result: Result<(), LibraryError>, label: String, id: &'static str, action: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match result {
-            Ok(()) => crate::services::notify_undoable(id, label, window, cx),
+            Ok(()) => crate::ui::notify_undoable(id, label, window, cx),
             Err(error) => notify_error(id, format!(text!(browse::could_not), user_facing_error(&error, ""), action = action), window, cx),
         }
     }
 
     /// Commit undo before reporting completion, including any successful prefix.
     fn run_targets(&mut self, targets: FolderTargets, operation: TargetOperation, label: String, finished: impl FnOnce(TargetOutcome, &mut Window, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
-        if self.ui.files_busy(cx) {
+        if self.ui.files_busy() {
             return;
         }
         let library = self.ui.backend().clone();
         let session = self.ui.session();
         cx.spawn(async move |actions, cx| {
-            let mut entry = UndoEntry::new(label);
-            let mut completed_books = Vec::new();
-            let result = operation.apply(&library, targets, &mut entry, &mut completed_books).await;
-            let changed = !entry.is_empty();
-            let _ = session.update(cx, |session, _| session.push_undo(entry));
+            let outcome = library.organize(targets, operation, label).await;
+            let changed = !outcome.undo.is_empty();
+            let _ = session.update(cx, |session, _| session.push_undo(outcome.undo));
             let _ = actions.update_in(cx, |_, window, cx| {
-                finished(TargetOutcome { result, completed_books, changed }, window, cx);
+                finished(TargetOutcome { result: outcome.result, completed_books: outcome.completed_books, changed }, window, cx);
             });
         })
         .detach();
@@ -615,19 +479,12 @@ impl FolderActions {
     /// entry. Books the server does not hold keep their bytes, and surface as
     /// an error naming the first one that could not be evicted.
     pub(crate) fn evict_downloads(&mut self, targets: FolderTargets, cx: &mut Context<Self>) {
-        if self.ui.files_busy(cx) || targets.is_empty() {
+        if self.ui.files_busy() || targets.is_empty() {
             return;
         }
         let library = self.ui.backend().clone();
         cx.spawn(async move |actions, cx| {
-            let result = async {
-                BookCommand::RemoveDownload.execute(&library, targets.books).await?;
-                for folder in targets.folders {
-                    library.evict_folder_downloads(folder).await?;
-                }
-                Ok::<_, BackendError>(())
-            }
-            .await;
+            let result = library.evict_selection_downloads(targets).await;
             let _ = actions.update_in(cx, |_, window, cx| {
                 if let Err(error) = result {
                     notify_error("folder-evict-error", format!(text!(browse::could_not_remove_every_download), user_facing_error(&error, "")), window, cx);
@@ -637,34 +494,24 @@ impl FolderActions {
         .detach();
     }
 
-    fn render_name_dialog(actions: Entity<Self>, window: &Window, cx: &mut App) -> Option<AnyElement> {
-        let (renaming, input, error, busy) = {
-            let actions = actions.read(cx);
-            let Some(FolderDialog::Name(dialog)) = &actions.dialog else { return None };
-            (dialog.previous_name.is_some(), dialog.input.clone(), dialog.error.clone(), dialog.busy)
-        };
+    fn render_name_dialog(&self, actions: Entity<Self>, surface: Dialog, window: &Window, cx: &App) -> Dialog {
+        let Some(FolderDialog::Name(dialog)) = &self.dialog else { return surface };
         let theme = components::browser_theme(cx);
-        let cancel_actions = actions.clone();
-        let submit_actions = actions.clone();
-        let (title, idle_label, busy_label, id_suffix) =
-            if renaming { (text!(browse::rename_folder), text!(browse::rename), text!(browse::renaming), "rename-folder") } else { (text!(browse::create_folder), text!(browse::create), text!(browse::creating), "create-folder") };
-        let cancel = components::dialog_cancel_button(format!("cancel-{id_suffix}"), text!(common::cancel)).disabled(busy).on_click(move |_, _, cx| {
-            cancel_actions.update(cx, |actions, cx| actions.dismiss_modal(cx));
-        });
-        let submit = components::dialog_confirm_button(format!("confirm-{id_suffix}"), idle_label, Some("enter"))
-            .when(busy, |button| button.label(busy_label))
-            .disabled(busy || actions.read(cx).ui.files_busy(cx) || input.read(cx).value().trim().is_empty())
-            .on_click(move |_, window, cx| submit_actions.update(cx, |actions, cx| actions.submit_name_dialog(window, cx)));
-        let panel = components::modal_form_surface(theme)
-            .w(gpui::rems(22.5))
-            .min_h(px(180.0))
-            .child(components::dialog_title(title, theme))
-            .child(Input::new(&input).h(gpui::rems(components::topbar_action_height_rem())))
-            .children(error.map(|error| components::error_text(theme).child(error)))
-            .child(div().flex_1())
-            .child(div().flex().items_center().justify_end().gap(px(components::SPACE_SM)).child(cancel).child(submit));
-        let scrim = components::modal_scrim(format!("{id_suffix}-scrim"), theme);
-        Some(gpui::deferred(components::centered_modal(scrim, panel, window)).with_priority(2).into_any_element())
+        let cancel = actions.clone();
+        let busy = dialog.name.saving;
+        let (title, idle_label, busy_label, id_suffix) = if dialog.previous_name.is_some() {
+            (text!(browse::rename_folder), text!(browse::rename), text!(browse::renaming), "rename-folder")
+        } else {
+            (text!(browse::create_folder), text!(browse::create), text!(browse::creating), "create-folder")
+        };
+        let submit = components::dialog_confirm_button(format!("confirm-{id_suffix}"), if busy { busy_label } else { idle_label }, Some("enter"))
+            .disabled(!dialog.name.ready(cx) || self.ui.files_busy())
+            .on_click(window.listener_for(&actions, |actions, _, window, cx| actions.submit_name_dialog(window, cx)));
+        let surface = dialog
+            .name
+            .dialog(surface, title, Input::new(&dialog.name.input).disabled(busy).h(gpui::rems(components::topbar_action_height_rem())), window)
+            .on_cancel(move |_, _, cx| cancel.update(cx, |actions, cx| actions.dismiss_modal(cx)));
+        dialog.name.finish_dialog(surface, format!("cancel-{id_suffix}"), submit, theme)
     }
 
     /// Resolve availability and commands together for menus and selection footers.
@@ -675,7 +522,7 @@ impl FolderActions {
             _ => None,
         };
         let bridge = actions.read(cx).ui.updates().read(cx);
-        let moving_blocked = actions.read(cx).ui.files_busy(cx);
+        let moving_blocked = actions.read(cx).ui.files_busy();
         let can_evict = targets.books.iter().any(|hash| matches!(bridge.download_state(*hash), Some(DownloadState::Downloaded))) || items.iter().filter_map(BrowseItem::child).any(|row| row.downloaded_book_count > 0);
         let folder_icon = || components::navigation_icon(components::NavigationIcon::Folder);
         let mut result = Vec::new();
@@ -686,11 +533,11 @@ impl FolderActions {
         let (copy_actions, copy_targets) = (actions.clone(), targets.clone());
         let (move_actions, move_targets) = (actions.clone(), targets.clone());
         result.push(
-            SelectionAction::new("copy", text!(browse::copy_to_folder_2), IconName::Copy, move |_, cx| copy_actions.update(cx, |actions, cx| actions.open_placement_picker(FolderPlacement::Copy, copy_targets.clone(), cx)))
+            SelectionAction::new("copy", text!(browse::copy_to_folder_2), IconName::Copy, move |window, cx| copy_actions.update(cx, |actions, cx| actions.open_placement_picker(FolderPlacement::Copy, copy_targets.clone(), window, cx)))
                 .disabled(moving_blocked),
         );
         result.push(
-            SelectionAction::new("move", text!(browse::move_to_folder_2), folder_icon(), move |_, cx| move_actions.update(cx, |actions, cx| actions.open_placement_picker(FolderPlacement::Move, move_targets.clone(), cx)))
+            SelectionAction::new("move", text!(browse::move_to_folder_2), folder_icon(), move |window, cx| move_actions.update(cx, |actions, cx| actions.open_placement_picker(FolderPlacement::Move, move_targets.clone(), window, cx)))
                 .disabled(moving_blocked),
         );
         if !targets.books.is_empty() {
@@ -719,8 +566,8 @@ impl FolderActions {
     pub(super) fn drop_menu_items(name: &str, menu: PopupMenu, place: impl Fn(FolderPlacement, &mut App) + 'static) -> PopupMenu {
         let place = std::rc::Rc::new(place);
         let move_items = place.clone();
-        menu.item(components::menu_item_with_icon(format!(text!(browse::move_to), name = name), components::navigation_icon(components::NavigationIcon::Folder), move |_, _, cx| move_items(FolderPlacement::Move, cx)))
-            .item(components::menu_item_with_icon(format!(text!(browse::copy_to), name = name), IconName::Copy, move |_, _, cx| place(FolderPlacement::Copy, cx)))
+        menu.item(components::menu_item(format!(text!(browse::move_to), name = name), move |_, _, cx| move_items(FolderPlacement::Move, cx)).icon(components::navigation_icon(components::NavigationIcon::Folder)))
+            .item(components::menu_item(format!(text!(browse::copy_to), name = name), move |_, _, cx| place(FolderPlacement::Copy, cx)).icon(IconName::Copy))
     }
 
     /// The commands for adding content to the folder being browsed, as menu
@@ -729,63 +576,32 @@ impl FolderActions {
     pub(crate) fn add_menu_items(actions: Entity<Self>, parent_id: DirId, menu: PopupMenu, busy: bool) -> PopupMenu {
         let create_actions = actions.clone();
         Self::import_menu_items(actions, parent_id, menu, busy)
-            .item(components::menu_item_with_icon(text!(browse::create_folder), IconName::Plus, move |_, window, cx| create_actions.update(cx, |actions, cx| actions.open_name_dialog_for(parent_id, None, window, cx))).disabled(busy))
+            .item(components::menu_item(text!(browse::create_folder), move |_, window, cx| create_actions.update(cx, |actions, cx| actions.open_name_dialog_for(parent_id, None, window, cx))).icon(IconName::Plus).disabled(busy))
     }
 
     fn import_menu_items(actions: Entity<Self>, parent_id: DirId, menu: PopupMenu, busy: bool) -> PopupMenu {
         let add_book_actions = actions.clone();
         let add_folder_actions = actions.clone();
         let menu = menu
-            .item(components::menu_item_with_icon(text!(browse::add_book), IconName::BookOpen, move |_, _, cx| add_book_actions.update(cx, |actions, cx| actions.ui.choose_and_import_book(parent_id, cx))).disabled(busy))
-            .item(components::menu_item_with_icon(text!(browse::add_folder), IconName::FolderOpen, move |_, _, cx| add_folder_actions.update(cx, |actions, cx| actions.ui.choose_and_import_folder(parent_id, cx))).disabled(busy));
-        #[cfg(all(not(feature = "kobo"), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        let menu = {
-            let mut menu = menu;
-            for source in [library_backend::ReaderImportSource::Readest, library_backend::ReaderImportSource::Foliate] {
-                let actions = actions.clone();
-                menu = menu.item(
-                    components::menu_item_with_icon(format!(text!(browse::import_from_source), source.name()), IconName::BookOpen, move |_, window, cx| {
-                        if actions.read(cx).ui.files_busy(cx) {
-                            return;
-                        }
-                        let session = actions.read(cx).ui.session();
-                        crate::services::after_menu_dismiss(window, cx, move |window, cx| {
-                            let _ = session.update(cx, |session, cx| session.open_reader_import(source, parent_id, window, cx));
-                        });
-                    })
-                    .disabled(busy),
-                );
-            }
-            menu
-        };
+            .item(components::menu_item(text!(browse::add_book), move |_, _, cx| add_book_actions.update(cx, |actions, cx| actions.ui.choose_and_import_book(parent_id, cx))).icon(IconName::BookOpen).disabled(busy))
+            .item(components::menu_item(text!(browse::add_folder), move |_, _, cx| add_folder_actions.update(cx, |actions, cx| actions.ui.choose_and_import_folder(parent_id, cx))).icon(IconName::FolderOpen).disabled(busy));
         menu
     }
 
-    pub(crate) fn render_import_trigger(actions: Entity<Self>, parent_id: DirId, menu_anchor: Anchor, busy: bool) -> AnyElement {
-        let trigger = components::outlined_icon_button("all-books-add", text!(browse::add_books), IconName::Plus).disabled(busy);
-        let menu = trigger.dropdown_menu_with_anchor(menu_anchor, move |menu, _, _| Self::import_menu_items(actions.clone(), parent_id, menu, busy));
-        div().flex().items_center().child(menu).into_any_element()
-    }
-
-    pub(crate) fn render_trigger(actions: Entity<Self>, parent_id: DirId, menu_anchor: Anchor, busy: bool) -> AnyElement {
-        let trigger = components::outlined_icon_button("folder-add", text!(browse::add), IconName::Plus).disabled(busy);
-        let menu = trigger.dropdown_menu_with_anchor(menu_anchor, move |menu, _, _| Self::add_menu_items(actions.clone(), parent_id, menu, busy));
-        div().flex().items_center().child(menu).into_any_element()
-    }
-
-    pub(crate) fn render_overlay(actions: Entity<Self>, window: &Window, cx: &mut App) -> Option<AnyElement> {
-        match &actions.read(cx).dialog {
-            Some(FolderDialog::Move(dialog)) => Some(dialog.picker.clone().into_any_element()),
-            _ => Self::render_name_dialog(actions, window, cx),
-        }
+    pub(crate) fn render_trigger(actions: Entity<Self>, parent_id: DirId, create_folder: bool, menu_anchor: Anchor, busy: bool) -> AnyElement {
+        let (id, label) = if create_folder { ("folder-add", text!(browse::add)) } else { ("all-books-add", text!(browse::add_books)) };
+        let items = if create_folder { Self::add_menu_items } else { Self::import_menu_items };
+        let trigger = components::icon_button(id, label, IconName::Plus).disabled(busy);
+        let menu = trigger.dropdown_menu_with_anchor(menu_anchor, move |menu, _, _| items(actions.clone(), parent_id, menu, busy));
+        components::row(0.0).child(menu).into_any_element()
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "kobo")))]
 mod tests {
     use super::*;
+    use crate::library::LibrarySession;
     use crate::library::UndoStack;
-    use crate::navigation::LibrarySession;
     use gpui::TestAppContext;
 
     #[gpui::test]
@@ -797,7 +613,7 @@ mod tests {
         let actions = cx.new(|_| FolderActions::new(library.clone()));
         let rename = cx.update(|cx| {
             let items = [BrowseItem::Child { row: library_model::BrowseRow { id: BrowseLocation::Folder(folder), name: "Before".into(), path: None, book_count: 0, downloaded_book_count: 0, size_bytes: None }, parent: None }];
-            let targets = FolderTargets::from_items(&items, ROOT_DIR_ID, cx).unwrap();
+            let targets = targets_from_items(&items, ROOT_DIR_ID).unwrap();
             FolderActions::selection_actions(actions.clone(), targets, &items, cx).into_iter().find(|action| action.id == "rename").unwrap()
         });
         let (resume_picker, waiting_picker) = async_channel::bounded::<()>(1);
@@ -806,14 +622,14 @@ mod tests {
                 let _ = waiting_picker.recv().await;
             }));
         });
-        let window = cx.add_window(|_, _| gpui::Empty);
+        let window = cx.add_window(|window, cx| gpui_component::Root::new(cx.new(|_| gpui::Empty), window, cx));
         window
             .update(cx, |_, window, cx| {
                 rename.run(window, cx);
                 actions.update(cx, |actions, cx| {
                     let dialog = actions.name_dialog().unwrap();
-                    assert_eq!(dialog.input.read(cx).value().as_str(), "Before");
-                    dialog.input.update(cx, |input, cx| input.set_value("After", window, cx));
+                    assert_eq!(dialog.name.input.read(cx).value().as_str(), "Before");
+                    dialog.name.input.update(cx, |input, cx| input.set_value("After", window, cx));
                     actions.submit_name_dialog(window, cx);
                     actions.dismiss_modal(cx);
                     assert!(actions.name_dialog().unwrap().busy, "dismissal must not interrupt a name being saved");

@@ -2,7 +2,7 @@
 //!
 //! Model properties are cross-checked against reference/plato/crates/core/src/device.rs.
 //! Display refresh and framebuffer identification remain FBInk's responsibility.
-use std::fmt;
+use std::io;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TouchProtocol {
@@ -109,25 +109,25 @@ impl Profile {
 
     /// PRODUCT cannot distinguish hardware revisions. Use the version marker
     /// when present, and reject contradictory evidence rather than guessing.
-    pub fn detect(product: &str, version: &str) -> Result<&'static Self, DetectionError> {
+    pub fn detect(product: &str, version: &str) -> io::Result<&'static Self> {
         if let Some(field) = version.trim().split(',').nth(5).filter(|field| !field.is_empty()) {
             // Firmware also writes the model as a decimal suffix in a UUID-shaped identifier.
             let model = match field.strip_prefix("00000000-0000-0000-0000-") {
                 Some(suffix) if suffix.len() == 12 && suffix.bytes().all(|byte| byte.is_ascii_digit()) => suffix,
-                Some(_) => return Err(DetectionError::InvalidMarker),
+                Some(_) => return Err(invalid_marker()),
                 None => field,
             };
-            let id = model.parse::<u16>().map_err(|_| DetectionError::InvalidMarker)?;
-            let profile = Self::from_id(id).ok_or(DetectionError::UnknownModel(id))?;
+            let id = model.parse::<u16>().map_err(|_| invalid_marker())?;
+            let profile = Self::from_id(id).ok_or_else(|| detection_error(format!("Kobo model {id} has no Bokheim device profile")))?;
             if !product.is_empty() && product != profile.product {
-                return Err(DetectionError::ConflictingIdentity);
+                return Err(detection_error("Kobo PRODUCT and version marker identify different devices"));
             }
             return Ok(profile);
         }
         let mut candidates = PROFILES.iter().filter(|profile| profile.product == product);
-        let profile = candidates.next().ok_or(DetectionError::MissingIdentity)?;
+        let profile = candidates.next().ok_or_else(|| detection_error("Cannot identify the Kobo model"))?;
         if candidates.next().is_some() {
-            return Err(DetectionError::AmbiguousProduct);
+            return Err(detection_error("The Kobo version marker is needed to identify this hardware revision"));
         }
         Ok(profile)
     }
@@ -210,28 +210,13 @@ pub struct TouchTransform {
     pub invert_y: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DetectionError {
-    MissingIdentity,
-    InvalidMarker,
-    UnknownModel(u16),
-    AmbiguousProduct,
-    ConflictingIdentity,
+fn detection_error(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, message)
 }
 
-impl fmt::Display for DetectionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownModel(id) => write!(f, "Kobo model {id} has no Bokheim device profile"),
-            Self::MissingIdentity => f.write_str("Cannot identify the Kobo model"),
-            Self::InvalidMarker => f.write_str("The Kobo version marker contains an invalid model identifier"),
-            Self::AmbiguousProduct => f.write_str("The Kobo version marker is needed to identify this hardware revision"),
-            Self::ConflictingIdentity => f.write_str("Kobo PRODUCT and version marker identify different devices"),
-        }
-    }
+fn invalid_marker() -> io::Error {
+    detection_error("The Kobo version marker contains an invalid model identifier")
 }
-
-impl std::error::Error for DetectionError {}
 
 pub fn firmware_supported(version: &str) -> bool {
     let mut parts = version.split('.');
@@ -258,18 +243,18 @@ mod tests {
     fn uuid_markers_preserve_model_and_identity_checks() {
         let marker = |identifier| format!("serial,4.1.15,4.38.23828,4.1.15,4.1.15,{identifier}");
         assert_eq!(Profile::detect("", &marker("00000000-0000-0000-0000-000000000388")).unwrap().model, Model::Libra2);
-        assert_eq!(Profile::detect("", &marker("00000000-0000-0000-0000-000000000999")), Err(DetectionError::UnknownModel(999)));
-        assert_eq!(Profile::detect("io", &marker("00000000-0000-0000-0000-000000000376")), Err(DetectionError::ConflictingIdentity));
+        assert_eq!(Profile::detect("", &marker("00000000-0000-0000-0000-000000000999")).unwrap_err().to_string(), "Kobo model 999 has no Bokheim device profile");
+        assert_eq!(Profile::detect("io", &marker("00000000-0000-0000-0000-000000000376")).unwrap_err().to_string(), "Kobo PRODUCT and version marker identify different devices");
         for identifier in ["broken-388", "00000001-0000-0000-0000-000000000388", "00000000-0000-0000-0000-388", "00000000-0000-0000-0000-00000000038x"] {
-            assert_eq!(Profile::detect("io", &marker(identifier)), Err(DetectionError::InvalidMarker));
+            assert_eq!(Profile::detect("io", &marker(identifier)).unwrap_err().to_string(), "The Kobo version marker contains an invalid model identifier");
         }
     }
 
     #[test]
     fn unknown_and_ambiguous_devices_are_never_treated_as_a_touch_or_libra() {
-        assert_eq!(Profile::detect("", "serial,os,4.38.1,x,x,999"), Err(DetectionError::UnknownModel(999)));
-        assert_eq!(Profile::detect("io", "serial,os,4.38.1,x,x,376"), Err(DetectionError::ConflictingIdentity));
-        assert_eq!(Profile::detect("snow", ""), Err(DetectionError::AmbiguousProduct));
+        assert_eq!(Profile::detect("", "serial,os,4.38.1,x,x,999").unwrap_err().to_string(), "Kobo model 999 has no Bokheim device profile");
+        assert_eq!(Profile::detect("io", "serial,os,4.38.1,x,x,376").unwrap_err().to_string(), "Kobo PRODUCT and version marker identify different devices");
+        assert_eq!(Profile::detect("snow", "").unwrap_err().to_string(), "The Kobo version marker is needed to identify this hardware revision");
         assert_eq!(Profile::detect("io", "").unwrap().model, Model::Libra2);
         assert!(Profile::detect("", "").is_err());
         assert!(Profile::detect("io", "serial,os,4.38.1,x,x,broken").is_err());

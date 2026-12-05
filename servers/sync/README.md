@@ -167,7 +167,7 @@ synchronization server. Native clients download the same verified bytes directly
 from their upstream sources. The browser and native installers both check the
 catalog's exact byte count and SHA-256 before installation.
 
-Publish all entries in `shared/dictionary-catalog/data/curated.json` and install
+Publish all entries in `client/dictionaries/core/data/curated.json` and install
 the updated Caddy configuration before releasing the web client. The publisher
 streams into temporary files, verifies size and checksum, and atomically exposes
 only complete archives. It preserves the ZIP bytes, including upstream license
@@ -229,16 +229,19 @@ reservation into used bytes. Failed and abandoned reservations are released;
 removing the user's final synchronized reference refunds the charge.
 Synchronized values are canonical PostgreSQL state, with one `sync_state` row
 per logical cell. Every kind, including reading positions, shares this table.
-Rows retain opaque value bytes, the state address, book ownership, the original
+Rows retain opaque value bytes, the state address, book ownership, the effective
 four-part `VersionKey`, and a globally ordered `server_seq`. The server recognizes
 book lifecycles for quota and lifecycle-first delivery; clients interpret the payload.
-Winning updates allocate a delivery revision. Exact retries leave the committed
+Winning updates allocate a delivery revision. Unchanged retries leave the committed
 head unchanged; losing updates republish the stored winner so the sender converges.
 
 Every synchronized wall-clock field uses the `UnixMillis` protocol type. It is
 encoded as a plain integer but is explicitly measured in Unix milliseconds and
 bounded to the signed 64-bit range shared by PostgreSQL and SQLite. The server
-rejects LWW clocks beyond the allowed future-skew window.
+uses its receipt time for LWW clocks more than five minutes ahead, before conflict
+resolution and lifecycle quota accounting. A future-dated retry uses its new
+receipt time. Clients accept the server winner after acknowledgement while
+retaining newer queued local edits.
 A transition-table statement trigger maintains only the per-library committed
 `current_revision`. The library lock is held before revision allocation and through
 commit. Pulls deliver lifecycles before fields using the lifecycle and field cursors.
@@ -441,32 +444,22 @@ address. Embedded certificate management is deliberately not part of the
 application. See [`deploy/README.md`](deploy/README.md) for the complete public
 Internet deployment.
 
-PostgreSQL stores legacy book IDs as raw 32-byte digests and local IDs as
-33-byte tagged digests. New local IDs use tag 3 and the initial content checksum,
-without a library scope; tag 2 is retained only for decoding pre-migration IDs.
-Other register keys use UTF-8 bytea values. JSON hashes remain hexadecimal
-and register addresses retain their existing strings.
+Book IDs are stable 32-byte values, initially derived from content and retained
+across edits and library transfers. Current bytes are verified only against a
+separate content checksum. PostgreSQL and protobuf retain the raw identity bytes;
+text boundaries use 64 lowercase hexadecimal characters. Other register keys use
+UTF-8 bytea values. Tagged historical IDs are not accepted.
 
-Initialize an empty database with `sync-server migrate`. Existing schemas 14,
-17, 18, 19, 20 and 21 upgrade automatically on startup before any workers or HTTP
-listeners start. Current databases only read the schema marker; they do not
-scan synchronized records again. The bundled `library-cloud-upgrade` executable
-must be installed beside `sync-server` for a historical upgrade.
-Schema 19 adds provider-neutral billing and scheduled subscription changes without changing existing quotas or
-synchronized data. The optional maintenance command
-`sync-server upgrade` also runs the legacy cloud-data upgrade before this schema
-upgrade when needed, then migrates local book IDs and opaque payloads to schema 20.
-Schema 21 adds lookup indexes and reconciles reserved quota with surviving upload
-reservations. The index build and reconciliation run before serving requests and
-can extend startup on large databases; schema 20 upgrades do not scan opaque payloads.
-The client migrates existing SQLite IDs on opening, preserving annotations,
-progress, placements and old reader links. The cloud upgrade retains authored
-versions and canonical blob bytes, then rotates sync history to force a full pull.
-Protocol 33 prevents older clients from writing scoped IDs back after migration.
-After upgrading, startup verifies schema 22 before accepting requests.
-HTTP and synchronized payload decoding accept only protocol 33. Historical
-envelope decoding is confined to migration of stored records; old clients
-receive a version error and must update.
+Initialize an empty database with `sync-server migrate`. Existing relational
+schemas 20, 21 and 22 upgrade automatically to schema 23 before workers or HTTP
+listeners start. `sync-server upgrade` performs those same relational steps
+explicitly, and `check-upgrade` checks the supported schema without changing it.
+Current databases only read the schema marker.
+
+The server does not convert historical cloud payloads or book identities.
+Synchronization clients accept only the current typed storage version, and HTTP
+clients must match the version in `shared/protobuf-wire/protocol.json`.
+The client retains its existing local SQLite storage handling.
 
 Authentication maintenance runs every minute, deleting up to 256 expired rows per
 table per pass. Expired sessions cascade to their access tokens and consumed

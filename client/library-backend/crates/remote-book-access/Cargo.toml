@@ -5,12 +5,13 @@ edition = "2021"
 publish = false
 
 [dependencies]
-operation-failure = { path = "../../../client-protocol/crates/operation-failure" }
+content-address = { path = "../../../../shared/content-address" }
+operation-failure = { path = "../../../operation-failure" }
 account-client = { path = "../../../account-client" }
 book-access = { path = "../book-access" }
 client-platform-runtime = { path = "../../../platforms/runtime" }
 library-services = { path = "../library-services" }
-sync-common = { path = "../../../../shared/sync-common" }
+library-model = { path = "../../../library-model", default-features = false }
 sync-transport = { path = "../sync-transport" }
 reqwest = { workspace = true }
 serde = { version = "1", features = ["derive"] }

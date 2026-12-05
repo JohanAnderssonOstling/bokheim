@@ -2,41 +2,42 @@
 
 use ui_text::text;
 
-use crate::services::{import_failure_message, notify_warning};
-use library_backend::{ImportFailure, ROOT_DIR_ID};
-use library_management::management::ManagementClient;
+use crate::library::services::watch_import;
+use crate::ui::notify_warning;
+use library_management::management::{CreatedLibraries, LibraryCreation, ManagementClient};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+#[cfg(all(feature = "filesystem-libraries", not(target_arch = "wasm32")))]
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use app::{AppClient, LibraryEntry, LibraryFolderError, LibraryFolderStep};
+use app::{AppClient, LibraryEntry};
+#[cfg(all(feature = "filesystem-libraries", not(target_arch = "wasm32")))]
+use gpui::PathPromptOptions;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Task, Window};
 use gpui_component::menu::PopupMenu;
-use sync_common::LibraryId;
+use library_model::LibraryId;
 use ui_components::user_facing_error;
 
+use super::PageNavigation;
 use super::library_errors::folder_add_message;
-use super::{LibraryOperationDialog, LibrarySession, PageNavigation};
-use crate::library::OpenBook;
+use super::Sidebar;
+use crate::OpenBookRequested;
+use crate::library::LibrarySession;
 
 pub(crate) struct Libraries {
-    backend: Rc<AppClient>,
-    open_book: OpenBook,
+    backend: AppClient,
     sessions: HashMap<LibraryId, Entity<LibrarySession>>,
-    now_playing: Entity<crate::NowPlaying>,
+    opening_libraries: HashSet<LibraryId>,
     entries: Vec<LibraryEntry>,
     pub(super) page_navigation: Rc<PageNavigation>,
-    pub(super) selected_error: Option<app::BackendError>,
+    pub(super) selected_error: Option<library_management::ManagementError>,
     creating_libraries: usize,
     selection_epoch: Rc<Cell<u64>>,
     _list_updates: Task<()>,
 }
 
-pub(super) struct LibraryDialogOpened {
-    pub library_id: LibraryId,
-    pub selection_epoch: u64,
-}
-impl EventEmitter<LibraryDialogOpened> for Libraries {}
+impl EventEmitter<OpenBookRequested> for Libraries {}
 
 fn selected_library_id(libraries: &[LibraryEntry], current: Option<LibraryId>, preferred: Option<LibraryId>) -> Option<LibraryId> {
     preferred
@@ -46,8 +47,7 @@ fn selected_library_id(libraries: &[LibraryEntry], current: Option<LibraryId>, p
 }
 
 impl Libraries {
-    pub(super) fn new(backend: Rc<AppClient>, open_book: OpenBook, entries: Vec<LibraryEntry>, library_id: Option<LibraryId>, cx: &mut Context<Self>) -> Self {
-        let now_playing = cx.new(|_| crate::NowPlaying::default());
+    pub(super) fn new(backend: AppClient, entries: Vec<LibraryEntry>, library_id: Option<LibraryId>, cx: &mut Context<Self>) -> Self {
         let selection_epoch = Rc::new(Cell::new(0));
         let list_epoch = selection_epoch.clone();
         let list_backend = backend.management.clone();
@@ -73,19 +73,21 @@ impl Libraries {
         });
         // The shared backend scheduler owns startup reconciliation. Each tab
         // uses the initial local list and subscribes to discovery updates.
-        let mut libraries =
-            Self { backend, open_book, sessions: HashMap::new(), now_playing, entries, page_navigation: Rc::new(PageNavigation::new(library_id)), selected_error: None, creating_libraries: 0, selection_epoch, _list_updates: list_updates };
+        let mut libraries = Self {
+            backend,
+            sessions: HashMap::new(),
+            opening_libraries: HashSet::new(),
+            entries,
+            page_navigation: Rc::new(PageNavigation::new(library_id)),
+            selected_error: None,
+            creating_libraries: 0,
+            selection_epoch,
+            _list_updates: list_updates,
+        };
         if let Some(id) = library_id {
             libraries.set_selected_library(id, cx);
         }
         libraries
-    }
-
-    pub(crate) fn set_now_playing(&self, book: Option<crate::NowPlayingBook>, cx: &mut App) {
-        self.now_playing.update(cx, |playing, cx| {
-            playing.book = book;
-            cx.notify();
-        });
     }
 
     pub(crate) fn creating_libraries(&self) -> bool {
@@ -96,27 +98,32 @@ impl Libraries {
         &self.entries
     }
 
-    pub(crate) fn annotation_export_available(&self) -> bool {
-        cfg!(not(target_arch = "wasm32"))
+    pub(crate) fn library_actions_available(cloud_enabled: bool) -> bool {
+        cloud_enabled || cfg!(not(target_arch = "wasm32"))
     }
 
-    pub(crate) fn annotation_export_menu(libraries: Entity<Self>, library_id: LibraryId, menu: PopupMenu, cx: &App) -> PopupMenu {
+    pub(crate) fn library_actions_menu(libraries: Entity<Self>, navigation: Option<Entity<Sidebar>>, library_id: LibraryId, cloud_enabled: bool, busy: bool, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let host = libraries.read(cx);
+        let Some(entry) = host.entries.iter().find(|entry| *entry.library_id() == library_id) else { return menu };
+        let backend = host.backend_client();
+        let name = entry.library_name().to_owned();
+        let menu = crate::library::operations::library_book_menu(menu, navigation.clone(), backend.clone(), library_id, name.clone(), cloud_enabled, busy);
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let host = libraries.read(cx);
-            let Some(entry) = host.entries.iter().find(|entry| *entry.library_id() == library_id) else { return menu };
-            let backend = host.backend.clone();
-            let name = entry.library_name().to_owned();
-            menu.item(ui_components::menu_item(text!(browse::export_annotations), move |_, window, cx| crate::universal::open_annotation_export(libraries.clone(), backend.management.clone(), library_id, name.clone(), window, cx)))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (libraries, library_id, cx);
-            menu
-        }
+        let menu = {
+            let backend = backend.clone();
+            menu.item(ui_components::menu_item(text!(browse::export_annotations), move |_, window, cx| crate::library::operations::open_annotation_export(backend.clone(), navigation.clone(), library_id, name.clone(), window, cx)))
+        };
+        #[cfg(all(feature = "filesystem-libraries", not(target_arch = "wasm32")))]
+        let menu = menu.item(
+            ui_components::menu_item(text!(browse::move_library), move |_, _, cx| {
+                libraries.update(cx, |libraries, cx| libraries.choose_move_library(library_id, cx));
+            })
+            .disabled(busy),
+        );
+        menu
     }
     pub(crate) fn backend_client(&self) -> AppClient {
-        self.backend.as_ref().clone()
+        self.backend.clone()
     }
     pub(crate) fn selected_id(&self) -> Option<LibraryId> {
         self.page_navigation.library_id.get()
@@ -131,30 +138,12 @@ impl Libraries {
         self.selected_id().and_then(|id| self.sessions.get(&id).cloned())
     }
 
-    pub(super) fn selected_library_blocks_navigation(&self, cx: &App) -> bool {
-        self.selected_session().is_some_and(|session| session.read(cx).blocks_navigation(cx))
+    pub(super) fn selected_is_opening(&self) -> bool {
+        self.selected_id().is_some_and(|id| self.opening_libraries.contains(&id))
     }
 
-    pub(crate) fn show_operation_dialog<V: LibraryOperationDialog>(&mut self, library_id: LibraryId, view: Entity<V>, width_rem: f32, selection_epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.contains(&library_id) {
-            return;
-        }
-        let session = match self.ensure_session(library_id, cx) {
-            Ok(session) => session,
-            Err(error) => {
-                self.notify_error(error, window, cx);
-                return;
-            }
-        };
-        // A deferred menu action must not undo a more recent library selection.
-        let activate = self.selection_epoch.get() == selection_epoch;
-        if activate {
-            self.select_library(library_id, cx);
-        }
-        session.update(cx, |session, cx| session.show_operation_dialog(view, width_rem, activate, window, cx));
-        if activate {
-            cx.emit(LibraryDialogOpened { library_id, selection_epoch: self.selection_epoch.get() });
-        }
+    pub(super) fn selected_library_blocks_navigation(&self, cx: &App) -> bool {
+        self.selected_session().is_some_and(|session| session.read(cx).blocks_navigation())
     }
 
     /// Selects a library, refreshing the authoritative list first when needed.
@@ -188,36 +177,61 @@ impl Libraries {
         .detach();
     }
 
-    pub(crate) fn save_library_name(&self, library_id: Option<LibraryId>, name: String, asset_storage_enabled: bool) -> impl std::future::Future<Output = Result<Option<LibraryId>, app::BackendError>> + use<> {
-        let backend = self.backend.clone();
-        async move {
-            if let Some(id) = library_id {
-                backend.management.rename_library(id, name).await?;
-                Ok(None)
-            } else {
-                // No locator means the configured default library location.
-                backend.management.create_library_with_asset_storage(name, asset_storage_enabled).await.map(|entry| Some(*entry.library_id()))
+    pub(super) fn finish_library_creation(&mut self, created: CreatedLibraries, selection_epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let activate = self.selection_epoch.get() == selection_epoch;
+        let selected = created.entries.last().map(|entry| *entry.library_id());
+        // Keep list reads begun before creation from evicting its import session.
+        self.selection_epoch.set(self.selection_epoch.get().wrapping_add(1));
+        for entry in created.entries {
+            if !self.contains(entry.library_id()) {
+                self.entries.push(entry);
             }
         }
+        if !created.errors.is_empty() {
+            notify_warning("library-add-warning", folder_add_message(&created.errors), window, cx);
+        }
+        if let Some(id) = selected.filter(|_| activate) {
+            self.select_library(id, cx);
+        }
+        for operation in created.imports {
+            watch_import(operation, window, cx);
+        }
+        cx.notify();
     }
 
     #[cfg(all(feature = "filesystem-libraries", not(target_arch = "wasm32")))]
-    pub(crate) fn move_library(&mut self, library_id: LibraryId, destination: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(guard) = crate::services::library_removal::begin_library_removal(library_id, cx) else { return };
-        let preparation = crate::services::library_removal::prepare_library_removal(library_id, cx);
+    fn choose_move_library(&mut self, id: LibraryId, cx: &mut Context<Self>) {
+        let directory = self.entries.iter().find(|library| *library.library_id() == id).map(|library| PathBuf::from(library.storage_locator()));
+        let selection = cx.prompt_for_paths(PathPromptOptions { directory, files: false, directories: true, multiple: false, prompt: Some(text!(browse::choose_library_destination).into()) });
+        cx.spawn(async move |libraries, cx| {
+            let Ok(Ok(Some(mut paths))) = selection.await else { return };
+            if paths.len() != 1 {
+                return;
+            }
+            let destination = paths.remove(0).to_string_lossy().into_owned();
+            let _ = libraries.update_in(cx, |libraries, window, cx| libraries.move_library(id, destination, window, cx));
+        })
+        .detach();
+    }
+
+    #[cfg(all(feature = "filesystem-libraries", not(target_arch = "wasm32")))]
+    fn move_library(&mut self, library_id: LibraryId, destination: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.entries.iter().any(|library| *library.library_id() == library_id && Path::new(library.storage_locator()) == Path::new(&destination)) {
+            return;
+        }
+        let Some(mut removal) = crate::services::library_removal::begin_library_removal(library_id, cx) else { return };
         let backend = self.backend.clone();
-        crate::services::notify_info("library-move", text!(browse::moving_library), window, cx);
+        crate::ui::notify_info("library-move", text!(browse::moving_library), window, cx);
         cx.spawn(async move |sessions, cx| {
-            let _guard = guard;
-            let result = crate::services::library_removal::prepared_removal(preparation, backend.management.move_library(library_id, destination)).await;
+            let result = removal.run(backend.management.move_library(library_id, destination)).await;
             let _ = sessions.update_in(cx, |sessions, window, cx| match result {
                 Ok(entry) => {
                     sessions.selection_epoch.set(sessions.selection_epoch.get().wrapping_add(1));
                     if let Some(old) = sessions.entries.iter_mut().find(|old| *old.library_id() == library_id) {
                         *old = entry;
                     }
-                    crate::services::notify_info("library-move", text!(browse::library_moved), window, cx);
-                    cx.notify();
+                    crate::ui::notify_info("library-move", text!(browse::library_moved), window, cx);
+                    sessions.reconcile(sessions.entries.clone(), None, cx);
                 }
                 Err(error) => sessions.notify_error(error, window, cx),
             });
@@ -226,14 +240,10 @@ impl Libraries {
     }
 
     pub(crate) fn delete_library(&mut self, library_id: LibraryId, cx: &mut Context<Self>) {
-        let Ok(removal_guard) = crate::services::library_removal::begin_library_removal(library_id, cx) else {
-            return;
-        };
+        let Some(mut removal) = crate::services::library_removal::begin_library_removal(library_id, cx) else { return };
         let backend = self.backend.clone();
-        let preparation = crate::services::library_removal::prepare_library_removal(library_id, cx);
         cx.spawn(async move |sessions, cx| {
-            let _removal_guard = removal_guard;
-            let result = crate::services::library_removal::prepared_removal(preparation, backend.management.delete_library(library_id)).await;
+            let result = removal.run(backend.management.delete_library(library_id)).await;
             let _ = sessions.update_in(cx, |sessions, window, cx| match result {
                 Ok(()) => {
                     // Discard list reads started before this confirmed deletion.
@@ -247,79 +257,32 @@ impl Libraries {
         .detach();
     }
 
-    pub(crate) fn folder_management(&self) -> ManagementClient {
+    pub(crate) fn management(&self) -> ManagementClient {
         self.backend.management.clone()
     }
 
     pub(crate) fn create_selected_libraries(&mut self, directories: Vec<gpui::SelectedDirectory>, asset_storage_enabled: bool, cx: &mut Context<Self>) {
+        let paths = directories.iter().filter_map(|directory| directory.local_path.as_ref().map(|path| path.to_string_lossy().into_owned())).collect();
+        let directories = directories.into_iter().filter(|directory| directory.local_path.is_none()).map(crate::directory_import).collect();
         self.creating_libraries += 1;
         let selection_epoch = self.selection_epoch.get();
-        cx.notify();
-        let backend = self.backend.clone();
+        let management = self.management();
         cx.spawn(async move |sessions, cx| {
-            let mut created = Vec::new();
-            let mut errors = Vec::new();
-            let mut selected_local = None;
-            let locators = directories.iter().filter_map(|directory| directory.local_path.as_ref().map(|path| path.to_string_lossy().into_owned())).collect::<Vec<_>>();
-            if !locators.is_empty() {
-                match backend.management.create_libraries_with_asset_storage(locators, asset_storage_enabled).await {
-                    Ok((ids, failures)) => {
-                        selected_local = ids.last().copied();
-                        errors.extend(failures);
-                    }
-                    Err(error) => errors.push(LibraryFolderError { folder_name: None, step: LibraryFolderStep::OpenLibrary, error }),
-                }
-            }
-            for directory in directories.into_iter().filter(|directory| directory.local_path.is_none()) {
-                let directory = crate::directory_import(directory);
-                let name = directory.name.clone();
-                match backend.management.create_library_with_asset_storage(name.clone(), asset_storage_enabled).await {
-                    Ok(entry) => {
-                        created.push((entry, directory));
-                    }
-                    Err(error) => errors.push(LibraryFolderError { folder_name: Some(name), step: LibraryFolderStep::OpenLibrary, error }),
-                }
-            }
-            let selected = created.last().map(|(entry, _)| *entry.library_id()).or(selected_local);
+            let result = management.create_libraries(LibraryCreation::Folders { paths, directories }, asset_storage_enabled).await;
             let _ = sessions.update_in(cx, |sessions, window, cx| {
                 sessions.creating_libraries -= 1;
-                for (entry, _) in &created {
-                    let id = *entry.library_id();
-                    // Creation already returned the authoritative identity.
-                    // Do not wait for another list query before selecting it.
-                    if !sessions.contains(&id) {
-                        sessions.entries.push(entry.clone());
-                    }
+                match result {
+                    Ok(created) => sessions.finish_library_creation(created, selection_epoch, window, cx),
+                    Err(error) => sessions.notify_error(error, window, cx),
                 }
                 cx.notify();
-                if !errors.is_empty() {
-                    notify_warning("library-add-warning", folder_add_message(&errors), window, cx);
-                }
-                if let Some(library_id) = selected.filter(|_| sessions.selection_epoch.get() == selection_epoch) {
-                    sessions.select_library(library_id, cx);
-                }
             });
-
-            for (entry, directory) in created {
-                let library_id = *entry.library_id();
-                let name = entry.library_name();
-                let result = async { backend.management.library(library_id)?.import_directory(ROOT_DIR_ID, directory, false).await }.await;
-                match result {
-                    Ok(failures) if !failures.is_empty() => {
-                        let _ = sessions.update_in(cx, |_, window, cx| notify_warning("library-import-warning", import_failure_summary(&failures), window, cx));
-                    }
-                    Err(error) => {
-                        let message = format!(text!(browse::couldn_t_import_books_from), user_facing_error(&error, ""), name = name);
-                        let _ = sessions.update_in(cx, |_, window, cx| notify_warning("library-import-warning", message, window, cx));
-                    }
-                    _ => {}
-                }
-            }
         })
         .detach();
+        cx.notify();
     }
 
-    fn apply_library_list_result(&mut self, epoch: u64, result: Result<Vec<LibraryEntry>, app::BackendError>, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_library_list_result(&mut self, epoch: u64, result: Result<Vec<LibraryEntry>, library_management::ManagementError>, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection_epoch.get() != epoch {
             return;
         }
@@ -333,7 +296,7 @@ impl Libraries {
 
     fn reconcile(&mut self, libraries: Vec<LibraryEntry>, preferred_library_id: Option<LibraryId>, cx: &mut Context<Self>) {
         let library_ids = libraries.iter().map(|entry| *entry.library_id()).collect::<Vec<_>>();
-        self.sessions.retain(|library_id, _| library_ids.contains(library_id));
+        self.sessions.retain(|library_id, session| library_ids.contains(library_id) && !session.read(cx).is_closed());
         let library_id = selected_library_id(&libraries, self.selected_id(), preferred_library_id);
         let changed = library_id != self.selected_id();
         self.entries = libraries;
@@ -350,37 +313,59 @@ impl Libraries {
     }
 
     fn set_selected_library(&mut self, library_id: LibraryId, cx: &mut Context<Self>) {
+        if self.selected_id() != Some(library_id)
+            && let Some(session) = self.selected_session()
+        {
+            session.update(cx, |session, cx| session.dismiss_context_menu(cx));
+        }
         self.selected_error = None;
         if self.entries.iter().any(|entry| *entry.library_id() == library_id) && !self.sessions.contains_key(&library_id) {
-            if let Err(error) = self.ensure_session(library_id, cx) {
-                self.selected_error = Some(error);
+            if self.ensure_session(library_id, cx).is_err() && self.opening_libraries.insert(library_id) {
+                let management = self.backend.management.clone();
+                cx.spawn(async move |libraries, cx| {
+                    let result = management.open_library(library_id).await;
+                    let _ = libraries.update(cx, |libraries, cx| {
+                        libraries.opening_libraries.remove(&library_id);
+                        if libraries.selected_id() != Some(library_id) || !libraries.contains(&library_id) {
+                            return;
+                        }
+                        libraries.selected_error = result.and_then(|_| libraries.ensure_session(library_id, cx)).err();
+                        #[cfg(target_os = "android")]
+                        if libraries.selected_error.is_none() {
+                            if let Ok(library) = libraries.backend.management.library(library_id) {
+                                library.request_filesystem_scan();
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
         self.page_navigation.library_id.set(Some(library_id));
+        #[cfg(target_os = "android")]
+        if self.selected_error.is_none() && !self.selected_is_opening() {
+            if let Ok(library) = self.backend.management.library(library_id) {
+                library.request_filesystem_scan();
+            }
+        }
         cx.notify();
     }
 
-    fn ensure_session(&mut self, library_id: LibraryId, cx: &mut Context<Self>) -> Result<Entity<LibrarySession>, app::BackendError> {
-        if let Some(session) = self.sessions.get(&library_id) {
+    fn ensure_session(&mut self, library_id: LibraryId, cx: &mut Context<Self>) -> Result<Entity<LibrarySession>, library_management::ManagementError> {
+        if let Some(session) = self.sessions.get(&library_id).filter(|session| !session.read(cx).is_closed()) {
             return Ok(session.clone());
         }
         let library = self.backend.management.library(library_id)?;
-        let session = cx.new(|cx| LibrarySession::with_now_playing(self.backend.management.clone(), self.open_book.clone(), library, self.now_playing.clone(), self.page_navigation.clone(), cx));
+        let session = cx.new(|cx| LibrarySession::with_navigation(self.backend.management.clone(), library, self.page_navigation.clone(), cx));
+        cx.subscribe(&session, |_, _, request: &OpenBookRequested, cx| cx.emit(request.clone())).detach();
         self.sessions.insert(library_id, session.clone());
         Ok(session)
     }
 
-    fn notify_error(&self, error: app::BackendError, window: &mut Window, cx: &mut App) {
-        crate::services::notify_error("library-operation-error", user_facing_error(&error, text!(browse::could_not_finish_the_library_action_please_try_again)), window, cx);
+    fn notify_error(&self, error: impl operation_failure::Classified, window: &mut Window, cx: &mut App) {
+        crate::ui::notify_error("library-operation-error", user_facing_error(&error, text!(browse::could_not_finish_the_library_action_please_try_again)), window, cx);
     }
-}
-
-fn import_failure_summary(failures: &[ImportFailure]) -> String {
-    let mut summary = failures.iter().take(3).map(import_failure_message).collect::<Vec<_>>().join(". ");
-    if failures.len() > 3 {
-        summary.push_str(&format!(text!(browse::more_imports_failed), failures.len() - 3));
-    }
-    summary
 }
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "kobo")))]
@@ -399,7 +384,7 @@ mod tests {
             let view = cx.new(|_| gpui::Empty);
             gpui_component::Root::new(view, window, cx)
         });
-        let libraries = window.update(cx, |_, _, cx| cx.new(|cx| Libraries::new(backend.clone(), Rc::new(|_, _, _, _, _| {}), initial.clone(), Some(original), cx))).unwrap();
+        let libraries = window.update(cx, |_, _, cx| cx.new(|cx| Libraries::new((*backend).clone(), initial.clone(), Some(original), cx))).unwrap();
         libraries.read_with(cx, |libraries, _| {
             assert_eq!(libraries.entries()[0].storage_locator(), initial[0].storage_locator());
             assert_eq!(libraries.selected_id(), Some(original));

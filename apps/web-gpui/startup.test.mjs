@@ -46,7 +46,7 @@ test('storage contention retains the instruction to close other tabs', async t =
     t.after(() => { globalThis.document = previous; });
     const panel = new Element('main');
     const result = await startApplication(panel, async () => {
-        throw new Error('BOKHEIM_STORAGE_BUSY');
+        throw Object.assign(new Error('Browser storage is in use'), {storageBusy: true});
     }, {storage: null});
     assert.equal(result, false);
     assert.equal(panel.children[0].textContent, 'Close other app tabs, then reload.');

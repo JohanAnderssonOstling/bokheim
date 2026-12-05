@@ -1,68 +1,40 @@
 //! The cards view of a browse page: the navigator's listing as chips, section
 //! cards and book cards in one paginated grid. What a card asks for — to open
-//! a child, a menu, a drop — goes to the page through [`CardEvents`], since
+//! a child, a menu, a drop — goes to the page through [`BrowseEvents`], since
 //! only the page knows what its kind does with it.
 
-use std::collections::HashMap;
-use std::ops::Range;
-use std::rc::Rc;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use gpui::prelude::*;
-use gpui::{App, Context, Entity, IntoElement, Pixels, Point, Render, Subscription, Window};
+use gpui::{App, AppContext as _, Context, Entity, IntoElement, Render, Subscription, Window, point};
 use library_model::BrowseLocation;
-use sync_common::DirId;
 
-use super::drag_drop::FolderDrop;
+use super::events::{BrowseEvent, BrowseEvents};
+use super::input::BrowseInput;
+use super::layout::BrowseContent;
 use super::listing::{BrowseItem, resolve_items};
 use super::navigator::{BrowseNavigator, Loaded};
-use super::page::BrowseSplitSide;
-use super::section_card::SectionCard;
-use crate::library::widgets::{CursorMove, Paginator, PaginatorAxis, PaginatorEvent, PaginatorGroup, PaginatorPosition, activate_paginator, new_paginator};
-
-/// What a card asks the page to do.
-pub(super) enum CardEvent {
-    OpenChild(BrowseLocation),
-    SplitChild(BrowseLocation, BrowseSplitSide),
-    /// A menu over these items, at a window position.
-    ItemsMenu(Vec<BrowseItem>, Point<Pixels>),
-    /// A menu over open space, at a window position.
-    SpaceMenu(Point<Pixels>),
-    Download(BrowseLocation),
-    /// Files to import or library items to place into this folder.
-    DropOnto(DirId, FolderDrop),
-}
-
-pub(super) type CardEvents = Rc<dyn Fn(CardEvent, &mut Window, &mut App)>;
+use super::selection::BrowseSelection;
+use crate::library::widgets::{CursorMove, Paginator, PaginatorAxis, PaginatorContent, PaginatorGroup, PaginatorPosition, activate_paginator, new_paginator};
 
 pub(super) struct CardView {
     navigator: Entity<BrowseNavigator>,
-    events: CardEvents,
+    selection: Entity<BrowseSelection>,
+    events: BrowseEvents,
+    books_only: bool,
     paginator: Entity<Paginator>,
-    /// The cards of a sectioned listing, by the id of the chip each belongs to.
-    /// Kept across refreshes so a card keeps its strip's position.
-    section_cards: HashMap<BrowseLocation, Entity<SectionCard>>,
-    selected_section: Option<BrowseLocation>,
-    _section_subscriptions: Vec<Subscription>,
-    positions: HashMap<BrowseLocation, PaginatorPosition>,
+    section_positions: Rc<RefCell<HashMap<BrowseLocation, PaginatorPosition>>>,
+    pending_install: Option<Loaded>,
+    positions: HashMap<(BrowseLocation, bool), PaginatorPosition>,
     _subscriptions: [Subscription; 3],
 }
 
 impl CardView {
-    pub(super) fn select_loaded(&mut self, cx: &mut Context<Self>) {
-        if let Some(card) = self.selected_section.and_then(|id| self.section_cards.get(&id)) {
-            card.update(cx, |card, cx| card.select_loaded(cx));
-        } else {
-            self.paginator.update(cx, |flow, cx| flow.select_loaded(cx));
-        }
-    }
-
-    /// Every card listing supports the same selection commands.
-    pub(super) fn new(navigator: Entity<BrowseNavigator>, events: CardEvents, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(navigator: Entity<BrowseNavigator>, selection: Entity<BrowseSelection>, events: BrowseEvents, cx: &mut Context<Self>) -> Self {
         let prefix = navigator.read(cx).kind.list_prefix();
         let menu_navigator = navigator.downgrade();
         let menu_events = events.clone();
         let paginator = cx.new(|cx: &mut Context<Paginator>| {
-            let paginator = new_paginator(format!("{prefix}-browse-paginator"), []).flow_axis(PaginatorAxis::Vertical);
+            let paginator = new_paginator(format!("{prefix}-browse-paginator")).flow_axis(PaginatorAxis::Vertical);
             let this = cx.entity().downgrade();
             paginator.selectable().on_context_menu(move |id, position, window, cx| {
                 let event = match id {
@@ -73,52 +45,59 @@ impl CardView {
                         if window.modifiers().control && crate::split_panes_available(window) && listing.item(&id).is_some_and(|item| item.child().is_some()) {
                             return;
                         }
-                        CardEvent::ItemsMenu(resolve_items(&paginator.read(cx).target_ids(&id), &listing.items), position)
+                        BrowseEvent::ItemsMenu(resolve_items(&paginator.read(cx).target_ids(&id), &listing.items), position)
                     }
-                    None => CardEvent::SpaceMenu(position),
+                    None => BrowseEvent::SpaceMenu(position),
                 };
                 menu_events(event, window, cx);
             })
         });
         let subscriptions = [
-            cx.subscribe(&navigator, |cards, _, loaded: &Loaded, cx| cards.install(loaded, cx)),
-            // Keep the visible database pages loaded as the grid changes.
-            cx.subscribe(&paginator, |cards, paginator, event: &PaginatorEvent, cx| match event {
-                PaginatorEvent::SelectionChanged => {
-                    if !paginator.read(cx).selection().is_empty() {
-                        cards.selected_section = None;
-                        cards.clear_section_selections(None, cx);
-                    }
-                    cx.notify();
-                }
-                PaginatorEvent::PageChanged => {
-                    cards.load_visible_page(paginator.read(cx).visible_and_adjacent_child_range(), cx);
-                }
+            cx.subscribe(&navigator, |cards, _, loaded: &Loaded, cx| {
+                let previous = cards.pending_install.take();
+                cards.pending_install = Some(Loaded { left: previous.as_ref().and_then(|loaded| loaded.left).or(loaded.left), refresh: previous.is_none_or(|previous| previous.refresh) && loaded.refresh });
+                cx.notify();
             }),
-            cx.observe_global::<crate::stores::CoverTextSetting>(|cards, cx| cards.refresh_layout(cx)),
+            BrowseSelection::track_paginator(&selection, &paginator, cx, |cards, cx| cards.navigator.read(cx).listing.items.clone()),
+            cx.observe_global::<crate::preferences::CoverTextSetting>(|cards, cx| cards.refresh_layout(cx)),
         ];
-        Self { navigator, events, paginator, section_cards: HashMap::new(), selected_section: None, _section_subscriptions: Vec::new(), positions: HashMap::new(), _subscriptions: subscriptions }
+        Self { navigator, selection, events, books_only: false, paginator, section_positions: Rc::default(), positions: HashMap::new(), pending_install: None, _subscriptions: subscriptions }
     }
 
     fn install(&mut self, loaded: &Loaded, cx: &mut Context<Self>) {
         if let Some(left) = loaded.left {
-            self.positions.insert(left, self.paginator.read(cx).position());
+            self.positions.insert((left, self.books_only), self.paginator.read(cx).position());
         }
-        let groups = self.groups(cx);
+        let (groups, content) = self.groups(cx);
         let location = self.navigator.read(cx).destination.location;
-        let restored = loaded.left.and_then(|_| self.positions.get(&location).cloned());
-        self.paginator.update(cx, |paginator, cx| paginator.install_groups(groups, loaded.refresh, restored.as_ref(), cx));
+        let restored = loaded.left.and_then(|_| self.positions.get(&(location, self.books_only)).cloned());
+        self.paginator.update(cx, |paginator, cx| paginator.install_groups(groups, content, loaded.refresh, restored.as_ref(), cx));
+        if self.selection.read(cx).owns_paginator(&self.paginator) {
+            let items = self.navigator.read(cx).listing.items.clone();
+            self.selection.update(cx, |selection, cx| selection.select_paginator(self.paginator.clone(), &items, cx));
+        }
         cx.notify();
     }
 
-    fn load_visible_page(&self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
-        let Some(range) = range else { return };
-        let navigator = self.navigator.read(cx);
-        if navigator.listing.page.is_none() {
+    pub(super) fn configure(&mut self, books_only: bool, cx: &mut Context<Self>) {
+        if self.books_only != books_only
+            && let Some(loaded) = self.pending_install.take()
+        {
+            self.install(&loaded, cx);
+        }
+        if self.books_only == books_only {
             return;
         }
-        let compact = navigator.listing.compact_slot_count();
-        self.navigator.update(cx, |navigator, cx| navigator.load_page_range(range, compact, cx));
+        let location = self.navigator.read(cx).destination.location;
+        self.positions.insert((location, self.books_only), self.paginator.read(cx).position());
+        self.books_only = books_only;
+        let restored = self.positions.get(&(location, books_only)).cloned();
+        let (groups, content) = self.groups(cx);
+        self.paginator.update(cx, |paginator, cx| {
+            paginator.install_groups(groups, content, false, restored.as_ref(), cx);
+            paginator.clear_selection(cx);
+        });
+        cx.notify();
     }
 
     /// Rebuilds row heights when the cover text setting changes.
@@ -129,66 +108,22 @@ impl CardView {
     /// alongside them or the grid keeps the old gap under a card that no
     /// longer has anything in it.
     fn refresh_layout(&mut self, cx: &mut Context<Self>) {
-        let groups = self.groups(cx);
-        self.paginator.update(cx, |paginator, cx| paginator.refresh_groups(groups, cx));
+        if self.pending_install.is_some() || self.paginator.read(cx).is_empty() {
+            return;
+        }
+        let (groups, content) = self.groups(cx);
+        self.paginator.update(cx, |paginator, cx| paginator.refresh_groups(groups, content, cx));
         cx.notify();
     }
 
-    fn groups(&mut self, cx: &mut Context<Self>) -> Vec<PaginatorGroup> {
+    fn groups(&mut self, cx: &mut Context<Self>) -> (Vec<PaginatorGroup>, PaginatorContent) {
         let navigator = self.navigator.read(cx);
-        let library_id = navigator.library_id();
-        let (kind, sections, children, books, items) = (navigator.kind, navigator.listing.sections.clone(), navigator.listing.children.clone(), navigator.listing.books.clone(), navigator.listing.items.clone());
-        // Folder listings preserve the displayed placement as the move source.
-        // Query listings carry book identities without a source folder.
-        let source = navigator.destination.location.folder();
-        let revision = navigator.listing.revision;
-        let mut cards = HashMap::new();
-        for section in &sections {
-            let id = section.parent.id;
-            let card = match self.section_cards.remove(&id) {
-                Some(card) => {
-                    card.update(cx, |card, cx| card.set_section(section, revision, cx));
-                    card
-                }
-                None => {
-                    let events = self.events.clone();
-                    let navigator = self.navigator.clone();
-                    cx.new(|cx| SectionCard::new(events, library_id, format!("{}-section-{id}", kind.list_prefix()), kind, section, navigator, revision, cx))
-                }
-            };
-            cards.insert(id, card);
-        }
-        self.section_cards = cards;
-        self._section_subscriptions = self
-            .section_cards
-            .iter()
-            .map(|(&id, card)| {
-                cx.subscribe(card, move |cards, card, event: &PaginatorEvent, cx| {
-                    if *event != PaginatorEvent::SelectionChanged {
-                        return;
-                    }
-                    if !card.read(cx).selected_ids(cx).is_empty() {
-                        cards.selected_section = Some(id);
-                        cards.paginator.update(cx, |flow, cx| flow.clear_selection(cx));
-                        cards.clear_section_selections(Some(id), cx);
-                    }
-                    cx.notify();
-                })
-            })
-            .collect();
-        let navigator = self.navigator.read(cx);
-        let page = navigator.listing.page.clone();
-        let book_indices = navigator.listing.book_indices.clone();
-        let heading_rows = navigator.listing.heading_rows.clone();
-        super::layout::paginator_groups(self.events.clone(), library_id, children, kind, books, source, &self.section_cards, items, page.as_ref(), &book_indices, &heading_rows, cx)
+        BrowseContent::new(self.events.clone(), navigator.kind, navigator.listing.items.clone(), navigator.listing.commands(), self.selection.clone(), self.section_positions.clone(), false, self.books_only).groups(cx)
     }
+}
 
-    pub(super) fn is_empty(&self, cx: &App) -> bool {
-        self.paginator.read(cx).is_empty()
-    }
-
-    /// Moves, activates or pages with a plain key. Returns whether it was used.
-    pub(super) fn handle_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+impl BrowseInput for CardView {
+    fn handle_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Arrows move the cursor; the page turns as a consequence of the cursor
         // walking off it. PageUp and PageDown remain the explicit whole-page
         // jump, and are the only way to page without moving the cursor.
@@ -205,13 +140,15 @@ impl CardView {
         }
     }
 
-    pub(super) fn toggle_selection(&mut self, movement: CursorMove, cx: &mut Context<Self>) {
-        self.paginator.update(cx, |paginator, cx| paginator.move_and_toggle_selection(movement, cx));
+    fn cursor_item(&self, cx: &App) -> Option<BrowseItem> {
+        let paginator = self.paginator.read(cx);
+        let id = paginator.child_id(paginator.context_menu_index()?)?;
+        self.navigator.read(cx).listing.item(id)
     }
 
     /// The selection, or the item under the keyboard cursor, with its menu
     /// anchored below the first target rather than under the pointer.
-    pub(super) fn cursor_menu(&self, cx: &App) -> Option<CardEvent> {
+    fn cursor_menu(&self, _: &Window, cx: &App) -> Option<BrowseEvent> {
         let paginator = self.paginator.read(cx);
         let cursor = paginator.context_menu_index()?;
         // A keyboard selection can span pages; anchor to the visible cursor
@@ -219,72 +156,15 @@ impl CardView {
         let bounds = paginator.child_bounds(cursor).or_else(|| paginator.cursor().and_then(|index| paginator.child_bounds(index)))?;
         let id = paginator.child_id(cursor)?;
         let items = resolve_items(&paginator.target_ids(id), &self.navigator.read(cx).listing.items);
-        Some(CardEvent::ItemsMenu(items, gpui::point(bounds.left(), bounds.bottom())))
-    }
-
-    pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let outer = self.paginator.update(cx, |paginator, cx| paginator.clear_selection(cx));
-        let inner = self.clear_section_selections(None, cx);
-        self.selected_section = None;
-        outer || inner
-    }
-
-    fn clear_section_selections(&self, keep: Option<BrowseLocation>, cx: &mut Context<Self>) -> bool {
-        let mut cleared = false;
-        for (&id, card) in &self.section_cards {
-            if Some(id) != keep {
-                cleared |= card.update(cx, |card, cx| card.clear_selection(cx));
-            }
-        }
-        cleared
-    }
-
-    pub(super) fn selected_items(&self, cx: &App) -> (Option<DirId>, Vec<BrowseItem>) {
-        if let Some(card) = self.selected_section.and_then(|id| self.section_cards.get(&id)) {
-            return card.read(cx).selected_items(cx);
-        }
-        let flow = self.paginator.read(cx);
-        let ids = flow.selection().iter().filter_map(|&index| flow.child_id(index).cloned()).collect::<Vec<_>>();
-        let navigator = self.navigator.read(cx);
-        (navigator.destination.location.folder(), resolve_items(&ids, &navigator.listing.items))
+        Some(BrowseEvent::ItemsMenu(items, point(bounds.left(), bounds.bottom())))
     }
 }
 
 impl Render for CardView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.paginator.clone()
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "kobo")))]
-mod tests {
-    use super::super::listing::{BrowseKind, BrowseListing};
-    use super::*;
-    use crate::navigation::LibrarySession;
-    use gpui::{TestAppContext, VisualTestContext, px, size};
-    use std::cell::Cell;
-
-    #[gpui::test]
-    async fn crossing_compact_breakpoints_does_not_rebuild_the_card_groups(cx: &mut TestAppContext) {
-        let _backend = crate::test_support::BACKEND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (_directory, _session, library, _app_client) = LibrarySession::test_context(cx).await;
-        let updates = library.updates();
-        cx.condition(&updates, |updates, _| !updates.loading() && !updates.scanning()).await;
-        let listing = BrowseListing::new(library.clone(), BrowseKind::Folder, Rc::new(|_, _, _| {}), false);
-        let navigator = cx.new(|cx| BrowseNavigator::new(library, BrowseKind::Folder, listing, cx));
-        let cards = cx.new(|cx| CardView::new(navigator.clone(), Rc::new(|_, _, _| {}), cx));
-        let window = cx.add_window(|window, cx| gpui_component::Root::new(cards.clone(), window, cx));
-        cx.condition(&navigator, |navigator, _| navigator.listing.revision > 0).await;
-        let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.simulate_resize(size(px(1200.0), px(800.0)));
-        visual.run_until_parked();
-        let notifications = Rc::new(Cell::new(0));
-        let observed = notifications.clone();
-        let _subscription = visual.update(|_, cx| cx.observe(&cards, move |_, _| observed.set(observed.get() + 1)));
-        for width in [390.0, 1200.0, 390.0, 1200.0] {
-            visual.simulate_resize(size(px(width), px(800.0)));
-            visual.run_until_parked();
-            assert_eq!(notifications.get(), 0, "resizing to {width}px must not invalidate the listing's groups");
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(loaded) = self.pending_install.take() {
+            self.install(&loaded, cx);
         }
+        self.paginator.clone()
     }
 }

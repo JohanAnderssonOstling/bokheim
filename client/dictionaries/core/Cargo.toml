@@ -5,12 +5,14 @@ edition = "2024"
 publish = false
 
 [features]
-client = ["dep:dictionary-catalog", "dep:tokio", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
-store = ["client", "dictionary-catalog/download", "dep:client-platform-runtime", "tokio/rt", "dep:uuid", "dep:log"]
+client = ["dep:sha2", "dep:tokio", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
+store = ["client", "dep:http-response", "dep:reqwest", "dep:futures-util", "dep:client-platform-runtime", "tokio/rt", "dep:uuid", "dep:log"]
 
 [dependencies]
-dictionary-catalog = { path = "../catalog", optional = true }
-operation-failure = { path = "../../client-protocol/crates/operation-failure", features = ["web"] }
+http-response = { workspace = true, optional = true }
+sha2 = { version = "0.10", optional = true }
+futures-util = { version = "0.3", optional = true }
+operation-failure = { path = "../../operation-failure", features = ["web"] }
 client-platform-runtime = { path = "../../platforms/runtime", optional = true }
 tokio = { version = "1", features = ["sync"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
@@ -24,11 +26,15 @@ futures-lite = "2"
 zip.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+reqwest = { workspace = true, features = ["stream"], optional = true }
 js-sys = { version = "0.3", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", features = ["Blob", "File"], optional = true }
 uuid = { version = "1", features = ["js"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3"

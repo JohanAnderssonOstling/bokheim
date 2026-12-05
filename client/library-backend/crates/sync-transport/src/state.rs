@@ -1,10 +1,10 @@
-use crate::api::SyncCredentials;
 use reqwest::StatusCode;
+use std::io;
 use std::time::Duration;
-use sync_common::api::assets::BlobManifestValidationError;
+use sync_common::LibraryId;
 use sync_common::http::WireError;
-use sync_common::{LibraryId, ReplicaId, SyncCursor, SyncExchangeRequest, SyncExchangeResponse};
-use url::ParseError;
+use sync_common::{ReplicaId, SyncCursor, SyncExchangeRequest, SyncExchangeResponse};
+use url::{ParseError, Url};
 
 /// Failures from synchronization endpoints, including the statuses that drive recovery.
 #[derive(Debug, thiserror::Error)]
@@ -22,7 +22,7 @@ pub enum SyncRequestError {
     #[error("{0}")]
     Url(#[from] ParseError),
     #[error("{0}")]
-    InvalidManifest(#[source] BlobManifestValidationError),
+    InvalidManifest(#[source] io::Error),
     #[error("sync server returned {status}; retry after {} seconds", .delay.as_secs())]
     RetryAfter { status: StatusCode, delay: Duration },
 }
@@ -38,12 +38,12 @@ impl From<reqwest::Error> for SyncRequestError {
 }
 
 pub async fn exchange_changes(
-    client: &reqwest::Client, credentials: &SyncCredentials, library_id: LibraryId, replica_id: ReplicaId, mutations: Vec<sync_common::OpaquePublication>, cursor: SyncCursor,
+    client: &reqwest::Client, server_url: &Url, access_token: &str, library_id: LibraryId, replica_id: ReplicaId, mutations: Vec<sync_common::OpaquePublication>, cursor: SyncCursor,
 ) -> Result<SyncExchangeResponse, SyncRequestError> {
     let request = SyncExchangeRequest { library_id, replica_id, mutations, cursor };
     let mut trace = crate::PerformanceTrace::new("exchange_http", "encode_request_response_decode");
     log::debug!(target: "sync_performance", "trace_id={} library_id={} push_count={} cursor={:?}", trace.id(), request.library_id, request.mutations.len(), request.cursor);
-    crate::api::send_with_trace(client.post(credentials.server_url().join("api/sync/exchange")?).bearer_auth(credentials.access_token()), &request, &mut trace).await
+    crate::api::send_with_trace(client.post(server_url.join("api/sync/exchange")?).bearer_auth(access_token), &request, &mut trace).await
 }
 
 pub(crate) fn retry_after(value: &str) -> Option<Duration> {

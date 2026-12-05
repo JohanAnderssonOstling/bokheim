@@ -1,7 +1,7 @@
 //! Bounded, revision-pinned book reads. Callers supply authenticated fetches.
 
+pub use content_address::BookId;
 use std::io::{self, Read, Seek};
-pub use sync_common::BookId;
 mod async_source;
 mod fetch_dispatch;
 mod sparse_source;

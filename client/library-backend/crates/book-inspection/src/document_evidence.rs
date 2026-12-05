@@ -54,9 +54,11 @@ fn block_element(name: &[u8]) -> bool {
 
 fn toc_links(entries: &[BookTocEntry], links: &mut BTreeMap<String, BTreeMap<String, bool>>) {
     for entry in entries.iter().take(2048) {
-        let (uri, fragment) = entry.target.split_once('#').unwrap_or((&entry.target, ""));
-        // TOC links are container-root-relative; document URIs omit the slash.
-        links.entry(uri.trim_start_matches('/').to_owned()).or_default().insert(fragment.to_owned(), copyright(&entry.title));
+        if let Some(href) = entry.target.document() {
+            let (uri, fragment) = href.split_once('#').unwrap_or((href, ""));
+            // TOC links are container-root-relative; document URIs omit the slash.
+            links.entry(uri.trim_start_matches('/').to_owned()).or_default().insert(fragment.to_owned(), copyright(&entry.title));
+        }
         toc_links(&entry.children, links);
     }
 }

@@ -1,19 +1,17 @@
 //! Playback owners with separate ordered restoration writers.
 
 use app::AppClient;
-use browser_ui::{LibraryRemovalHook, LibraryRemovalPreparation, LibraryRemovalService};
+use browser_ui::{LibraryRemovalHook, LibraryRemovalPreparation};
 use futures_util::{
     FutureExt,
     future::{LocalBoxFuture, Shared},
 };
 use gpui::{App, AppContext, Context, Entity, Global, Subscription, WeakEntity};
-use library_model::BookLocator;
+use library_model::{BookLocator, LibraryId};
 use operation_failure::OperationError;
 use reader_ui::ActiveAudiobook;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Duration;
-use sync_common::LibraryId;
 use web_time::Instant;
 
 type PositionFlush = Shared<LocalBoxFuture<'static, Result<(), OperationError>>>;
@@ -43,12 +41,12 @@ impl RestoreStore {
 
     #[cfg(target_arch = "wasm32")]
     fn migrate_legacy(&self) -> Result<(), OperationError> {
-        let storage = web_sys::window().ok_or("browser window is unavailable")?.local_storage().map_err(OperationError::from)?.ok_or("browser local storage is unavailable")?;
-        if let Some(value) = storage.get_item(WEB_RESTORE_KEY).map_err(OperationError::from)? {
-            if storage.get_item(&self.key).map_err(OperationError::from)?.is_none() {
-                storage.set_item(&self.key, &value).map_err(OperationError::from)?;
+        let storage = web_sys::window().ok_or("browser window is unavailable")?.local_storage()?.ok_or("browser local storage is unavailable")?;
+        if let Some(value) = storage.get_item(WEB_RESTORE_KEY)? {
+            if storage.get_item(&self.key)?.is_none() {
+                storage.set_item(&self.key, &value)?;
             }
-            storage.remove_item(WEB_RESTORE_KEY).map_err(OperationError::from)?;
+            storage.remove_item(WEB_RESTORE_KEY)?;
         }
         Ok(())
     }
@@ -70,8 +68,8 @@ impl RestoreStore {
 
     #[cfg(target_arch = "wasm32")]
     fn load(&self) -> Result<Option<ActiveAudiobook>, OperationError> {
-        let storage = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?.local_storage().map_err(OperationError::from)?.ok_or_else(|| "browser local storage is unavailable".to_owned())?;
-        let Some(value) = storage.get_item(&self.key).map_err(OperationError::from)? else {
+        let storage = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?.local_storage()?.ok_or_else(|| "browser local storage is unavailable".to_owned())?;
+        let Some(value) = storage.get_item(&self.key)? else {
             return Ok(None);
         };
         let record = serde_json::from_str::<ActiveAudiobook>(&value).map_err(OperationError::operation)?;
@@ -99,10 +97,10 @@ impl RestoreStore {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let storage = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?.local_storage().map_err(OperationError::from)?.ok_or_else(|| "browser local storage is unavailable".to_owned())?;
+            let storage = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?.local_storage()?.ok_or_else(|| "browser local storage is unavailable".to_owned())?;
             match record {
-                Some(record) => storage.set_item(&self.key, &serde_json::to_string(&record).map_err(OperationError::operation)?).map_err(OperationError::from)?,
-                None => storage.remove_item(&self.key).map_err(OperationError::from)?,
+                Some(record) => storage.set_item(&self.key, &serde_json::to_string(&record).map_err(OperationError::operation)?)?,
+                None => storage.remove_item(&self.key)?,
             }
         }
         Ok(true)
@@ -181,7 +179,6 @@ pub(super) struct PlaybackController {
     pub current: Option<ActivePlayback>,
     pub generation: u64,
     opens: OpenOrder,
-    opening: Option<BookLocator>,
     user_changed: bool,
     quitting: bool,
     pending_positions: Vec<(LibraryId, PositionFlush)>,
@@ -204,28 +201,11 @@ pub(super) fn prepare_kobo_sleep(cx: &mut App) {
     for controller in controllers.into_iter().filter_map(|controller| controller.upgrade()) {
         controller.update(cx, |controller, cx| {
             controller.opens.cancel_pending();
-            controller.opening = None;
             controller.generation = controller.generation.wrapping_add(1);
             if let Some(active) = &controller.current {
                 active.session.update(cx, |session, cx| session.prepare_sleep(cx));
             }
         });
-    }
-}
-
-struct PlaybackLibraryRemoval {
-    controllers: Vec<WeakEntity<PlaybackController>>,
-}
-
-impl LibraryRemovalService for PlaybackLibraryRemoval {
-    fn prepare_removal(&self, library: LibraryId, cx: &mut App) -> LibraryRemovalPreparation {
-        let preparations = self.controllers.iter().filter_map(|controller| controller.upgrade()).map(|controller| controller.update(cx, |controller, cx| controller.prepare_removal(library, cx))).collect::<Vec<_>>();
-        Box::pin(async move {
-            for preparation in preparations {
-                preparation.await?;
-            }
-            Ok(())
-        })
     }
 }
 
@@ -255,8 +235,17 @@ impl PlaybackController {
         if !controllers.iter().any(|existing| existing.entity_id() == controller.entity_id()) {
             controllers.push(controller.downgrade());
         }
-        cx.set_global(PlaybackControllers(controllers.clone()));
-        cx.set_global(LibraryRemovalHook(Rc::new(PlaybackLibraryRemoval { controllers })));
+        cx.set_global(PlaybackControllers(controllers));
+        cx.set_global(LibraryRemovalHook(|library, cx| {
+            let controllers = cx.global::<PlaybackControllers>().0.clone();
+            let preparations = controllers.into_iter().filter_map(|controller| controller.upgrade()).map(|controller| controller.update(cx, |controller, cx| controller.prepare_removal(library, cx))).collect::<Vec<_>>();
+            Box::pin(async move {
+                for preparation in preparations {
+                    preparation.await?;
+                }
+                Ok(())
+            })
+        }));
     }
 
     fn shared_with(cx: &mut App, create: impl FnOnce(&mut Context<Self>) -> Self) -> Entity<Self> {
@@ -337,7 +326,7 @@ impl PlaybackController {
         cx.spawn(async move |_, _| writer.await).detach();
         cx.spawn(async move |this, cx| {
             if let Ok(record) = restored_rx.recv().await {
-                let library = match restore_backend.management.library(*record.locator.library_id()) {
+                let library = match restore_backend.management.open_library(*record.locator.library_id()).await {
                     Ok(library) => library,
                     Err(error) => {
                         log::warn!("could not restore audiobook: {error}");
@@ -378,7 +367,7 @@ impl PlaybackController {
             }
         })
         .detach();
-        Self { current: None, generation: 0, opens: OpenOrder::default(), opening: None, user_changed: false, quitting: false, pending_positions: vec![], saves, observation: None }
+        Self { current: None, generation: 0, opens: OpenOrder::default(), user_changed: false, quitting: false, pending_positions: vec![], saves, observation: None }
     }
 
     fn begin_shutdown(&mut self, cx: &mut Context<Self>) -> Option<LibraryRemovalPreparation> {
@@ -388,7 +377,6 @@ impl PlaybackController {
         self.quitting = true;
         self.user_changed = true;
         self.opens.cancel_pending();
-        self.opening = None;
         self.generation = self.generation.wrapping_add(1);
         // No intermediate observation may overwrite the final service snapshot
         // while shutdown is waiting for the position producer to finish.
@@ -425,11 +413,10 @@ impl PlaybackController {
             return false;
         }
         self.stop_current(cx);
-        self.opening = Some(locator.clone());
         true
     }
 
-    pub fn activate_current(&mut self, request: u64, locator: &BookLocator, target: Option<&str>, cx: &mut Context<Self>) -> bool {
+    pub fn activate_current(&mut self, request: u64, locator: &BookLocator, position_ms: Option<u64>, cx: &mut Context<Self>) -> bool {
         if self.quitting || browser_ui::library_is_being_removed(*locator.library_id(), cx) || self.opens.cancelled_for(request, *locator.library_id()) {
             return false;
         }
@@ -441,18 +428,13 @@ impl PlaybackController {
         }
         self.generation = self.generation.wrapping_add(1);
         self.user_changed = true;
-        self.opening = None;
-        active.session.update(cx, |session, cx| {
-            session.activate(target);
-            session.ensure_source(cx);
-            cx.notify();
-        });
+        active.session.update(cx, |session, cx| session.activate(position_ms, cx));
         true
     }
 
     pub fn replace(&mut self, locator: BookLocator, title: String, session: Entity<reader_ui::PlaybackSession>, cx: &mut Context<Self>) {
         if self.quitting || browser_ui::library_is_being_removed(*locator.library_id(), cx) {
-            session.update(cx, |session, _| session.stop_playback());
+            session.update(cx, |session, _| session.stop());
             return;
         }
         self.stop_current(cx);
@@ -464,10 +446,9 @@ impl PlaybackController {
 
     fn install(&mut self, record: ActiveAudiobook, session: Entity<reader_ui::PlaybackSession>, persisted: bool, cx: &mut Context<Self>) {
         if self.quitting || browser_ui::library_is_being_removed(*record.locator.library_id(), cx) {
-            session.update(cx, |session, _| session.stop_playback());
+            session.update(cx, |session, _| session.stop());
             return;
         }
-        self.opening = None;
         self.observation = Some(cx.observe(&session, |controller, _, cx| controller.save_current(false, cx)));
         self.current = Some(ActivePlayback { record, session, persisted, last_save: Instant::now(), playing: false });
         cx.notify();
@@ -538,11 +519,9 @@ impl PlaybackController {
         if self.quitting {
             return Box::pin(async { Err("Application is shutting down".into()) });
         }
-        // Format probes may not have installed an opening/session yet. Their
-        // completions must remain invalid even after the removal guard drops.
+        // Pending book resolutions must remain invalid after the removal guard drops.
         self.opens.cancel_library(library);
         let active = self.current.as_ref().filter(|active| active.record.locator.library_id() == &library);
-        let opening = self.opening.as_ref().is_some_and(|locator| locator.library_id() == &library);
         let pending: Vec<_> = self.pending_positions.iter().filter(|(origin, _)| *origin == library).map(|(_, flush)| flush.clone()).collect();
         let pending = Box::pin(async move {
             for flush in pending {
@@ -550,17 +529,7 @@ impl PlaybackController {
             }
             Ok(())
         });
-        if active.is_none() && !opening {
-            return pending;
-        }
-        let Some(active) = active else {
-            self.close(cx);
-            let saves = self.flush_saves();
-            return Box::pin(async move {
-                pending.await?;
-                saves.await
-            });
-        };
+        let Some(active) = active else { return pending };
         let positions = active.session.update(cx, |session, cx| {
             let flush = session.stop_and_flush();
             cx.notify();
@@ -583,7 +552,6 @@ impl PlaybackController {
         let library = *active.record.locator.library_id();
         let positions = self.track_position_flush(library, positions, cx);
         self.opens.cancel_pending();
-        self.opening = None;
         self.user_changed = true;
         self.observation = None;
         self.generation = self.generation.wrapping_add(1);
@@ -669,7 +637,6 @@ impl PlaybackController {
     }
 
     fn stop_current(&mut self, cx: &mut Context<Self>) {
-        self.opening = None;
         self.generation = self.generation.wrapping_add(1);
         self.user_changed = true;
         self.save_current(true, cx);

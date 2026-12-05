@@ -1,7 +1,7 @@
+use account_contract::LibraryDefinition;
 use server_postgres::{PostgresDatabase, PostgresSyncRepository, migrate};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Instant;
-use sync_common::api::libraries::LibraryNameRequest;
 use sync_common::{ConflictRank, LibraryId, MAX_PUSH_BATCH_BYTES, MAX_PUSH_MUTATIONS, OpaquePublication, OpaqueStateEntry, ReplicaId, ReplicaSeq, StateAddress, SyncCursor, SyncExchangeRequest, SyncExchangeResponse, VersionKey, Versioned};
 
 /// A release-mode benchmark of the real PostgreSQL exchange and wire codec.
@@ -30,7 +30,7 @@ async fn postgres_sync_performance() {
     for (name, cells, payload_bytes) in [("small", 2_000, 128), ("large", 96, 128 * 1024)] {
         let library = LibraryId::new_v4();
         let replica = ReplicaId::new_v4();
-        repository.create_library("performance-user", &LibraryNameRequest { library_id: library, library_name: name.into(), storage: Default::default() }).await.unwrap();
+        repository.create_library("performance-user", &LibraryDefinition { library_id: library, library_name: name.into(), storage: Default::default() }).await.unwrap();
         let batch = MAX_PUSH_MUTATIONS.min(MAX_PUSH_BATCH_BYTES / (payload_bytes + 1024));
         for start in (0..cells).step_by(batch) {
             let mutations = (start..(start + batch).min(cells))

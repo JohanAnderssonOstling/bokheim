@@ -1,108 +1,83 @@
 //! Context actions shared by desktop menus, mobile selection toolbars, and object sheets.
 
-use ui_text::text;
-
+use crate::shell::reader::ReaderView;
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, Entity, Pixels, Window, anchored, deferred, div, point, px, size};
+use gpui::{AnyElement, App, Bounds, Entity, Pixels, Point, Size, Window, anchored, deferred, div, point, px, size};
 use gpui_component::Icon;
 use gpui_component::menu::PopupMenu;
+use html::export::TableExportFormat;
 use ui_components as components;
 
-pub(crate) fn selection_toolbar_bounds(selection: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
-    let viewport = window.viewport_size();
-    let insets = window.insets().safe_area;
-    let width = (viewport.width - px(16.0)).min(px(360.0)).max(px(1.0));
-    let height = px(56.0);
-    let min_y = insets.top + px(8.0);
-    let max_y = (viewport.height - insets.bottom - height - px(8.0)).max(min_y);
+pub(crate) fn selection_toolbar_bounds(selection: Bounds<Pixels>, toolbar_size: Size<Pixels>, window: &Window) -> Bounds<Pixels> {
+    let safe = window.safe_viewport_bounds();
+    let Size { width, height } = toolbar_size;
+    let min_y = safe.top() + px(8.0);
+    let max_y = (safe.bottom() - height - px(8.0)).max(min_y);
     let above = selection.top() - height - px(12.0);
     let below = selection.bottom() + px(40.0);
     let y = if above >= min_y { above } else { below }.clamp(min_y, max_y);
-    let x = (selection.center().x - width / 2.0).clamp(px(8.0), (viewport.width - width - px(8.0)).max(px(8.0)));
+    let min_x = safe.left() + px(8.0);
+    let x = (selection.center().x - width / 2.0).clamp(min_x, (safe.right() - width - px(8.0)).max(min_x));
     Bounds { origin: point(x, y), size: size(width, height) }
 }
 
-pub(crate) struct ContextAction<A> {
+#[derive(Clone)]
+pub(crate) enum ContextCommand {
+    OpenLinkInNewWindow(String),
+    CopySelectionPlainText,
+    CopySelection,
+    CopySelectionWithSource,
+    AnnotateSelection,
+    LookupSelection,
+    TranslateSelection,
+    CopyTable { position: Point<Pixels>, format: TableExportFormat },
+    SaveImage(Point<Pixels>),
+    OpenImage(Point<Pixels>),
+    CopyImage(Point<Pixels>),
+    CopyEquationLatex(Point<Pixels>),
+}
+
+pub(crate) struct ContextAction {
     pub(crate) label: &'static str,
     pub(crate) icon: &'static str,
-    pub(crate) command: A,
+    pub(crate) command: ContextCommand,
 }
 
-pub(crate) struct SelectionCommands<A> {
-    pub(crate) annotate: Option<A>,
-    pub(crate) lookup: Option<A>,
-    pub(crate) translate: A,
-    pub(crate) copy: A,
-    pub(crate) copy_link: Option<A>,
+#[derive(Default)]
+pub(crate) struct ContextActions {
+    sections: Vec<Vec<ContextAction>>,
 }
 
-pub(crate) trait ContextActionTarget: Sized + 'static {
-    type Command: Clone + 'static;
-
-    fn run_context_action(&mut self, command: Self::Command, window: &mut Window, cx: &mut Context<Self>);
-    fn dismiss_context_actions(&mut self, cx: &mut Context<Self>);
-}
-
-pub(crate) struct ContextActions<A> {
-    sections: Vec<Vec<ContextAction<A>>>,
-}
-
-impl<A> Default for ContextActions<A> {
-    fn default() -> Self {
-        Self { sections: Vec::new() }
-    }
-}
-
-impl<A: Clone + 'static> ContextActions<A> {
-    pub(crate) fn selection(commands: SelectionCommands<A>) -> Self {
-        let mut actions = Self::default();
-        let mut selection = Vec::new();
-        if let Some(command) = commands.annotate {
-            selection.push(ContextAction { label: text!(reader::annotate), icon: "icons/replace.svg", command });
-        }
-        if let Some(command) = commands.lookup {
-            selection.push(ContextAction { label: text!(reader::lookup), icon: "icons/search.svg", command });
-        }
-        selection.extend([
-            ContextAction { label: text!(reader::translate), icon: "icons/translate.svg", command: commands.translate },
-            ContextAction { label: text!(reader::copy_markdown), icon: "icons/copy.svg", command: commands.copy },
-        ]);
-        if let Some(command) = commands.copy_link {
-            selection.push(ContextAction { label: text!(reader::copy_link), icon: "icons/link-simple.svg", command });
-        }
-        actions.add_section(selection);
-        actions
+impl ContextActions {
+    /// Measure equal-width cells from the longest action label. Narrow viewports
+    /// wrap whole cells into rows; every cell retains the same height.
+    pub(crate) fn toolbar_layout(&self, window: &Window, cx: &App) -> (Size<Pixels>, u16) {
+        let count = self.sections.iter().map(Vec::len).sum::<usize>().max(1);
+        let widest = self.sections.iter().flatten().map(|action| components::interface_label_width(action.label, components::TEXT_SM, window, cx)).fold(px(0.0), Pixels::max);
+        let cell_width = widest + px(2.0 * components::SPACE_SM + 2.0);
+        let available = (window.safe_viewport_bounds().size.width - px(16.0)).max(px(1.0));
+        let columns = (((available - px(2.0)).max(px(1.0)) / cell_width).floor().max(1.0) as usize).min(count);
+        let rows = count.div_ceil(columns);
+        let cell_height = window.rem_size() * 2.5 + px(3.0 * components::SPACE_XS + 2.0);
+        (size((cell_width * columns as f32 + px(2.0)).min(available), cell_height * rows as f32 + px(2.0)), columns as u16)
     }
 
-    pub(crate) fn mobile_selection(mut commands: SelectionCommands<A>) -> Self {
-        commands.copy_link = None;
-        let mut actions = Self::selection(commands);
-        if let Some(copy) = actions.sections.first_mut().and_then(|section| section.last_mut()) {
-            copy.label = text!(common::copy);
-        }
-        actions
-    }
-
-    pub(crate) fn toolbar<C: ContextActionTarget<Command = A>>(&self, bounds: Bounds<Pixels>, theme: components::BrowserTheme, target: &Entity<C>) -> AnyElement {
-        let mut toolbar = div().id("reader-selection-toolbar").w(bounds.size.width).h(bounds.size.height)
-            .flex().items_center().border_1().border_color(theme.border).bg(theme.page_bg).text_color(theme.text)
-            .shadow(components::overlay_shadow(theme)).occlude();
+    pub(crate) fn toolbar(&self, bounds: Bounds<Pixels>, theme: components::BrowserTheme, target: &Entity<ReaderView>, window: &Window, cx: &App) -> AnyElement {
+        let (_, columns) = self.toolbar_layout(window, cx);
+        let rows = self.sections.iter().map(Vec::len).sum::<usize>().max(1).div_ceil(columns as usize);
+        let cell_height = (bounds.size.height - px(2.0)) / rows as f32;
+        let mut toolbar = components::reader_selection_toolbar(bounds.size, columns, theme);
         for (index, action) in self.sections.iter().flatten().enumerate() {
             let command = action.command.clone();
-            let target = target.clone();
-            toolbar = toolbar.child(div().id(("reader-selection-action", index)).flex_1().h_full().min_w_0()
-                .flex().flex_col().items_center().justify_center().gap(px(2.0)).text_size(px(12.0))
-                .child(Icon::empty().path(action.icon).size(px(20.0)))
-                .child(action.label)
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    target.update(cx, |reader, cx| reader.run_context_action(command.clone(), window, cx));
-                }));
+            toolbar = toolbar.child(components::reader_selection_action(("reader-selection-action", index), action.label, action.icon).h(cell_height).on_click(window.listener_for(target, move |reader, _, window, cx| {
+                cx.stop_propagation();
+                reader.run_context_action(command.clone(), window, cx);
+            })));
         }
         deferred(anchored().position(bounds.origin).child(toolbar)).with_priority(3).into_any_element()
     }
 
-    pub(crate) fn add_section(&mut self, actions: Vec<ContextAction<A>>) {
+    pub(crate) fn add_section(&mut self, actions: Vec<ContextAction>) {
         if !actions.is_empty() {
             self.sections.push(actions);
         }
@@ -112,23 +87,20 @@ impl<A: Clone + 'static> ContextActions<A> {
         self.sections.is_empty()
     }
 
-    pub(crate) fn popup<C: ContextActionTarget<Command = A>>(&self, mut menu: PopupMenu, target: &Entity<C>) -> PopupMenu {
+    pub(crate) fn popup(&self, mut menu: PopupMenu, target: &Entity<ReaderView>, window: &Window) -> PopupMenu {
         for (index, section) in self.sections.iter().enumerate() {
             if index > 0 {
                 menu = menu.separator();
             }
             for action in section {
                 let command = action.command.clone();
-                let target = target.clone();
-                menu = menu.item(components::menu_item_with_icon(action.label, Icon::empty().path(action.icon), move |_, window, cx| {
-                    target.update(cx, |reader, cx| reader.run_context_action(command.clone(), window, cx));
-                }));
+                menu = menu.item(components::menu_item(action.label, window.listener_for(target, move |reader, _, window, cx| reader.run_context_action(command.clone(), window, cx))).icon(Icon::empty().path(action.icon)));
             }
         }
         menu
     }
 
-    pub(crate) fn sheet<C: ContextActionTarget<Command = A>>(&self, theme: components::BrowserTheme, safe_bottom: Pixels, target: &Entity<C>) -> AnyElement {
+    pub(crate) fn sheet(&self, theme: components::BrowserTheme, target: &Entity<ReaderView>, window: &Window) -> AnyElement {
         let mut rows = div().id("reader-context-sheet-rows").flex_1().min_h_0().overflow_y_scroll();
         for (section_index, section) in self.sections.iter().enumerate() {
             if section_index > 0 {
@@ -136,23 +108,16 @@ impl<A: Clone + 'static> ContextActions<A> {
             }
             for (action_index, action) in section.iter().enumerate() {
                 let command = action.command.clone();
-                let target = target.clone();
-                let label = div().flex().items_center().gap(px(12.0)).child(Icon::empty().path(action.icon).size(px(20.0))).child(div().flex_1().min_w_0().child(action.label));
-                rows = rows.child(components::bottom_sheet_row(("reader-context-action", section_index * 10 + action_index), label, false, theme).on_click(move |_, window, cx| {
+                let label = components::row(12.0).child(Icon::empty().path(action.icon).size(px(20.0))).child(div().flex_1().min_w_0().child(action.label));
+                rows = rows.child(components::choice_row_button(("reader-context-action", section_index * 10 + action_index), label, false, theme).on_click(window.listener_for(target, move |reader, _, window, cx| {
                     cx.stop_propagation();
-                    target.update(cx, |reader, cx| {
-                        reader.dismiss_context_actions(cx);
-                        reader.run_context_action(command.clone(), window, cx);
-                    });
-                }));
+                    reader.run_context_action(command.clone(), window, cx);
+                })));
             }
         }
-        let target = target.clone();
         components::bottom_sheet_overlay()
-            .child(components::modal_scrim("reader-context-sheet-scrim", theme).on_click(move |_, _, cx| {
-                target.update(cx, |reader, cx| reader.dismiss_context_actions(cx));
-            }))
-            .child(components::bottom_sheet_surface(theme).id("reader-context-sheet").child(rows).pb(safe_bottom))
+            .child(components::modal_scrim("reader-context-sheet-scrim", theme).on_click(window.listener_for(target, |reader, _, _, cx| reader.dismiss_context_actions(cx))))
+            .child(components::bottom_sheet_surface(theme).id("reader-context-sheet").child(rows))
             .into_any_element()
     }
 }

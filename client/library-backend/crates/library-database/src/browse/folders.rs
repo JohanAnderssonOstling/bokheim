@@ -3,107 +3,29 @@
 use crate::browse::{BrowseRow, FoldersSql, invalid_integer_column, parse_uuid_column};
 use crate::query_methods::text_column;
 use crate::{Database, DatabaseError};
-use library_model::BrowseLocation;
-#[cfg(test)]
-use std::collections::BTreeMap;
+use library_model::{BrowseHierarchy, BrowseHierarchyNode, BrowseLocation, DirId};
 use std::collections::{HashMap, HashSet};
-use sync_common::{DirId, ROOT_DIR_ID};
 
 impl Database {
-    #[cfg(test)]
-    pub(super) fn browse_folder(&self, directory_id: DirId, query: &library_model::LibraryBrowseQuery, downloaded_only: bool) -> Result<super::LibraryBrowseData, DatabaseError> {
-        let options = super::BrowseOptions::from_query(query, downloaded_only);
-        self.with_browse_snapshot(|| {
-            let tree = self.folder_tree(directory_id, &options)?;
-            let contents = self.folder_contents(tree.scope(&options), &tree.counts, &options)?;
-            let sections = if options.search.is_empty() {
-                {
-                    let parents: &[BrowseRow] = &contents.children;
-                    let counts: &FolderCounts = &tree.counts;
-                    let options: &super::BrowseOptions = &options;
-                    let ids = json(&parents.iter().filter_map(|row| row.id.folder()).collect::<Vec<_>>())?;
-                    let mut with_books = HashSet::new();
-                    self.connection.folder_placements(&ids, |row| {
-                        with_books.insert(parse_uuid_column(text_column(row, 1)?, 1)?);
-                        Ok(())
-                    })?;
-                    let (mut plain, mut wrappers) = (Vec::new(), Vec::new());
-                    for parent in parents {
-                        let BrowseLocation::Folder(id) = parent.id else { continue };
-                        let contents = self.folder_contents(std::slice::from_ref(&id), counts, options)?;
-                        let wrapper = !with_books.contains(&id) && !contents.children.is_empty();
-                        let section = library_model::BrowseSection { parent: parent.clone(), children: contents.children, books: contents.books, book_count: None };
-                        if wrapper {
-                            wrappers.push(section);
-                        } else {
-                            plain.push(section);
-                        }
-                    }
-                    plain.extend(wrappers);
-
-                    plain
-                }
-            } else {
-                Vec::new()
-            };
-            let (language_counts, format_counts) = self.library_facets(&options)?;
-            let path = self.browse_directory_path(&directory_id)?;
-            let ancestors = self.folder_ancestors(&path, &options)?;
-            Ok(super::LibraryBrowseData { contents, sections, path, ancestors, language_counts, format_counts, page: None })
-        })
-    }
-
-    #[cfg(test)]
-    fn folder_contents(&self, scope: &[DirId], counts: &FolderCounts, options: &super::BrowseOptions) -> Result<library_model::BrowseContents, DatabaseError> {
-        let children = self.folder_children(scope, counts, options)?;
-        let books = {
-            let mut placements = BTreeMap::<i64, Vec<uuid::Uuid>>::new();
-            self.connection.folder_placements(&json(scope)?, |row| {
-                placements.entry(row.get(0)?).or_default().push(parse_uuid_column(text_column(row, 1)?, 1)?);
-                Ok(())
-            })?;
-            let matching = self.matching_books(&placements.keys().copied().collect(), options)?;
-            let selected = if options.search.is_empty() { &matching.books } else { &matching.text_matches };
-            let (mut ids, mut sources) = (Vec::new(), Vec::new());
-            for book in self.ordered_books(selected, options)? {
-                let mut directories = placements.remove(&book).unwrap_or_default();
-                directories.sort();
-                for directory in directories {
-                    ids.push(book);
-                    sources.push(directory);
+    pub(super) fn folder_hierarchy(&self, root: DirId, options: &super::BrowseOptions) -> Result<BrowseHierarchy, DatabaseError> {
+        let tree = self.folder_tree(root, options)?;
+        let count = tree.counts.get(&root).copied().unwrap_or_default();
+        let name = self.browse_directory_path(&root)?.last().map_or_else(|| "Folders".to_owned(), |part| part.name.clone());
+        let mut nodes = vec![BrowseHierarchyNode { row: BrowseRow { id: BrowseLocation::Folder(root), name, path: None, book_count: count.total, downloaded_book_count: count.downloaded, size_bytes: None }, parent: None, first_child: 1 }];
+        let mut seen = HashSet::from([root]);
+        let mut cursor = 0;
+        while cursor < nodes.len() {
+            let BrowseLocation::Folder(folder) = nodes[cursor].row.id else { unreachable!() };
+            nodes[cursor].first_child = nodes.len();
+            for row in self.folder_children(&[folder], &tree.counts, options)? {
+                let BrowseLocation::Folder(folder) = row.id else { continue };
+                if seen.insert(folder) {
+                    nodes.push(BrowseHierarchyNode { row, parent: Some(cursor), first_child: 0 });
                 }
             }
-            let mut cards = self.load_cards(&ids)?;
-            for (card, source) in cards.iter_mut().zip(sources) {
-                card.source_directory = Some(source);
-            }
-            cards
-        };
-        Ok(library_model::BrowseContents { children, books })
-    }
-
-    #[cfg(test)]
-    pub(super) fn browse_folder_contents(&self, folder_id: DirId, query: &library_model::LibraryBrowseQuery, downloaded_only: bool) -> Result<library_model::BrowseContents, DatabaseError> {
-        let options = super::BrowseOptions::from_query(query, downloaded_only);
-        self.with_browse_snapshot(|| {
-            let tree = self.folder_tree(folder_id, &options)?;
-            self.folder_contents(tree.scope(&options), &tree.counts, &options)
-        })
-    }
-
-    /// The children of the root and of each folder on `path` above the last.
-    /// Their counts need the whole library's tree, not only the subtree below
-    /// the page's folder, so it is counted once from the root.
-    pub(super) fn folder_ancestors(&self, path: &[library_model::BrowsePathSegment], options: &super::BrowseOptions) -> Result<Vec<(BrowseLocation, Vec<BrowseRow>)>, DatabaseError> {
-        let Some((_, above)) = path.split_last() else { return Ok(Vec::new()) };
-        let options = super::BrowseOptions { search: String::new(), ..options.clone() };
-        let tree = self.folder_tree(ROOT_DIR_ID, &options)?;
-        let mut ancestors = Vec::with_capacity(above.len() + 1);
-        for location in std::iter::once(BrowseLocation::Folder(ROOT_DIR_ID)).chain(above.iter().map(|segment| segment.id)) {
-            let BrowseLocation::Folder(id) = location else { continue };
-            ancestors.push((location, self.folder_children(&[id], &tree.counts, &options)?));
+            cursor += 1;
         }
-        Ok(ancestors)
+        BrowseHierarchy::new(nodes).map_err(DatabaseError::from)
     }
 
     pub fn browse_directory_path(&self, directory_id: &DirId) -> Result<Vec<library_model::BrowsePathSegment>, DatabaseError> {
@@ -141,11 +63,10 @@ impl Database {
                     BrowseLocation::Folder(id) => counts.get(&id).copied().unwrap_or_default(),
                     _ => FolderCount::default(),
                 };
-                folder.book_count = if options.downloaded_only { count.downloaded } else { count.total };
+                folder.book_count = count.total;
                 folder.downloaded_book_count = count.downloaded;
-                folder.size_bytes = if options.downloaded_only { (count.downloaded_sized == count.downloaded).then_some(count.downloaded_size_bytes) } else { (count.sized == count.total).then_some(count.size_bytes) };
+                folder.size_bytes = (count.sized == count.total).then_some(count.size_bytes);
                 // Empty directories stay navigable in local-only libraries and name searches.
-                // Folders containing only remote books still obey the download filter.
                 folder.book_count > 0 || show_empty && count.total == 0
             });
             super::ordering::sort_rows(folders, options.chip_sort);
@@ -177,17 +98,7 @@ impl Database {
         let selected = json(&folders)?;
         let mut counts = FolderCounts::new();
         self.connection.folder_direct_counts(&selected, options.file_types, &options.languages, i32::from(options.hide_finished), f64::from(library_model::FINISHED_PROGRESS_THRESHOLD), |row| {
-            counts.insert(
-                parse_uuid_column(text_column(row, 0)?, 0)?,
-                FolderCount {
-                    total: count_column(row, 1)?,
-                    downloaded: count_column(row, 2)?,
-                    size_bytes: size_column(row, 3)?,
-                    sized: count_column(row, 4)?,
-                    downloaded_size_bytes: size_column(row, 5)?,
-                    downloaded_sized: count_column(row, 6)?,
-                },
-            );
+            counts.insert(parse_uuid_column(text_column(row, 0)?, 0)?, FolderCount { total: count_column(row, 1)?, downloaded: count_column(row, 2)?, size_bytes: size_column(row, 3)?, sized: count_column(row, 4)? });
             Ok(())
         })?;
         // Children follow their parents in `folders`, so going in reverse
@@ -213,8 +124,6 @@ pub(super) struct FolderCount {
     downloaded: usize,
     size_bytes: u64,
     sized: usize,
-    downloaded_size_bytes: u64,
-    downloaded_sized: usize,
 }
 
 impl FolderCount {
@@ -223,8 +132,6 @@ impl FolderCount {
         self.downloaded += child.downloaded;
         self.size_bytes += child.size_bytes;
         self.sized += child.sized;
-        self.downloaded_size_bytes += child.downloaded_size_bytes;
-        self.downloaded_sized += child.downloaded_sized;
     }
 }
 pub(super) type FolderCounts = HashMap<DirId, FolderCount>;
@@ -253,12 +160,5 @@ fn size_column(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> 
 }
 
 fn json(ids: &[impl serde::Serialize]) -> Result<String, DatabaseError> {
-    serde_json::to_string(ids).map_err(DatabaseError::operation)
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn browse_directory_path(directory_id: &DirId) -> Vec<library_model::BrowsePathSegment>;
-    arguments (DirId,) = (directory_id.clone(),);
-    execute database, arguments => database.browse_directory_path(&arguments.0);
+    serde_json::to_string(ids).map_err(DatabaseError::from)
 }

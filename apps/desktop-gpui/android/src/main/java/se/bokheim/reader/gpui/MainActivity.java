@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Intent;
 import android.database.Cursor;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
@@ -254,6 +255,7 @@ public final class MainActivity extends GameActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
         SpeechAssets.prepareInBackground(getApplicationContext());
         accountActivity = new java.lang.ref.WeakReference<>(this);
         getOnBackPressedDispatcher().addCallback(this, new androidx.activity.OnBackPressedCallback(true) {
@@ -369,18 +371,13 @@ public final class MainActivity extends GameActivity {
         }
     }
 
-    public static void audiobookCommand(android.content.Context context, String command) {
-        AudiobookService.dispatch(context, command);
-        promptForPlaybackBatteryAccess(command, "load");
+    public static void playbackCommand(android.content.Context context, String command, boolean speech) {
+        PlaybackService.dispatch(context, command, speech);
+        promptForPlaybackBatteryAccess(command, speech ? "start" : "load");
     }
 
     public static String localSpeechCommand(android.content.Context context, String command) {
         return DeviceSpeech.dispatch(context.getApplicationContext(), command);
-    }
-
-    public static void speechCommand(android.content.Context context, String command) {
-        SpeechService.dispatch(context, command);
-        promptForPlaybackBatteryAccess(command, "start");
     }
 
     private static void promptForPlaybackBatteryAccess(String encoded, String startCommand) {
@@ -489,8 +486,7 @@ public final class MainActivity extends GameActivity {
     @Override
     protected void onDestroy() {
         if (isFinishing()) {
-            AudiobookService.stopForAppClose(this);
-            SpeechService.stopForAppClose(this);
+            PlaybackService.stopForAppClose(this);
         }
         if (batteryPermissionPrompt != null) batteryPermissionPrompt.dismiss();
         if (accountDialog != null) accountDialog.dismiss();

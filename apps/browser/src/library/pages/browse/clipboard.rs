@@ -1,8 +1,9 @@
 //! Book references on the platform clipboard, shared across browse pages and windows.
 
+use content_address::BookId;
 use gpui::ClipboardItem;
+use library_model::DirId;
 use serde::{Deserialize, Serialize};
-use sync_common::{BookId, DirId};
 use uuid::Uuid;
 
 const PREFIX: &str = "bokheim-books:v1:";

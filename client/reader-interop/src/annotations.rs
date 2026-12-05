@@ -1,4 +1,4 @@
-use book_model::{parse_annotation_color, Annotation, AnnotationAnchor, AnnotationStyle, BookId, EpubCfi};
+use book_model::{parse_annotation_color, Annotation, AnnotationAnchor, AnnotationStyle, BookId, EpubCfi, EpubCfiScope};
 use chrono::DateTime;
 use serde_json::Value;
 use std::io;
@@ -100,12 +100,15 @@ pub fn decode_annotation(format: ReaderFormat, record: &Value, book: BookId, id:
 pub fn decode_annotation_identity(format: ReaderFormat, record: &Value, book: BookId, id: String) -> io::Result<Annotation> {
     let foliate = format == ReaderFormat::Foliate;
     let cfi = record[if foliate { "value" } else { "cfi" }].as_str().ok_or_else(|| invalid("annotation has no CFI"))?;
-    EpubCfi::parse(cfi).map_err(invalid)?;
+    let cfi = EpubCfi::parse_with_scope(cfi, EpubCfiScope::Publication).map_err(invalid)?;
     let created_at = timestamp(record, if foliate { "created" } else { "createdAt" }, format, 0)?;
     Ok(Annotation {
+        kind: book_model::AnnotationKind::Passage,
+        source: book_model::AnnotationSource::User,
+        recurrence: None,
         id,
         book_id: book,
-        anchor: AnnotationAnchor::epub_publication_cfi(cfi),
+        anchor: AnnotationAnchor::EpubCfi { cfi },
         exact_text: String::new(),
         note: String::new(),
         style: AnnotationStyle::Highlight,

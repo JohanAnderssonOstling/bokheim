@@ -1,22 +1,21 @@
 use super::{LibraryFolderError, LibraryFolderStep, LibraryService};
-use crate::{BackendError, LibraryId};
+use crate::{LibraryId, ManagementError};
 use client_platform_runtime::filesystem as fs;
-use client_protocol::Failure;
-use library_model::CloudQuotaBook;
+use library_registry::LibraryEntry;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use sync_common::api::assets::BlobManifestEntry;
 
-fn check_library_folder(path: &Path) -> Result<PathBuf, (LibraryFolderStep, BackendError)> {
+fn check_library_folder(path: &Path) -> Result<PathBuf, (LibraryFolderStep, ManagementError)> {
     let access_error = |error: std::io::Error| {
-        let error = if error.kind() == ErrorKind::NotFound { BackendError::classified(Failure::LibraryFolderUnavailable, error.to_string()) } else { BackendError::from(error) };
+        let error =
+            if error.kind() == ErrorKind::NotFound { ManagementError::from(operation_failure::OperationError::classified(operation_failure::Failure::LibraryFolderUnavailable, error.to_string())) } else { ManagementError::from(error) };
         (LibraryFolderStep::CheckFolder, error)
     };
     let metadata = fs::metadata(path).map_err(access_error)?;
     if !metadata.is_dir() {
-        return Err((LibraryFolderStep::NotAFolder, BackendError::message("selected path is not a directory")));
+        return Err((LibraryFolderStep::NotAFolder, ManagementError::from("selected path is not a directory")));
     }
     // is_dir() hides access errors. Opening the listing keeps permission and
     // unavailable-drive failures distinct without modifying the user's files.
@@ -27,15 +26,21 @@ fn check_library_folder(path: &Path) -> Result<PathBuf, (LibraryFolderStep, Back
 impl LibraryService {
     /// Registers folders selected by a native frontend.
     ///
-    /// Paths remain inside the backend after this call. Frontends identify the
-    /// resulting libraries only by `LibraryId`.
-    pub async fn create_libraries_from_paths_with_asset_storage(self: &Arc<Self>, paths: Vec<PathBuf>, asset_storage_enabled: bool) -> Result<(Vec<LibraryId>, Vec<LibraryFolderError>), BackendError> {
+    /// Return opened entries directly, including folders already registered.
+    pub async fn create_libraries_from_paths_with_asset_storage(self: &Arc<Self>, paths: Vec<PathBuf>, asset_storage_enabled: bool) -> Result<(Vec<LibraryEntry>, Vec<LibraryFolderError>), ManagementError> {
         let mut known_paths = self.list().await?.into_iter().map(|entry| (PathBuf::from(entry.storage_locator()), *entry.library_id())).collect::<HashMap<_, _>>();
-        let mut created_ids = Vec::new();
+        let mut created = Vec::<LibraryEntry>::new();
         let mut errors = Vec::new();
         for path in paths {
             let display_path = fs::display_path(&path.to_string_lossy());
-            let failure = |step, error: BackendError| LibraryFolderError { folder_name: Some(library_name_for_folder(&path)), step, error: error.context(display_path.clone()) };
+            let failure = |step, error: ManagementError| LibraryFolderError {
+                folder_name: Some(library_name_for_folder(&path)),
+                step,
+                error: {
+                    log::warn!("{display_path}: {error}");
+                    error.into()
+                },
+            };
             let canonical_path = match check_library_folder(&path) {
                 Ok(path) => path,
                 Err((step, error)) => {
@@ -46,12 +51,17 @@ impl LibraryService {
             if let Some(id) = known_paths.get(&canonical_path) {
                 // A prior attempt may have saved the registry entry but failed
                 // to open its local data. Adding it again must retry that open.
-                match self.open(id).await {
-                    Ok(()) => {
-                        if !created_ids.contains(id) {
-                            created_ids.push(*id);
+                let opened = async {
+                    self.open(id).await?;
+                    self.send_library_list_changed();
+                    self.entry(id).await
+                }
+                .await;
+                match opened {
+                    Ok(entry) => {
+                        if !created.iter().any(|entry| entry.library_id() == id) {
+                            created.push(entry);
                         }
-                        self.send_library_list_changed();
                     }
                     Err(error) => errors.push(failure(LibraryFolderStep::OpenLibrary, error)),
                 }
@@ -59,7 +69,7 @@ impl LibraryService {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Err(error) = library_registry::read_library_manifest(&canonical_path) {
-                errors.push(failure(LibraryFolderStep::ReadLibraryInfo, BackendError::operation(error)));
+                errors.push(failure(LibraryFolderStep::ReadLibraryInfo, ManagementError::from(error)));
                 continue;
             }
             let entry = match self.register_with_asset_storage(&library_name_for_folder(&path), Some(canonical_path.to_string_lossy().into_owned()), asset_storage_enabled).await {
@@ -74,78 +84,48 @@ impl LibraryService {
                 Ok(entry) => {
                     // Opening the library already queued its filesystem scan.
                     known_paths.insert(PathBuf::from(entry.storage_locator()), *entry.library_id());
-                    created_ids.push(*entry.library_id());
+                    created.push(entry);
                 }
                 Err(error) => errors.push(failure(LibraryFolderStep::OpenLibrary, error)),
             }
         }
-        Ok((created_ids, errors))
+        Ok((created, errors))
     }
 
-    pub fn start_pending_local_purges(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        self.config.executor.spawn_detached(async move {
-            loop {
-                let Some(state) = weak.upgrade() else { break };
-                let pending = state.config.registry.access(|registry| registry.pending_local_purges()).await;
-                drop(state);
-                match pending {
-                    Ok(pending) => {
-                        for library_id in pending {
-                            let Some(state) = weak.upgrade() else { return };
-                            if let Err(error) = state.finish_local_purge(library_id).await {
-                                log::warn!("local library purge for {library_id} will retry: {error}");
-                            }
-                        }
-                    }
-                    Err(error) => log::warn!("could not read pending local library purges: {error}"),
-                }
-                if let Err(error) = crate::executor::sleep(std::time::Duration::from_secs(30)).await {
-                    log::warn!("local library purge retries stopped: {error}");
-                    break;
-                }
-            }
-        });
-    }
-
-    pub async fn delete_library(self: &Arc<Self>, library_id: &LibraryId) -> Result<(), BackendError> {
+    pub async fn delete_library(self: &Arc<Self>, library_id: &LibraryId) -> Result<(), ManagementError> {
         let _location = self.config.library_location_lock.lock().await;
         let id = *library_id;
-        // Removal needs registry metadata only, including for libraries whose
-        // databases cannot open. Persist cloud deletion before local cleanup.
-        self.run(move |this| {
-            this.entry_on_storage(&id)?;
-            this.bind_to_current_account_on_storage(&id)?;
-            let device_only = this.config.registry.device_only(&id).map_err(BackendError::operation)?;
-            this.config.registry.begin_local_removal(&id).map_err(BackendError::operation)?;
-            this.retire(&id);
-            if device_only {
-                this.config.registry.complete_server_deletion(&id).map_err(BackendError::operation)?;
+        // Removal needs registry metadata only, even when its database cannot open.
+        let device_only = self
+            .run(move |this| {
+                this.entry_on_storage(&id)?;
+                this.bind_to_current_account_on_storage(&id)?;
+                this.config.registry.device_only(&id).map_err(ManagementError::from)
+            })
+            .await?;
+        self.remove_local_library(id).await?;
+        if device_only {
+            self.config.registry.access(move |registry| registry.complete_server_deletion(&id)).await?;
+        }
+        drop(_location);
+        if !device_only {
+            if let Err(error) = self.publish_library_deletion(id).await {
+                log::warn!("library deletion will resume in the next sync: {error}");
             }
-            Ok(())
-        })
-        .await?;
-        self.send_library_list_changed();
-        self.config.account_wake.send_replace(());
-        self.finish_local_purge(id).await?;
+        }
         Ok(())
     }
 
-    pub async fn set_library_asset_storage(self: &Arc<Self>, id: LibraryId, enabled: bool) -> Result<(), BackendError> {
-        let _storage_change = self.config.storage_copy_lock.lock().await;
-        let configuration = self.config.registry.access(move |registry| registry.configuration(&id)).await.map_err(BackendError::operation)?;
+    pub async fn set_library_asset_storage(self: &Arc<Self>, id: LibraryId, enabled: bool) -> Result<(), ManagementError> {
+        let _storage_change = self.config.storage_change_lock.lock().await;
+        let configuration = self.config.registry.access(move |registry| registry.configuration(&id)).await?;
         let was_enabled = configuration.storage().uses_bokheim_assets();
-        if enabled == was_enabled && self.config.registry.access(move |registry| registry.cloud_storage_reset(&id)).await.map_err(BackendError::operation)?.is_none() {
+        if enabled == was_enabled && self.config.registry.access(move |registry| registry.cloud_storage_reset(&id)).await?.is_none() {
             return Ok(());
         }
         let account = self.account_identity().await?;
         let library = self.handle(&id)?;
-        let _quota = if enabled && !was_enabled {
-            let books: Vec<CloudQuotaBook> = library.cloud_quota_books().await?;
-            Some(self.admit_cloud_capacity(books.into_iter().map(|book| BlobManifestEntry { byte_checksum: book.byte_checksum, book_id: book.book_id, size_bytes: book.size_bytes }).collect(), 0).await?)
-        } else {
-            None
-        };
+        let _quota = if enabled && !was_enabled { Some(self.admit_cloud_capacity(library.cloud_quota_books().await?, 0).await?) } else { None };
         let save_books = !enabled && was_enabled && !configuration.device_only() && (account.is_some() || configuration.has_account());
         if save_books {
             self.ensure_remote_library(id).await?;
@@ -156,8 +136,8 @@ impl LibraryService {
                 management
                     .run(move |this| {
                         this.check_account_identity_on_storage(&account)?;
-                        this.config.registry.configure_cloud_storage(&id, enabled, account.as_deref()).map_err(BackendError::operation)?;
-                        this.config.account_wake.send_replace(());
+                        this.config.registry.configure_cloud_storage(&id, enabled, account.as_deref())?;
+                        this.update_library_owner_on_storage(&id)?;
                         Ok(())
                     })
                     .await
@@ -165,9 +145,14 @@ impl LibraryService {
             .await?;
         // Keep the durable reset intent if applying the runtime policy fails,
         // so reopening can recover from the committed configuration.
-        if let Some(reset) = self.config.registry.access(move |registry| registry.cloud_storage_reset(&id)).await.map_err(BackendError::operation)? {
-            self.config.registry.access(move |registry| registry.acknowledge_cloud_storage_reset(&id, reset)).await.map_err(BackendError::operation)?;
+        if let Some(reset) = self.config.registry.access(move |registry| registry.cloud_storage_reset(&id)).await? {
+            self.config.registry.access(move |registry| registry.acknowledge_cloud_storage_reset(&id, reset)).await?;
         }
+        drop(_storage_change);
+        if let Err(error) = self.publish_library_changes(id).await {
+            log::warn!("cloud storage change will resume in the next sync: {error}");
+        }
+        library.request_remote_refresh();
         Ok(())
     }
 }

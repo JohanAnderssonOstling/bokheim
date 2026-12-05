@@ -3,18 +3,18 @@ use super::{BrowseLocation, BrowseOptions, Connection, Database, DatabaseError, 
 use crate::browse::revision::{self, Revision};
 use rusqlite::OptionalExtension;
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct ResultKey {
     pub(super) location: BrowseLocation,
     pub(super) options: BrowseOptions,
-    library: Revision,
+    pub(super) library: Revision,
     notebook: Option<i64>,
-    text_index: Option<(bool, i64)>,
+    text_index: Option<i64>,
     taxonomy: Option<TaxonomyRevision>,
     catalog: Option<CatalogRevision>,
 }
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct TaxonomyRevision {
     data_version: i64,
     schema_version: i64,
@@ -22,7 +22,7 @@ struct TaxonomyRevision {
     local_changes: Option<u64>,
 }
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CatalogRevision {
     generation: u64,
     data_version: i64,
@@ -58,12 +58,12 @@ impl Dependencies {
         Revision { subjects: if self.subjects { revision.subjects } else { 0 }, authors: if self.authors { revision.authors } else { 0 }, folders: if self.folders { revision.folders } else { 0 }, ..revision }
     }
 
-    pub(super) fn read_key(&self, db: &Database, query: &LibraryBrowseQuery, downloaded_only: bool, catalog: Option<&Connection>, generation: u64) -> Result<ResultKey, DatabaseError> {
+    pub(super) fn read_key(&self, db: &Database, query: &LibraryBrowseQuery, catalog: Option<&Connection>, generation: u64) -> Result<ResultKey, DatabaseError> {
         // Pin the library WAL snapshot before reading its revision counters.
         db.connection.query_row("SELECT count(*) FROM main.sqlite_schema", [], |row| row.get::<_, i64>(0))?;
         Ok(ResultKey {
             location: query.location,
-            options: BrowseOptions::from_query(query, downloaded_only),
+            options: BrowseOptions::from_query(query),
             library: self.library_revision(Revision::read(&db.connection)?),
             text_index: if matches!(query.location, BrowseLocation::TextSearch(_)) { Some(db.text_index_revision()?) } else { None },
             notebook: if matches!(query.location, BrowseLocation::Notebook(_)) { Some(db.connection.query_row("SELECT revision FROM notebook_revision WHERE singleton=1", [], |row| row.get(0))?) } else { None },

@@ -55,20 +55,20 @@ fn direct_descendants_and_directory_counts_follow_mutations() {
         .unwrap();
         let ids = query_rows(|callback| db.connection.fixtures_read_dir_id(callback), |r| r.get::<_, String>(0)).unwrap();
         for id in ids {
-            for folder in db.browse_contents(&query(&id, ""), false).unwrap().children {
+            for folder in db.browse(&query(&id, "")).unwrap().entries.iter().filter_map(BrowseEntry::row) {
                 let library_model::BrowseLocation::Folder(folder_id) = folder.id else { panic!("folder browse returned a subject") };
                 let expected = db.connection.fixtures_read_subtree_subtree_id_d(&(folder_id.to_string()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
                 assert_eq!((folder.book_count as i64, folder.downloaded_book_count as i64), expected, "{mutation}: {}", folder.id);
             }
         }
         // Both cards and counts reflect the committed writes immediately.
-        let mut hashes = db.browse_contents(&query(TARGET, "book"), false).unwrap().books.iter().map(|b| b.book_id().unwrap().to_string()).collect::<Vec<_>>();
+        let mut hashes = db.browse(&query(TARGET, "book")).unwrap().entries.iter().filter_map(BrowseEntry::book).map(|b| b.book_id().unwrap().to_string()).collect::<Vec<_>>();
         hashes.sort();
 
         let expected = query_rows(|callback| db.connection.fixtures_read_dir_subtree_id_id(&TARGET, callback), |r| r.get::<_, String>(0)).unwrap();
         assert_eq!(hashes, expected, "{mutation}");
         let formats = db
-            .browse(&query(ROOT, ""), false)
+            .browse(&query(ROOT, ""))
             .unwrap()
             .format_counts
             .iter()

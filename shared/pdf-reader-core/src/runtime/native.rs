@@ -19,7 +19,7 @@ fn library_path() -> Result<PathBuf, PdfError> {
     if cfg!(feature = "packaged-pdfium") {
         return Ok(env!("PDFIUM_PACKAGED_PATH").into());
     }
-    let executable = std::env::current_exe().map_err(PdfError::from)?;
+    let executable = std::env::current_exe()?;
     let directory = executable.parent().ok_or("executable has no parent directory")?;
     let path = if cfg!(target_os = "macos") { directory.join("../Frameworks").join(env!("PDFIUM_LIBRARY_NAME")) } else { directory.join("pdfium").join(env!("PDFIUM_LIBRARY_NAME")) };
     if !path.is_file() {

@@ -8,62 +8,71 @@ pub struct PdfReadingFragment {
     pub rects: Vec<NormalizedRect>,
 }
 
+impl PdfReadingFragment {
+    pub fn reading_text(&self, cursor: u32) -> Option<&str> {
+        self.text.get(cursor as usize..)
+    }
+
+    pub fn reading_cursor(&self, cursor: u32, consumed: usize) -> Option<u32> {
+        let end = cursor as usize + consumed;
+        (!self.text.get(end..)?.trim().is_empty()).then_some(end as u32)
+    }
+}
+
 impl LocalDocumentSession {
     pub(super) fn extract_reading_fragments(&self, page_index: usize) -> PdfResult<Vec<PdfReadingFragment>> {
         let cached = self.analysis.borrow_mut().get(page_index);
         if let Some(analysis) = cached {
-            return Ok(analysis.text.reading_fragments());
+            return Ok(reading_fragments(&analysis.text));
         }
         let page = self.document.pages().get(page_index as i32).map_err(|error| PdfError::new(error.to_string()))?;
-        self.page_analysis(&page, page_index).map(|analysis| analysis.text.reading_fragments())
+        self.page_analysis(&page, page_index).map(|analysis| reading_fragments(&analysis.text))
     }
 }
 
-impl PdfPageTextLayout {
-    /// Groups the embedded text layer by its visual lines. Untagged PDF
-    /// semantics remain approximate: small bottom notes and obvious table rows
-    /// are omitted, while ordinary prose is retained conservatively.
-    pub fn reading_fragments(&self) -> Vec<PdfReadingFragment> {
-        let characters = self.geometry.characters();
-        let mut heights: Vec<_> = characters.iter().filter(|character| !character.character().is_whitespace()).map(|character| character.bounds().height()).filter(|height| *height > 0.0).collect();
-        heights.sort_by(f32::total_cmp);
-        let median_height = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
-        let body = PageTextGeometry::new(
-            characters
-                .iter()
-                .filter(|character| {
-                    let bounds = character.bounds();
-                    character.character().is_whitespace() || !(bounds.top() > 0.75 && bounds.height() < median_height * 0.75)
-                })
-                .cloned(),
-        );
-        let lines = text_lines(&body);
-        let table_rows = table_row_lines(&lines);
-        let mut result: Vec<PdfReadingFragment> = Vec::new();
-        let mut previous = None;
-        for (index, line) in lines.iter().enumerate() {
-            // Three separated text groups on the same row are likely columns
-            // in a table. Two groups are retained for ordinary two-column prose.
-            let toc_line = line.text.contains("...") && line.text.chars().last().is_some_and(|character| character.is_ascii_digit());
-            if table_rows[index] || toc_line || line.text.starts_with("http://") || line.text.starts_with("https://") {
-                previous = None;
-                continue;
-            }
-            let continuation = previous.is_some_and(|bounds: NormalizedRect| {
-                let gap = line.bounds.top() - bounds.bottom();
-                line.bounds.top() > bounds.top() && gap >= -median_height * 0.3 && gap <= median_height * 0.8 && (line.bounds.left() - bounds.left()).abs() <= median_height * 2.0
-            });
-            if let Some(fragment) = result.last_mut().filter(|_| continuation) {
-                fragment.text.push(' ');
-                fragment.text.push_str(&line.text);
-                fragment.rects.push(line.bounds);
-            } else {
-                result.push(PdfReadingFragment { text: line.text.clone(), rects: vec![line.bounds] });
-            }
-            previous = Some(line.bounds);
+/// Groups the embedded text layer by its visual lines. Untagged PDF
+/// semantics remain approximate: small bottom notes and obvious table rows
+/// are omitted, while ordinary prose is retained conservatively.
+fn reading_fragments(geometry: &PageTextGeometry) -> Vec<PdfReadingFragment> {
+    let characters = geometry.characters();
+    let mut heights: Vec<_> = characters.iter().filter(|character| !character.character().is_whitespace()).map(|character| character.bounds().height()).filter(|height| *height > 0.0).collect();
+    heights.sort_by(f32::total_cmp);
+    let median_height = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+    let body = PageTextGeometry::new(
+        characters
+            .iter()
+            .filter(|character| {
+                let bounds = character.bounds();
+                character.character().is_whitespace() || !(bounds.top() > 0.75 && bounds.height() < median_height * 0.75)
+            })
+            .cloned(),
+    );
+    let lines = text_lines(&body);
+    let table_rows = table_row_lines(&lines);
+    let mut result: Vec<PdfReadingFragment> = Vec::new();
+    let mut previous = None;
+    for (index, line) in lines.iter().enumerate() {
+        // Three separated text groups on the same row are likely columns
+        // in a table. Two groups are retained for ordinary two-column prose.
+        let toc_line = line.text.contains("...") && line.text.chars().last().is_some_and(|character| character.is_ascii_digit());
+        if table_rows[index] || toc_line || line.text.starts_with("http://") || line.text.starts_with("https://") {
+            previous = None;
+            continue;
         }
-        result
+        let continuation = previous.is_some_and(|bounds: NormalizedRect| {
+            let gap = line.bounds.top() - bounds.bottom();
+            line.bounds.top() > bounds.top() && gap >= -median_height * 0.3 && gap <= median_height * 0.8 && (line.bounds.left() - bounds.left()).abs() <= median_height * 2.0
+        });
+        if let Some(fragment) = result.last_mut().filter(|_| continuation) {
+            fragment.text.push(' ');
+            fragment.text.push_str(&line.text);
+            fragment.rects.push(line.bounds);
+        } else {
+            result.push(PdfReadingFragment { text: line.text.clone(), rects: vec![line.bounds] });
+        }
+        previous = Some(line.bounds);
     }
+    result
 }
 
 /// Sweep vertical intervals so unrelated rows are never compared. Preserve the
@@ -97,9 +106,9 @@ mod tests {
     use super::*;
     #[test]
     fn reading_blocks_retain_page_coordinates_and_read_each_paragraph_once() {
-        let characters: Vec<_> = "Readable paragraph".chars().enumerate().map(|(index, character)| TextCharacter::new(index, character, NormalizedRect::new(0.1 + index as f32 * 0.015, 0.2, 0.015, 0.02))).collect();
-        let layout = PdfPageTextLayout { page_index: 0, geometry: PageTextGeometry::new(characters) };
-        let fragments = layout.reading_fragments();
+        let characters: Vec<_> = "Readable paragraph".chars().enumerate().map(|(index, character)| TextCharacter::new(index, character, NormalizedRect::clamped(0.1 + index as f32 * 0.015, 0.2, 0.015, 0.02))).collect();
+        let layout = PageTextGeometry::new(characters);
+        let fragments = reading_fragments(&layout);
         assert_eq!(fragments.len(), 1);
         assert_eq!(fragments[0].text, "Readable paragraph");
         assert!(!fragments[0].rects.is_empty());
@@ -108,11 +117,11 @@ mod tests {
 
     #[test]
     fn obvious_small_bottom_notes_are_excluded() {
-        let mut characters: Vec<_> = "Readable body paragraph".chars().enumerate().map(|(index, character)| TextCharacter::new(index, character, NormalizedRect::new(0.1 + index as f32 * 0.015, 0.2, 0.015, 0.02))).collect();
+        let mut characters: Vec<_> = "Readable body paragraph".chars().enumerate().map(|(index, character)| TextCharacter::new(index, character, NormalizedRect::clamped(0.1 + index as f32 * 0.015, 0.2, 0.015, 0.02))).collect();
         let offset = characters.len();
-        characters.extend("Small note".chars().enumerate().map(|(index, character)| TextCharacter::new(offset + index, character, NormalizedRect::new(0.1 + index as f32 * 0.01, 0.85, 0.01, 0.008))));
-        let layout = PdfPageTextLayout { page_index: 0, geometry: PageTextGeometry::new(characters) };
-        let fragments = layout.reading_fragments();
+        characters.extend("Small note".chars().enumerate().map(|(index, character)| TextCharacter::new(offset + index, character, NormalizedRect::clamped(0.1 + index as f32 * 0.01, 0.85, 0.01, 0.008))));
+        let layout = PageTextGeometry::new(characters);
+        let fragments = reading_fragments(&layout);
         assert_eq!(fragments.iter().map(|fragment| fragment.text.as_str()).collect::<Vec<_>>(), ["Readable body paragraph"]);
     }
 
@@ -121,7 +130,7 @@ mod tests {
         let mut lines = Vec::new();
         for (top, height, columns) in [(0.1, 0.03, 2), (0.2, 0.02, 3), (0.25, 0.04, 1), (0.27, 0.015, 3), (0.5, 0.2, 1), (0.6, 0.01, 2)] {
             for column in 0..columns {
-                lines.push(PageTextLine { text: format!("row {top} column {column}"), bounds: NormalizedRect::new(column as f32 * 0.3, top, 0.1, height) });
+                lines.push(PageTextLine { text: format!("row {top} column {column}"), bounds: NormalizedRect::clamped(column as f32 * 0.3, top, 0.1, height) });
             }
         }
         lines.reverse();

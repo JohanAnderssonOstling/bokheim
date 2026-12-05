@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::io;
 
 use serde::{Deserialize, Serialize};
 
@@ -34,18 +34,18 @@ impl<'de> Deserialize<'de> for BookSubject {
 }
 
 impl BookSubject {
-    pub fn new(id: Option<String>, name: impl AsRef<str>, source: impl AsRef<str>, authority: Option<String>, code: Option<String>) -> Result<Self, SubjectError> {
+    pub fn new(id: Option<String>, name: impl AsRef<str>, source: impl AsRef<str>, authority: Option<String>, code: Option<String>) -> io::Result<Self> {
         Self::with_details(id, name, None, source, authority, code)
     }
 
-    pub fn with_details(id: Option<String>, name: impl AsRef<str>, sort_name: Option<String>, source: impl AsRef<str>, authority: Option<String>, code: Option<String>) -> Result<Self, SubjectError> {
+    pub fn with_details(id: Option<String>, name: impl AsRef<str>, sort_name: Option<String>, source: impl AsRef<str>, authority: Option<String>, code: Option<String>) -> io::Result<Self> {
         Ok(Self {
-            id: id.map(|value| bounded(&value).map_err(|_| SubjectError)).transpose()?,
-            name: bounded(name.as_ref()).map_err(|_| SubjectError)?,
-            sort_name: sort_name.map(|value| bounded(&value).map_err(|_| SubjectError)).transpose()?,
-            source: bounded(source.as_ref()).map_err(|_| SubjectError)?,
-            authority: authority.map(|value| bounded(&value).map_err(|_| SubjectError)).transpose()?,
-            code: code.map(|value| bounded(&value).map_err(|_| SubjectError)).transpose()?,
+            id: id.map(|value| bounded(&value).map_err(|_| invalid_subject())).transpose()?,
+            name: bounded(name.as_ref()).map_err(|_| invalid_subject())?,
+            sort_name: sort_name.map(|value| bounded(&value).map_err(|_| invalid_subject())).transpose()?,
+            source: bounded(source.as_ref()).map_err(|_| invalid_subject())?,
+            authority: authority.map(|value| bounded(&value).map_err(|_| invalid_subject())).transpose()?,
+            code: code.map(|value| bounded(&value).map_err(|_| invalid_subject())).transpose()?,
         })
     }
 
@@ -70,13 +70,7 @@ impl BookSubject {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SubjectError;
-
-impl fmt::Display for SubjectError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("subject metadata is invalid")
-    }
+fn invalid_subject() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "subject metadata is invalid")
 }
 
-impl Error for SubjectError {}

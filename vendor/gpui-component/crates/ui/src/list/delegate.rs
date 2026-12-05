@@ -115,13 +115,13 @@ pub trait ListDelegate: Sized + 'static {
         Loading
     }
 
-    /// Set the selected index, just store the ix, don't confirm.
+    /// Observe interaction selection without confirming. ListState retains the index by default.
     fn set_selected_index(
         &mut self,
-        ix: Option<IndexPath>,
-        window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    );
+        _ix: Option<IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {}
 
     /// Set the index of the item that has been right clicked.
     fn set_right_clicked_index(

@@ -70,7 +70,7 @@ fn inspect(path: &Path) -> book_inspection::MetadataResult<serde_json::Value> {
         }
         hasher.update(&buffer[..count]);
     }
-    let book_id = BookId::from(ContentHash::from(hasher.finalize()));
+    let book_id = BookId::from_initial_content((ContentHash::from(hasher.finalize())).into());
     file.rewind()?;
     let timings = Arc::new(IoTimings::default());
     let mut reader = MeasuredReader { file, timings: timings.clone() };

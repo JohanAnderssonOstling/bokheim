@@ -1,8 +1,9 @@
 //! Framework-independent PDF crop, coordinate, and text-selection geometry.
 
-mod metadata;
-pub use metadata::{PdfReaderMetadata, PdfStoredAnnotation, PdfStoredAnnotationKind, PdfStoredPage};
+pub use book_model::NormalizedRect;
+
 use std::collections::HashSet;
+use std::io;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -119,7 +120,7 @@ impl PixelCrop {
         if intersection_left >= intersection_right || intersection_top >= intersection_bottom {
             return None;
         }
-        Some(NormalizedRect::new(
+        Some(NormalizedRect::clamped(
             (intersection_left - crop_left) / self.width.max(1) as f32,
             (intersection_top - crop_top) / self.height.max(1) as f32,
             (intersection_right - intersection_left) / self.width.max(1) as f32,
@@ -130,71 +131,7 @@ impl PixelCrop {
     pub fn display_rect_to_full(self, rect: NormalizedRect) -> NormalizedRect {
         let top_left = self.display_point_to_full((rect.left, rect.top));
         let bottom_right = self.display_point_to_full((rect.right(), rect.bottom()));
-        NormalizedRect::new(top_left.0, top_left.1, bottom_right.0 - top_left.0, bottom_right.1 - top_left.1)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NormalizedRect {
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-}
-
-impl NormalizedRect {
-    pub fn new(left: f32, top: f32, width: f32, height: f32) -> Self {
-        let left = left.clamp(0.0, 1.0);
-        let top = top.clamp(0.0, 1.0);
-        Self { left, top, width: width.clamp(0.0, 1.0 - left), height: height.clamp(0.0, 1.0 - top) }
-    }
-
-    pub const fn left(self) -> f32 {
-        self.left
-    }
-
-    pub const fn top(self) -> f32 {
-        self.top
-    }
-
-    pub const fn width(self) -> f32 {
-        self.width
-    }
-
-    pub const fn height(self) -> f32 {
-        self.height
-    }
-
-    pub fn right(self) -> f32 {
-        self.left + self.width
-    }
-
-    pub fn bottom(self) -> f32 {
-        self.top + self.height
-    }
-
-    pub fn union(self, other: Self) -> Self {
-        let left = self.left.min(other.left);
-        let top = self.top.min(other.top);
-        Self::new(left, top, self.right().max(other.right()) - left, self.bottom().max(other.bottom()) - top)
-    }
-
-    pub fn distance_squared(self, point: (f32, f32)) -> f32 {
-        let dx = if point.0 < self.left {
-            self.left - point.0
-        } else if point.0 > self.right() {
-            point.0 - self.right()
-        } else {
-            0.0
-        };
-        let dy = if point.1 < self.top {
-            self.top - point.1
-        } else if point.1 > self.bottom() {
-            point.1 - self.bottom()
-        } else {
-            0.0
-        };
-        dx * dx + dy * dy
+        NormalizedRect::clamped(top_left.0, top_left.1, bottom_right.0 - top_left.0, bottom_right.1 - top_left.1)
     }
 }
 
@@ -308,7 +245,7 @@ pub struct FitWidthAnchorPager {
 }
 
 impl FitWidthAnchorPager {
-    pub fn new(pages: impl IntoIterator<Item = (FitWidthPage, Vec<(f32, f32)>)>, viewport: FitWidthViewport, column_count: usize, start: FitWidthAnchor) -> Result<Self, FitWidthPlanError> {
+    pub fn new(pages: impl IntoIterator<Item = (FitWidthPage, Vec<(f32, f32)>)>, viewport: FitWidthViewport, column_count: usize, start: FitWidthAnchor) -> io::Result<Self> {
         let pages = pages.into_iter().collect::<Vec<_>>();
         let window = Self::build_window(&pages, viewport, column_count, start)?;
         Ok(Self { pages, viewport, column_count: column_count.max(1), window, backward_history: Vec::new(), forward_history: Vec::new() })
@@ -316,7 +253,7 @@ impl FitWidthAnchorPager {
 
     /// Refreshes page geometry without losing visited positions. Changing the
     /// viewport or column count starts a new navigation sequence.
-    pub fn reconfigure(&mut self, pages: impl IntoIterator<Item = (FitWidthPage, Vec<(f32, f32)>)>, viewport: FitWidthViewport, column_count: usize, start: FitWidthAnchor) -> Result<(), FitWidthPlanError> {
+    pub fn reconfigure(&mut self, pages: impl IntoIterator<Item = (FitWidthPage, Vec<(f32, f32)>)>, viewport: FitWidthViewport, column_count: usize, start: FitWidthAnchor) -> io::Result<()> {
         let mut next = Self::new(pages, viewport, column_count, start)?;
         if self.viewport == next.viewport && self.column_count == next.column_count && self.window.start == next.window.start {
             let page_indices: HashSet<_> = next.pages.iter().map(|(page, _)| page.page_index()).collect();
@@ -338,7 +275,7 @@ impl FitWidthAnchorPager {
 
     /// Refines the current position after a render/crop refresh, preserving
     /// the positions visited before and after it.
-    pub fn restore_start(&mut self, start: FitWidthAnchor) -> Result<(), FitWidthPlanError> {
+    pub fn restore_start(&mut self, start: FitWidthAnchor) -> io::Result<()> {
         if start != self.window.start {
             self.window = Self::build_window(&self.pages, self.viewport, self.column_count, start)?;
         }
@@ -355,7 +292,7 @@ impl FitWidthAnchorPager {
 
     /// Restores a visited next position, or promotes this viewport's end to
     /// the next start. The current start is retained for an exact reversal.
-    pub fn forward(&mut self) -> Result<bool, FitWidthPlanError> {
+    pub fn forward(&mut self) -> io::Result<bool> {
         let remembered = self.forward_history.last().copied();
         let Some(next_start) = remembered.or(self.window.end) else {
             return Ok(false);
@@ -371,7 +308,7 @@ impl FitWidthAnchorPager {
 
     /// Restores the exact previous start. Reverse packing is used only when
     /// navigating before the first position visited in this sequence.
-    pub fn backward(&mut self) -> Result<bool, FitWidthPlanError> {
+    pub fn backward(&mut self) -> io::Result<bool> {
         let remembered = self.backward_history.last().copied();
         let Some(previous_start) = remembered.or_else(|| self.previous_window_start()) else {
             return Ok(false);
@@ -387,7 +324,7 @@ impl FitWidthAnchorPager {
 
     /// Reflows from an arbitrary source position reached during continuous
     /// scrolling, a page jump, a search hit, or a TOC target.
-    pub fn seek(&mut self, start: FitWidthAnchor, remember_previous: bool) -> Result<(), FitWidthPlanError> {
+    pub fn seek(&mut self, start: FitWidthAnchor, remember_previous: bool) -> io::Result<()> {
         if start == self.window.start {
             return Ok(());
         }
@@ -405,7 +342,7 @@ impl FitWidthAnchorPager {
     /// Moves through source content in display pixels. A wheel pixel always
     /// travels one pixel, regardless of how many columns fill a viewport.
     /// Scrolling commits the same source anchor used by page and line turns.
-    pub fn scroll_by(&mut self, distance: f32) -> Result<bool, FitWidthPlanError> {
+    pub fn scroll_by(&mut self, distance: f32) -> io::Result<bool> {
         if !distance.is_finite() || distance == 0.0 {
             return Ok(false);
         }
@@ -521,7 +458,7 @@ impl FitWidthAnchorPager {
         Some(FitWidthAnchor::new(self.pages.get(page_position)?.0.page_index(), self.pages.get(page_position)?.0.source_y(page_y)))
     }
 
-    fn build_window(pages: &[(FitWidthPage, Vec<(f32, f32)>)], viewport: FitWidthViewport, column_count: usize, start: FitWidthAnchor) -> Result<FitWidthViewportWindow, FitWidthPlanError> {
+    fn build_window(pages: &[(FitWidthPage, Vec<(f32, f32)>)], viewport: FitWidthViewport, column_count: usize, start: FitWidthAnchor) -> io::Result<FitWidthViewportWindow> {
         let start_index = pages.partition_point(|(page, _)| page.page_index() < start.page_index());
         FitWidthPlan::viewport_window_from_anchor_avoiding_breaks(pages[start_index..].iter().map(|(page, bands)| (*page, bands.as_slice())), viewport, start, column_count)
     }
@@ -617,7 +554,7 @@ impl FitWidthColumn {
             return self;
         }
         let scale = self.display_height / self.page_rect.height().max(f32::EPSILON);
-        let page_rect = NormalizedRect::new(self.page_rect.left(), self.page_rect.top(), self.page_rect.width(), height / scale);
+        let page_rect = NormalizedRect::clamped(self.page_rect.left(), self.page_rect.top(), self.page_rect.width(), height / scale);
         Self { page_rect, display_height: page_rect.height() * scale, ..self }
     }
 
@@ -650,7 +587,7 @@ impl FitWidthColumn {
         if left >= right || top >= bottom {
             return None;
         }
-        Some(NormalizedRect::new(
+        Some(NormalizedRect::clamped(
             (left - self.page_rect.left()) / self.page_rect.width().max(f32::EPSILON),
             (top - self.page_rect.top()) / self.page_rect.height().max(f32::EPSILON),
             (right - left) / self.page_rect.width().max(f32::EPSILON),
@@ -661,7 +598,7 @@ impl FitWidthColumn {
     pub fn column_rect_to_page(self, rect: NormalizedRect) -> NormalizedRect {
         let top_left = self.column_point_to_page((rect.left(), rect.top()));
         let bottom_right = self.column_point_to_page((rect.right(), rect.bottom()));
-        NormalizedRect::new(top_left.0, top_left.1, bottom_right.0 - top_left.0, bottom_right.1 - top_left.1)
+        NormalizedRect::clamped(top_left.0, top_left.1, bottom_right.0 - top_left.0, bottom_right.1 - top_left.1)
     }
 }
 
@@ -671,13 +608,13 @@ pub struct FitWidthPlan {
 }
 
 impl FitWidthPlan {
-    pub fn new(pages: impl IntoIterator<Item = FitWidthPage>, viewport: FitWidthViewport) -> Result<Self, FitWidthPlanError> {
+    pub fn new(pages: impl IntoIterator<Item = FitWidthPage>, viewport: FitWidthViewport) -> io::Result<Self> {
         Self::new_avoiding_breaks(pages.into_iter().map(|page| (page, &[][..])), viewport)
     }
 
     /// Builds a fit-width plan while moving slice boundaries away from text
     /// lines, images, and other caller-provided protected vertical bands.
-    pub fn new_avoiding_breaks<'a>(pages: impl IntoIterator<Item = (FitWidthPage, &'a [(f32, f32)])>, viewport: FitWidthViewport) -> Result<Self, FitWidthPlanError> {
+    pub fn new_avoiding_breaks<'a>(pages: impl IntoIterator<Item = (FitWidthPage, &'a [(f32, f32)])>, viewport: FitWidthViewport) -> io::Result<Self> {
         Self::new_avoiding_breaks_with_page_gap(pages, viewport, 0.0)
     }
 
@@ -687,7 +624,7 @@ impl FitWidthPlan {
     /// display column zero begins at `anchor`. Callers can therefore fill one
     /// viewport at a time and retain the source position after that viewport as
     /// the next stable anchor.
-    pub fn from_anchor_avoiding_breaks<'a>(pages: impl IntoIterator<Item = (FitWidthPage, &'a [(f32, f32)])>, viewport: FitWidthViewport, anchor: FitWidthAnchor) -> Result<Self, FitWidthPlanError> {
+    pub fn from_anchor_avoiding_breaks<'a>(pages: impl IntoIterator<Item = (FitWidthPage, &'a [(f32, f32)])>, viewport: FitWidthViewport, anchor: FitWidthAnchor) -> io::Result<Self> {
         let mut columns = Vec::new();
         let mut state = FitWidthColumnState::default();
         let mut found_anchor = false;
@@ -717,7 +654,7 @@ impl FitWidthPlan {
     /// always the source position at the first column outside `column_count`.
     pub fn viewport_window_from_anchor_avoiding_breaks<'a>(
         pages: impl IntoIterator<Item = (FitWidthPage, &'a [(f32, f32)])>, viewport: FitWidthViewport, anchor: FitWidthAnchor, column_count: usize,
-    ) -> Result<FitWidthViewportWindow, FitWidthPlanError> {
+    ) -> io::Result<FitWidthViewportWindow> {
         // Include one look-ahead column to identify the next viewport anchor,
         // and stop *inside* a page as well as between pages.
         let limit = column_count.max(1).saturating_add(1);
@@ -754,7 +691,7 @@ impl FitWidthPlan {
     /// Builds a fit-width plan with vertical spacing at real PDF page
     /// boundaries. A column may contain several complete pages; only a page
     /// that cannot fit is split into its following display column.
-    pub fn new_avoiding_breaks_with_page_gap<'a>(pages: impl IntoIterator<Item = (FitWidthPage, &'a [(f32, f32)])>, viewport: FitWidthViewport, page_gap: f32) -> Result<Self, FitWidthPlanError> {
+    pub fn new_avoiding_breaks_with_page_gap<'a>(pages: impl IntoIterator<Item = (FitWidthPage, &'a [(f32, f32)])>, viewport: FitWidthViewport, page_gap: f32) -> io::Result<Self> {
         let mut columns = Vec::new();
         let mut state = FitWidthColumnState::default();
         for (page, protected_bands) in pages {
@@ -786,7 +723,7 @@ impl FitWidthPlan {
                 page_index: page.page_index,
                 page_column_index: 0,
                 page_column_count: 1,
-                page_rect: NormalizedRect::new(0.0, 0.0, 1.0, 1.0),
+                page_rect: NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0),
                 display_width,
                 display_height,
                 leading_page_gap: 0.0,
@@ -832,12 +769,12 @@ struct FitWidthPageLayout {
 /// The caller assigns flow indices when appending these columns to its plan.
 fn layout_fit_width_columns_from(
     page: FitWidthPage, viewport: FitWidthViewport, protected_bands: &[(f32, f32)], leading_page_gap: f32, initial_top: f32, mut state: FitWidthColumnState, display_column_limit: Option<usize>,
-) -> Result<FitWidthPageLayout, FitWidthPlanError> {
+) -> io::Result<FitWidthPageLayout> {
     let mut leading_page_gap = leading_page_gap;
     let scaled_page_height = (page.height as f64 / page.width as f64 * viewport.column_width as f64) as f32;
     let estimated_columns = (scaled_page_height / viewport.column_height).ceil().max(1.0);
     if display_column_limit.is_none() && estimated_columns > MAX_FIT_WIDTH_COLUMNS_PER_PAGE as f32 {
-        return Err(FitWidthPlanError::TooManyColumns { page_index: page.page_index, required_columns: estimated_columns.min(u32::MAX as f32) as u32 });
+        return Err(too_many_columns(page.page_index, estimated_columns.min(u32::MAX as f32) as u32));
     }
 
     let mut segments = Vec::new();
@@ -853,7 +790,7 @@ fn layout_fit_width_columns_from(
         let ideal_bottom = (top + available_height / scaled_page_height).min(1.0);
         let bottom = safe_slice_boundary(top, ideal_bottom, protected_bands);
         if bottom <= top + f32::EPSILON {
-            return Err(FitWidthPlanError::TooManyColumns { page_index: page.page_index, required_columns: MAX_FIT_WIDTH_COLUMNS_PER_PAGE });
+            return Err(too_many_columns(page.page_index, MAX_FIT_WIDTH_COLUMNS_PER_PAGE));
         }
         let display_height = (bottom - top) * scaled_page_height;
         if state.used_display_height > 0.0 && display_height > available_height + 0.5 {
@@ -869,7 +806,7 @@ fn layout_fit_width_columns_from(
         state.used_display_height += display_height;
         top = bottom.min(1.0);
         if segments.len() > MAX_FIT_WIDTH_COLUMNS_PER_PAGE as usize {
-            return Err(FitWidthPlanError::TooManyColumns { page_index: page.page_index, required_columns: MAX_FIT_WIDTH_COLUMNS_PER_PAGE });
+            return Err(too_many_columns(page.page_index, MAX_FIT_WIDTH_COLUMNS_PER_PAGE));
         }
         if top < 1.0 || state.used_display_height >= viewport.column_height - 0.5 {
             state.display_column_index += 1;
@@ -887,7 +824,7 @@ fn layout_fit_width_columns_from(
             page_index: page.page_index,
             page_column_index: page_column_index as u32,
             page_column_count,
-            page_rect: NormalizedRect::new(0.0, top, 1.0, bottom - top),
+            page_rect: NormalizedRect::clamped(0.0, top, 1.0, bottom - top),
             display_width: viewport.column_width,
             display_height,
             leading_page_gap,
@@ -925,20 +862,9 @@ fn safe_slice_start(ideal_top: f32, bottom: f32, protected_bands: &[(f32, f32)])
     if protected_bottom < bottom - f32::EPSILON { protected_bottom } else { ideal_top }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FitWidthPlanError {
-    TooManyColumns { page_index: usize, required_columns: u32 },
+fn too_many_columns(page_index: usize, required_columns: u32) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("PDF page {} would require {required_columns} fit-width columns", page_index + 1))
 }
-
-impl std::fmt::Display for FitWidthPlanError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooManyColumns { page_index, required_columns } => write!(formatter, "PDF page {} would require {required_columns} fit-width columns", page_index + 1),
-        }
-    }
-}
-
-impl std::error::Error for FitWidthPlanError {}
 
 fn valid_layout_extent(width: f32, height: f32) -> bool {
     width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0
@@ -1310,9 +1236,9 @@ fn rotate_point_inverse(point: (f32, f32), rotation: PageRotation) -> (f32, f32)
 fn rotate_rect(rect: NormalizedRect, rotation: PageRotation) -> NormalizedRect {
     match rotation {
         PageRotation::None => rect,
-        PageRotation::Clockwise90 => NormalizedRect::new(1.0 - rect.bottom(), rect.left, rect.height, rect.width),
-        PageRotation::Clockwise180 => NormalizedRect::new(1.0 - rect.right(), 1.0 - rect.bottom(), rect.width, rect.height),
-        PageRotation::Clockwise270 => NormalizedRect::new(rect.top, 1.0 - rect.right(), rect.height, rect.width),
+        PageRotation::Clockwise90 => NormalizedRect::clamped(1.0 - rect.bottom(), rect.left, rect.height, rect.width),
+        PageRotation::Clockwise180 => NormalizedRect::clamped(1.0 - rect.right(), 1.0 - rect.bottom(), rect.width, rect.height),
+        PageRotation::Clockwise270 => NormalizedRect::clamped(rect.top, 1.0 - rect.right(), rect.height, rect.width),
     }
 }
 

@@ -95,10 +95,3 @@ pub(super) fn include_selected_facets(language_counts: &mut Vec<LibraryLanguageC
     language_counts.sort_by(|left, right| left.language.cmp(&right.language));
     format_counts.sort_by_key(|count| LibraryFileTypeFilter::ALL.iter().position(|format| *format == count.format));
 }
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn library_language_counts() -> Vec<LibraryLanguageCount>;
-    arguments () = ();
-    execute database, arguments => database.library_language_counts();
-}

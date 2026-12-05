@@ -5,24 +5,6 @@ struct WorkSupplements {
     bisac: BTreeMap<i64, Vec<Classification>>,
 }
 
-/// The classification lookup as a rich result whose authors, description and
-/// subjects the enrichment steps fill in place.
-fn classification_to_metadata(classification: crate::IsbnClassificationResult) -> RichIsbnMetadataResult {
-    let matches = classification
-        .matches
-        .into_iter()
-        .map(|matched| RichWorkMetadataMatch {
-            open_library_work_id: matched.open_library_work_id,
-            exact_edition_ids: matched.exact_edition_ids,
-            classifications: matched.classifications,
-            authors: Vec::new(),
-            description: None,
-            subjects: Vec::new(),
-        })
-        .collect();
-    RichIsbnMetadataResult { requested_isbn: classification.requested_isbn, canonical_isbn13: classification.canonical_isbn13, status: classification.status, matches }
-}
-
 impl Resolver {
     pub(crate) fn open(database: &Path, description_database: Option<&Path>) -> Result<Self, MetadataError> {
         let database = database.to_path_buf();
@@ -33,7 +15,7 @@ impl Resolver {
             (snapshot.0, snapshot.1, snapshot.2)
         };
         if schema_version != SCHEMA_VERSION {
-            return Err(MetadataError(format!("unsupported metadata database schema {schema_version}; expected {SCHEMA_VERSION}")));
+            return Err(MetadataError::from(format!("unsupported metadata database schema {schema_version}; expected {SCHEMA_VERSION}")));
         }
         let description_pool = description_database
             .map(|description_database| {
@@ -42,10 +24,10 @@ impl Resolver {
                 let (description_schema, description_dump_date): (i64, String) =
                     connection.query_row("SELECT schema_version,dump_date FROM description_snapshot WHERE singleton=1", (), |row| Ok((row.get(0)?, row.get(1)?))).map_err(error)?;
                 if description_schema != DESCRIPTION_SCHEMA_VERSION {
-                    return Err(MetadataError(format!("unsupported description sidecar schema {description_schema}; expected {DESCRIPTION_SCHEMA_VERSION}")));
+                    return Err(MetadataError::from(format!("unsupported description sidecar schema {description_schema}; expected {DESCRIPTION_SCHEMA_VERSION}")));
                 }
                 if description_dump_date != dump_date {
-                    return Err(MetadataError(format!("description sidecar dump date {description_dump_date} does not match metadata snapshot {dump_date}")));
+                    return Err(MetadataError::from(format!("description sidecar dump date {description_dump_date} does not match metadata snapshot {dump_date}")));
                 }
                 drop(connection);
                 Ok(description_pool)
@@ -55,16 +37,16 @@ impl Resolver {
             let c = query_connection(&pool)?;
             crate::build::authority_ingestion::available(&c)?;
         }
-        let imported_at_ms = u64::try_from(imported_at_ms).map_err(|_| MetadataError("metadata snapshot has an invalid import timestamp".to_owned()))?;
+        let imported_at_ms = u64::try_from(imported_at_ms).map_err(|_| MetadataError::from("metadata snapshot has an invalid import timestamp".to_owned()))?;
         Ok(Self { state: Arc::new(ResolverState { database, pool, description_pool, snapshot: SnapshotDescription { dump_date, imported_at_ms } }) })
     }
 
-    pub(crate) fn lookup(&self, isbns: Vec<String>) -> Result<Vec<IsbnClassificationResult>, MetadataError> {
+    pub(crate) fn lookup(&self, isbns: Vec<String>) -> Result<Vec<RichIsbnMetadataResult>, MetadataError> {
         if isbns.is_empty() {
-            return Err(MetadataError("at least one ISBN is required".to_owned()));
+            return Err(MetadataError::from("at least one ISBN is required".to_owned()));
         }
         if isbns.len() > MAX_ISBNS_PER_REQUEST {
-            return Err(MetadataError(format!("at most {MAX_ISBNS_PER_REQUEST} ISBNs may be requested")));
+            return Err(MetadataError::from(format!("at most {MAX_ISBNS_PER_REQUEST} ISBNs may be requested")));
         }
         let connection = self.connection()?;
         let mut results = Vec::with_capacity(isbns.len());
@@ -75,7 +57,7 @@ impl Resolver {
     }
 
     pub(crate) fn enrich_rich(&self, isbns: Vec<String>) -> Result<Vec<RichIsbnMetadataResult>, MetadataError> {
-        self.attach_fields(self.lookup_metadata(isbns)?)
+        self.attach_fields(self.lookup(isbns)?)
     }
 
     pub(crate) fn enrich_build_batch_cached(&self, isbns: Vec<String>, cache: &mut crate::build::batch::WorkEvidenceCache) -> Result<Vec<RichIsbnMetadataResult>, MetadataError> {
@@ -83,7 +65,7 @@ impl Resolver {
             let connection = self.connection()?;
             crate::build::batch::lookup_many_cached(&connection, isbns, cache)?
         };
-        self.attach_fields_cached(results.into_iter().map(classification_to_metadata).collect(), cache)
+        self.attach_fields_cached(results, cache)
     }
 
     fn attach_fields(&self, metadata: Vec<RichIsbnMetadataResult>) -> Result<Vec<RichIsbnMetadataResult>, MetadataError> {
@@ -118,10 +100,6 @@ impl Resolver {
 
     pub(crate) fn connection(&self) -> Result<QueryConnection, MetadataError> {
         query_connection(&self.state.pool)
-    }
-
-    fn lookup_metadata(&self, isbns: Vec<String>) -> Result<Vec<RichIsbnMetadataResult>, MetadataError> {
-        Ok(self.lookup(isbns)?.into_iter().map(classification_to_metadata).collect())
     }
 
     fn load_work_supplements(&self, metadata_connection: &Connection, ids: &BTreeSet<i64>) -> Result<WorkSupplements, MetadataError> {

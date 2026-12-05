@@ -1,7 +1,7 @@
 use pdf_view_common::{NormalizedRect, PageTextGeometry, SelectionGranularity, SelectionOptions, TextCharacter};
 
 fn geometry(text: &str) -> PageTextGeometry {
-    PageTextGeometry::new(text.chars().enumerate().map(|(index, character)| TextCharacter::new(index * 2, character, NormalizedRect::new(index as f32 * 0.01, 0.1, 0.009, 0.02))))
+    PageTextGeometry::new(text.chars().enumerate().map(|(index, character)| TextCharacter::new(index * 2, character, NormalizedRect::clamped(index as f32 * 0.01, 0.1, 0.009, 0.02))))
 }
 
 fn point(index: usize) -> (f32, f32) {

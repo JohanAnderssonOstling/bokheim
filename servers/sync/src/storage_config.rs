@@ -1,7 +1,7 @@
 use server_asset_store::CatalogStorage;
-use std::error::Error;
+use crate::transport::invalid_config;
+use std::io;
 use std::ffi::OsString;
-use std::fmt::{Display, Formatter};
 use std::path::{Component, Path, PathBuf};
 
 const ASSETS_DIRECTORY: &str = "BOKHEIM_ASSETS_DIR";
@@ -13,25 +13,8 @@ pub struct StoragePaths {
     catalog: Option<CatalogStorage>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub struct StorageConfigError(String);
-
-impl StorageConfigError {
-    fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-impl Display for StorageConfigError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl Error for StorageConfigError {}
-
 impl StoragePaths {
-    pub fn from_env() -> Result<Self, StorageConfigError> {
+    pub fn from_env() -> io::Result<Self> {
         Self::from_values(|name| std::env::var_os(name))
     }
 
@@ -43,7 +26,7 @@ impl StoragePaths {
         self.catalog.as_ref()
     }
 
-    fn from_values(mut value: impl FnMut(&str) -> Option<OsString>) -> Result<Self, StorageConfigError> {
+    fn from_values(mut value: impl FnMut(&str) -> Option<OsString>) -> io::Result<Self> {
         let catalog = match (value("BOKHEIM_CATALOG_BOOKS_DIR"), value("BOKHEIM_CATALOG_PINS_DIR")) {
             (None, None) => None,
             (Some(books), Some(pins)) => {
@@ -53,7 +36,7 @@ impl StoragePaths {
                 validate_production_path("BOKHEIM_CATALOG_PINS_DIR", &pins)?;
                 Some(CatalogStorage { books, pins })
             }
-            _ => return Err(StorageConfigError::new("BOKHEIM_CATALOG_BOOKS_DIR and BOKHEIM_CATALOG_PINS_DIR must be configured together")),
+            _ => return Err(invalid_config("BOKHEIM_CATALOG_BOOKS_DIR and BOKHEIM_CATALOG_PINS_DIR must be configured together")),
         };
         let Some(root) = value(ASSETS_DIRECTORY) else {
             return Ok(Self { books: PathBuf::from("./books"), thumbnails: PathBuf::from("./thumbnails"), catalog });
@@ -88,12 +71,12 @@ mod tests {
     }
 }
 
-fn validate_production_path(name: &str, path: &Path) -> Result<(), StorageConfigError> {
+fn validate_production_path(name: &str, path: &Path) -> io::Result<()> {
     if !path.is_absolute() {
-        return Err(StorageConfigError::new(format!("{name} must be an absolute path")));
+        return Err(invalid_config(format!("{name} must be an absolute path")));
     }
     if path.components().any(|component| matches!(component, Component::CurDir | Component::ParentDir)) {
-        return Err(StorageConfigError::new(format!("{name} must be normalized and may not contain . or .. components")));
+        return Err(invalid_config(format!("{name} must be normalized and may not contain . or .. components")));
     }
     Ok(())
 }

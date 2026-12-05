@@ -17,8 +17,8 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -27,7 +27,7 @@ use std::{
 use book_access::AsyncBookSource;
 use book_content::{Book, BookFormat, PreparationProfile, PreparationTiming, ReadingBook};
 use futures_util::io::{AsyncBufRead, AsyncRead, AsyncSeek};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Default)]
 struct SourceStats {
@@ -135,7 +135,7 @@ fn profile_json(profile: PreparationProfile, reading: &ReadingBook) -> Value {
         .into_iter()
         .map(|resource| {
             let r = resource.timing;
-            json!({"uri": resource.uri, "media_type": reading.resources.media_type(&resource.uri).unwrap(),
+            json!({"uri": resource.uri, "media_type": reading.text.resources.media_type(&resource.uri).unwrap(),
             "compressed_bytes": r.compressed_bytes, "output_bytes": r.output_bytes, "output_capacity": r.output_capacity,
             "zip_open": timing(&r.open), "buffer_allocation": timing(&r.allocate), "read_decode": timing(&r.decode)})
         })
@@ -168,7 +168,7 @@ async fn sample<const DETAILED: bool>(path: &PathBuf, memory: Option<Arc<[u8]>>)
     let total_ms = ms(started.elapsed());
     let caller_cpu_ms = thread_cpu().zip(cpu_started).map(|(end, start)| ms(end.saturating_sub(start)));
     // Resource inspection and JSON conversion occur after stopping the timer.
-    let spine_bytes: u64 = reading.document_weights.iter().sum();
+    let spine_bytes: u64 = reading.text.document_weights.iter().sum();
     let profile = profile.map(|profile| profile_json(profile, &reading));
     black_box(&reading);
     let source = DETAILED.then(|| {

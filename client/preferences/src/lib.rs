@@ -13,7 +13,7 @@ pub mod library_folder;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
 
 /// Device-local shortcut overrides, with one combination per action.
 /// Missing actions retain their defaults; an empty list disables the shortcut.
@@ -211,6 +211,10 @@ pub struct BrowsingPreferences {
     cover_text: CoverText,
     #[serde(default)]
     book_list_view: BookListView,
+    #[serde(default)]
+    graph_view: bool,
+    #[serde(default = "default_graph_sidebar_width_px")]
+    graph_sidebar_width_px: u32,
     /// Draw every book with its generated cover and never load cover art.
     /// Offered on Kobo, where decoding and holding cover images is the
     /// costliest part of a library page.
@@ -220,6 +224,10 @@ pub struct BrowsingPreferences {
     catalog_languages: Option<Vec<String>>,
     /// Selected Kobo keyboard layouts.
     keyboard_layouts: Vec<String>,
+}
+
+const fn default_graph_sidebar_width_px() -> u32 {
+    380
 }
 
 fn default_keyboard_layouts() -> Vec<String> {
@@ -243,6 +251,8 @@ impl Default for BrowsingPreferences {
             custom_ui_font_enabled: false,
             cover_text: CoverText::Always,
             book_list_view: BookListView::default(),
+            graph_view: false,
+            graph_sidebar_width_px: default_graph_sidebar_width_px(),
             generated_covers_only: false,
             catalog_grouping: CatalogGrouping::default(),
             catalog_languages: None,
@@ -287,6 +297,14 @@ impl BrowsingPreferences {
 
     pub fn book_list_view(&self) -> BookListView {
         self.book_list_view
+    }
+
+    pub fn graph_view(&self) -> bool {
+        self.graph_view
+    }
+
+    pub fn graph_sidebar_width_px(&self) -> u32 {
+        self.graph_sidebar_width_px
     }
 
     pub fn generated_covers_only(&self) -> bool {
@@ -407,6 +425,8 @@ pub enum BrowsingPreferencePatch {
     CustomUiFontFamily(String),
     CoverText(CoverText),
     BookListView(BookListView),
+    GraphView(bool),
+    GraphSidebarWidthPx(u32),
     GeneratedCoversOnly(bool),
     CatalogGrouping(CatalogGrouping),
     CatalogLanguages(Option<Vec<String>>),
@@ -414,7 +434,7 @@ pub enum BrowsingPreferencePatch {
 }
 
 impl BrowsingPreferencePatch {
-    pub fn apply(self, preferences: &mut BrowsingPreferences) -> Result<(), PreferenceValueError> {
+    pub fn apply(self, preferences: &mut BrowsingPreferences) -> io::Result<()> {
         match self {
             Self::KeyboardShortcuts(value) => preferences.keyboard_shortcuts = normalize_keyboard_shortcuts(value),
             Self::Animations(value) => preferences.animations = value,
@@ -434,6 +454,8 @@ impl BrowsingPreferencePatch {
             }
             Self::CoverText(value) => preferences.cover_text = value,
             Self::BookListView(value) => preferences.book_list_view = value,
+            Self::GraphView(value) => preferences.graph_view = value,
+            Self::GraphSidebarWidthPx(value) => preferences.graph_sidebar_width_px = value,
             Self::GeneratedCoversOnly(value) => preferences.generated_covers_only = value,
             Self::CatalogGrouping(value) => preferences.catalog_grouping = value,
             Self::CatalogLanguages(value) => preferences.catalog_languages = value,
@@ -568,24 +590,17 @@ const fn default_max_line_width_ch() -> LineWidthCh {
     LineWidthCh(70.0)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreferenceValueError(&'static str);
-
-impl fmt::Display for PreferenceValueError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} is outside its supported finite range", self.0)
-    }
+fn invalid_preference(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{name} is outside its supported finite range"))
 }
-
-impl std::error::Error for PreferenceValueError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 struct UiFontSize(u8);
 
 impl UiFontSize {
-    fn new(value: u8) -> Result<Self, PreferenceValueError> {
-        if (UI_FONT_SIZE_MIN..=UI_FONT_SIZE_MAX).contains(&value) { Ok(Self(value)) } else { Err(PreferenceValueError("UI font size")) }
+    fn new(value: u8) -> io::Result<Self> {
+        if (UI_FONT_SIZE_MIN..=UI_FONT_SIZE_MAX).contains(&value) { Ok(Self(value)) } else { Err(invalid_preference("UI font size")) }
     }
 
     const fn get(self) -> u8 {
@@ -606,8 +621,8 @@ macro_rules! bounded_float {
         struct $name($primitive);
 
         impl $name {
-            fn new(value: $primitive) -> Result<Self, PreferenceValueError> {
-                if value.is_finite() && ($minimum..=$maximum).contains(&value) { Ok(Self(value)) } else { Err(PreferenceValueError($label)) }
+            fn new(value: $primitive) -> io::Result<Self> {
+                if value.is_finite() && ($minimum..=$maximum).contains(&value) { Ok(Self(value)) } else { Err(invalid_preference($label)) }
             }
 
             const fn get(self) -> $primitive {
@@ -654,10 +669,10 @@ const fn default_column_gap() -> ReaderSpacing {
 struct ColumnCount(u8);
 
 impl ColumnCount {
-    fn new(value: u8) -> Result<Self, PreferenceValueError> {
+    fn new(value: u8) -> io::Result<Self> {
         // Only a floor: how many columns fit is a question about the width
         // available, which no contract here is in a position to answer.
-        if value >= COLUMN_COUNT_MIN { Ok(Self(value)) } else { Err(PreferenceValueError("column count")) }
+        if value >= COLUMN_COUNT_MIN { Ok(Self(value)) } else { Err(invalid_preference("column count")) }
     }
 
     const fn get(self) -> u8 {
@@ -676,8 +691,8 @@ impl<'de> Deserialize<'de> for ColumnCount {
 struct PdfPageCount(u8);
 
 impl PdfPageCount {
-    fn new(value: u8) -> Result<Self, PreferenceValueError> {
-        if (PDF_PAGE_COUNT_MIN..=PDF_PAGE_COUNT_MAX).contains(&value) { Ok(Self(value)) } else { Err(PreferenceValueError("PDF page count")) }
+    fn new(value: u8) -> io::Result<Self> {
+        if (PDF_PAGE_COUNT_MIN..=PDF_PAGE_COUNT_MAX).contains(&value) { Ok(Self(value)) } else { Err(invalid_preference("PDF page count")) }
     }
 
     const fn get(self) -> u8 {
@@ -790,14 +805,14 @@ impl ReaderPreferences {
         self.first_line_indent
     }
 
-    pub fn set_paragraph_spacing_em(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_paragraph_spacing_em(&mut self, value: f32) -> io::Result<()> {
         self.paragraph_spacing_em = ParagraphSpacing::new(value)?;
         Ok(())
     }
     pub fn set_override_paragraph_spacing(&mut self, value: bool) {
         self.override_paragraph_spacing = value;
     }
-    pub fn set_first_line_indent_em(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_first_line_indent_em(&mut self, value: f32) -> io::Result<()> {
         self.first_line_indent_em = FirstLineIndent::new(value)?;
         Ok(())
     }
@@ -809,7 +824,7 @@ impl ReaderPreferences {
         self.word_spacing_percent.get()
     }
 
-    pub fn set_word_spacing_percent(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_word_spacing_percent(&mut self, value: f32) -> io::Result<()> {
         self.word_spacing_percent = WordSpacingPercent::new(value)?;
         Ok(())
     }
@@ -901,15 +916,15 @@ impl ReaderPreferences {
         self.pdf_trim_margins
     }
 
-    pub fn set_font_size_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_font_size_px(&mut self, value: f32) -> io::Result<()> {
         self.font_size_px = FontSize::new(value)?;
         Ok(())
     }
-    pub fn set_max_line_width_px(&mut self, value: f64) -> Result<(), PreferenceValueError> {
+    pub fn set_max_line_width_px(&mut self, value: f64) -> io::Result<()> {
         self.max_line_width_px = LineWidth::new(value)?;
         Ok(())
     }
-    pub fn set_min_line_width_ch(&mut self, value: f64) -> Result<(), PreferenceValueError> {
+    pub fn set_min_line_width_ch(&mut self, value: f64) -> io::Result<()> {
         let value = LineWidthCh::new(value)?;
         if value.get() > self.max_line_width_ch.get() {
             self.max_line_width_ch = value;
@@ -917,7 +932,7 @@ impl ReaderPreferences {
         self.min_line_width_ch = value;
         Ok(())
     }
-    pub fn set_max_line_width_ch(&mut self, value: f64) -> Result<(), PreferenceValueError> {
+    pub fn set_max_line_width_ch(&mut self, value: f64) -> io::Result<()> {
         let value = LineWidthCh::new(value)?;
         if value.get() < self.min_line_width_ch.get() {
             self.min_line_width_ch = value;
@@ -925,11 +940,11 @@ impl ReaderPreferences {
         self.max_line_width_ch = value;
         Ok(())
     }
-    pub fn set_zoom(&mut self, value: f64) -> Result<(), PreferenceValueError> {
+    pub fn set_zoom(&mut self, value: f64) -> io::Result<()> {
         self.zoom = Zoom::new(value)?;
         Ok(())
     }
-    pub fn set_line_height(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_line_height(&mut self, value: f32) -> io::Result<()> {
         self.line_height = LineHeight::new(value)?;
         Ok(())
     }
@@ -948,54 +963,54 @@ impl ReaderPreferences {
     pub fn set_hyphenation(&mut self, value: ReaderHyphenation) {
         self.hyphenation = value;
     }
-    pub fn set_max_column_count(&mut self, value: u8) -> Result<(), PreferenceValueError> {
+    pub fn set_max_column_count(&mut self, value: u8) -> io::Result<()> {
         self.max_column_count = ColumnCount::new(value)?;
         Ok(())
     }
-    pub fn set_horizontal_margin_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_horizontal_margin_px(&mut self, value: f32) -> io::Result<()> {
         self.horizontal_margin_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_vertical_margin_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_vertical_margin_px(&mut self, value: f32) -> io::Result<()> {
         self.vertical_margin_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_min_column_gap_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_min_column_gap_px(&mut self, value: f32) -> io::Result<()> {
         self.min_column_gap_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_pdf_horizontal_margin_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_pdf_horizontal_margin_px(&mut self, value: f32) -> io::Result<()> {
         self.pdf_horizontal_margin_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_pdf_vertical_margin_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_pdf_vertical_margin_px(&mut self, value: f32) -> io::Result<()> {
         self.pdf_vertical_margin_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_pdf_page_gap_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_pdf_page_gap_px(&mut self, value: f32) -> io::Result<()> {
         self.pdf_page_gap_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_comic_horizontal_margin_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_comic_horizontal_margin_px(&mut self, value: f32) -> io::Result<()> {
         self.comic_horizontal_margin_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_comic_vertical_margin_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_comic_vertical_margin_px(&mut self, value: f32) -> io::Result<()> {
         self.comic_vertical_margin_px = ReaderSpacing::new(value)?;
         Ok(())
     }
-    pub fn set_comic_page_gap_px(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_comic_page_gap_px(&mut self, value: f32) -> io::Result<()> {
         self.comic_page_gap_px = ReaderSpacing::new(value)?;
         Ok(())
     }
     pub fn set_pdf_zoom_mode(&mut self, value: PdfZoomMode) {
         self.pdf_zoom_mode = value;
     }
-    pub fn set_pdf_page_count(&mut self, value: u8) -> Result<(), PreferenceValueError> {
+    pub fn set_pdf_page_count(&mut self, value: u8) -> io::Result<()> {
         self.pdf_page_count = PdfPageCount::new(value)?;
         Ok(())
     }
-    pub fn set_pdf_zoom(&mut self, value: f32) -> Result<(), PreferenceValueError> {
+    pub fn set_pdf_zoom(&mut self, value: f32) -> io::Result<()> {
         self.pdf_zoom = PdfZoom::new(value)?;
         Ok(())
     }
@@ -1003,7 +1018,7 @@ impl ReaderPreferences {
         self.pdf_trim_margins = value;
     }
 
-    pub fn set_audiobook_speed(&mut self, value: f64) -> Result<(), PreferenceValueError> {
+    pub fn set_audiobook_speed(&mut self, value: f64) -> io::Result<()> {
         self.audiobook_speed = AudiobookSpeed::new(value)?;
         Ok(())
     }
@@ -1047,7 +1062,7 @@ pub enum ReaderPreferencePatch {
 }
 
 impl ReaderPreferencePatch {
-    pub fn apply(self, preferences: &mut ReaderPreferences) -> Result<(), PreferenceValueError> {
+    pub fn apply(self, preferences: &mut ReaderPreferences) -> io::Result<()> {
         match self {
             Self::FontSizePx(value) => preferences.set_font_size_px(value),
             Self::MaxLineWidthPx(value) => preferences.set_max_line_width_px(value),

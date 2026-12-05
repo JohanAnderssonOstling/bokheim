@@ -21,7 +21,7 @@ async fn retained_catalog_inode_replaces_duplicates_and_survives_unpublishing() 
     store.put("alice", AssetKind::Book, &hash, Some(3), Box::new(Cursor::new(b"abc"))).await.unwrap();
     let duplicate = store.path("", AssetKind::Book, &hash).unwrap();
     assert!(duplicate.exists());
-    let prepared = store.prepare_catalog_book(&hash).await.unwrap().unwrap();
+    let prepared = store.prepare_catalog_book(&blake3::hash(b"abc").into()).await.unwrap().unwrap();
     assert_eq!(prepared.size_bytes(), 3);
     prepared.publish().unwrap();
     assert!(!duplicate.exists(), "existing sync bytes are consolidated");
@@ -36,8 +36,16 @@ async fn retained_catalog_inode_replaces_duplicates_and_survives_unpublishing() 
     store.put("bob", AssetKind::Book, &hash, Some(3), Box::new(Cursor::new(b"abc"))).await.unwrap();
     assert!(!duplicate.exists());
     std::fs::remove_file(&public).unwrap();
-    assert!(store.prepare_catalog_book(&hash).await.unwrap().is_none(), "a private retained pin does not grant public access");
-    assert_eq!(store.book_hashes().await.unwrap(), vec![hash]);
+    assert!(store.prepare_catalog_book(&blake3::hash(b"abc").into()).await.unwrap().is_none(), "a private retained pin does not grant public access");
+    let mut hashes = Vec::new();
+    store
+        .visit_book_batches(|batch| {
+            hashes.extend(batch);
+            ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(hashes, vec![hash]);
     assert_eq!(store.size("alice", AssetKind::Book, &hash).await.unwrap(), Some(3));
     let mut asset = store.open_from("alice", AssetKind::Book, &hash, 1).await.unwrap().unwrap();
     let mut bytes = Vec::new();
@@ -50,16 +58,16 @@ async fn retained_catalog_inode_replaces_duplicates_and_survives_unpublishing() 
 #[tokio::test]
 async fn cleanup_unlinks_only_the_private_pin_and_rejected_preparations_leave_no_pin() {
     let (_root, store, catalog, hash) = store().await;
-    drop(store.prepare_catalog_book(&hash).await.unwrap().unwrap());
+    drop(store.prepare_catalog_book(&blake3::hash(b"abc").into()).await.unwrap().unwrap());
     assert_eq!(std::fs::read_dir(&catalog.pins).unwrap().count(), 0);
-    store.prepare_catalog_book(&hash).await.unwrap().unwrap().publish().unwrap();
+    store.prepare_catalog_book(&blake3::hash(b"abc").into()).await.unwrap().unwrap().publish().unwrap();
     store.remove_book(&hash).unwrap();
     assert_eq!(std::fs::read(catalog.books.join(format!("{hash}.epub"))).unwrap(), b"abc");
     assert_eq!(std::fs::read_dir(&catalog.pins).unwrap().count(), 0);
     let other = BookId::from_bytes(*blake3::hash(b"different").as_bytes());
-    assert!(store.prepare_catalog_book(&other).await.unwrap().is_none());
+    assert!(store.prepare_catalog_book(&blake3::hash(b"different").into()).await.unwrap().is_none());
     std::fs::write(catalog.books.join(format!("{other}.epub")), b"abc").unwrap();
-    assert!(matches!(store.prepare_catalog_book(&other).await, Err(AssetError::HashMismatch)));
+    assert!(matches!(store.prepare_catalog_book(&blake3::hash(b"different").into()).await, Err(AssetError::HashMismatch)));
     assert_eq!(std::fs::read_dir(&catalog.pins).unwrap().count(), 0);
 }
 
@@ -72,7 +80,7 @@ async fn public_symlinks_cannot_adopt_private_files() {
     let private = root.path().join("private.epub");
     std::fs::write(&private, b"abc").unwrap();
     std::os::unix::fs::symlink(private, &public).unwrap();
-    assert!(matches!(store.prepare_catalog_book(&hash).await, Err(AssetError::InvalidInput(_))));
+    assert!(matches!(store.prepare_catalog_book(&blake3::hash(b"abc").into()).await, Err(AssetError::InvalidInput(_))));
     assert_eq!(std::fs::read_dir(&catalog.pins).unwrap().count(), 0);
 }
 
@@ -102,7 +110,7 @@ async fn crash_recovery_removes_only_expired_preparation_links() {
     let public = catalog.books.join(format!("{hash}.epub"));
     let stale = catalog.pins.join(format!(".prepare-1-{}", uuid::Uuid::new_v4()));
     std::fs::hard_link(&public, &stale).unwrap();
-    let active = store.prepare_catalog_book(&hash).await.unwrap().unwrap();
+    let active = store.prepare_catalog_book(&blake3::hash(b"abc").into()).await.unwrap().unwrap();
     let active_path = active.temp.path().to_owned();
     store.remove_stale_catalog_preparations().await.unwrap();
     assert!(!stale.exists());

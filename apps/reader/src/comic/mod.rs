@@ -5,355 +5,252 @@ use ui_text::text;
 mod controls;
 mod image_decode;
 mod layout;
+mod render;
 #[cfg(all(test, not(feature = "kobo"), not(target_arch = "wasm32")))]
 mod tests;
 
-#[cfg(feature = "kobo")]
-use gpui::AnyView;
-
 use book_content::comic::ComicReader;
-use fixed_page::{DISPLAY_CACHE_BUDGET, PageCache, PageImage, PageLayout, PageSwipe, PageZoom as Zoom};
-use gpui::{App, Bounds, Context, FocusHandle, Focusable, MouseButton, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Task, TouchPhase, Window, div, img, prelude::*, px};
+use fixed_page::{PageEvent, PageLayout, PageScroll, PageViewport, PageZoom as Zoom};
+use gpui::{App, Context, EventEmitter, FocusHandle, Focusable, MouseButton, PinchEvent, Pixels, Point, Render, RenderImage, ScrollWheelEvent, Task, Window, div, img, prelude::*, px};
 use gpui_component::ElementExt;
-use library_backend::LibraryClient;
-use library_model::BookLocator;
+use gpui_image_eviction::track_image;
 use std::{
-    collections::{HashMap, VecDeque},
-    rc::Rc,
-    sync::Arc,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Weak},
 };
 use ui_components as components;
 
-use layout::{ComicLayout, MAX_COLUMNS};
+use layout::{ComicLayout, MAX_COLUMNS, PageRow};
 
-use crate::invalidation::Component;
 use crate::settings::ReaderSettings;
-use crate::shell::{
-    chrome,
-    page::ReaderSurface,
-    persistence::{ReadingPositionWriter, StoredPosition},
-    settings_navigation::SettingsNavigation,
-    state_panel::{SidebarState, SidebarTab},
-    toolbar::{self, SidebarContent, SidebarTarget},
-};
+use crate::shell::chrome;
 
-pub(crate) struct ComicReaderView {
-    reader: ComicReader,
-    title: String,
-    current: usize,
+impl EventEmitter<PageEvent> for ComicDocument {}
+
+pub(crate) struct ComicDocument {
+    pub(crate) reader: ComicReader,
+    current_page: usize,
+    /// Temporary vertical scrolling in pixels within the current row.
+    scroll_y: f32,
     columns: usize,
     page_gap: f32,
-    right_to_left: bool,
+    pub(crate) right_to_left: bool,
     zoom: Zoom,
-    offset: f32,
-    pan_x: f32,
-    viewport: Bounds<Pixels>,
+    pub(crate) viewport: PageViewport,
     /// Pointer origin, absolute flow position, and horizontal pan at drag start.
     drag: Option<(Point<Pixels>, f32, f32)>,
     dragged: bool,
-    swipe: PageSwipe,
-    touchpad: components::TouchpadNavigation,
-    pages: PageCache<usize, PageImage>,
-    errors: HashMap<usize, String>,
+    pages: HashMap<usize, Weak<RenderImage>>,
+    /// Pin visible pixels; off-screen images belong to the shared image cache.
+    visible_images: Vec<Arc<RenderImage>>,
+    errors: HashSet<usize>,
     load_task: Option<Task<()>>,
     requested_pages: VecDeque<usize>,
-    loading_page: Option<usize>,
     page_sizes: HashMap<usize, (u32, u32)>,
-    positions: ReadingPositionWriter,
-    navigation_revision: u64,
-    history: crate::shell::history::NavigationHistory<(usize, f32, f32)>,
-    sidebar: SidebarState,
-    chrome: chrome::ChromeState,
     focus: FocusHandle,
-    sidebar_focus: FocusHandle,
-    rail_focus: FocusHandle,
-    settings_navigation: SettingsNavigation,
-    close_reader: crate::CloseReader,
-    #[cfg(feature = "kobo")]
-    device_controls: Option<AnyView>,
 }
 
-impl Focusable for ComicReaderView {
+impl Focusable for ComicDocument {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 
-impl ComicReaderView {
-    pub(crate) fn new(
-        locator: BookLocator, title: String, reader: ComicReader, initial_page: usize, offset: f32, save_progress: bool, library: Rc<LibraryClient>, close_reader: crate::CloseReader,
-        #[cfg(feature = "kobo")] device_controls: Option<AnyView>, window: &mut Window, cx: &mut Context<Self>,
-    ) -> Self {
+impl ComicDocument {
+    pub(crate) fn new(reader: ComicReader, initial_page: usize, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        let current = initial_page.min(reader.pages.len().saturating_sub(1));
+        let page = initial_page.min(reader.pages.len().saturating_sub(1));
         cx.observe_global::<ReaderSettings>(|_: &mut Self, cx| cx.notify()).detach();
-        let mut sidebar = SidebarState::from_preferences(cx);
-        if sidebar.is_visible() && !matches!(sidebar.effective_or_default(true), SidebarTab::Contents | SidebarTab::Settings) {
-            sidebar.show(SidebarTab::Contents);
-        }
-        let positions = ReadingPositionWriter::new(cx, locator.book_id(), library).with_saving_enabled(save_progress);
-        positions.watch(cx);
-        let mut view = Self {
+        let mut document = Self {
             right_to_left: reader.right_to_left,
             reader,
-            title,
-            current,
+            current_page: page,
+            scroll_y: 0.0,
             columns: 1,
             page_gap: ReaderSettings::preferences(cx).synchronized.comic_page_gap_px(),
-            zoom: if offset > 0.0 { Zoom::FitWidth } else { Zoom::FitPage },
-            offset,
-            pan_x: 0.0,
-            viewport: Bounds::default(),
+            zoom: Zoom::FitPage,
+            viewport: PageViewport::default(),
             drag: None,
             dragged: false,
-            swipe: PageSwipe::default(),
-            touchpad: components::TouchpadNavigation::default(),
-            pages: PageCache::new(DISPLAY_CACHE_BUDGET),
-            errors: HashMap::new(),
+            pages: HashMap::new(),
+            visible_images: Vec::new(),
+            errors: HashSet::new(),
             load_task: None,
             requested_pages: VecDeque::new(),
-            loading_page: None,
             page_sizes: HashMap::new(),
-            positions,
-            navigation_revision: 0,
-            history: Default::default(),
-            sidebar,
-            chrome: chrome::ChromeState::from_preferences(Component::ComicShell, ui_components::uses_mobile_reader_controls(window), cx),
             focus,
-            sidebar_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            rail_focus: cx.focus_handle().tab_stop(true),
-            settings_navigation: SettingsNavigation::new(window, cx),
-            close_reader,
-            #[cfg(feature = "kobo")]
-            device_controls,
         };
-        view.request_pages(cx);
-        view
+        document.refresh_pages(cx);
+        document
     }
 
     fn flow(&self) -> ComicLayout {
-        ComicLayout::new(&self.reader.pages, self.columns, (f32::from(self.viewport.size.width), f32::from(self.viewport.size.height)), self.zoom, self.page_gap, |index| self.page_sizes.get(&index).copied())
+        ComicLayout::new(&self.reader.pages, self.columns, (self.viewport.width, self.viewport.height), self.zoom, self.page_gap, |index| self.page_sizes.get(&index).copied())
     }
 
-    fn request_pages(&mut self, cx: &mut Context<Self>) {
+    fn refresh_pages(&mut self, cx: &mut Context<Self>) {
         let flow = self.flow();
-        let top = flow.scroll_top(self.current, self.offset);
-        self.requested_pages = flow.requested_pages(top).into_iter().filter(|index| !self.pages.contains(*index) && !self.errors.contains_key(index) && self.loading_page != Some(*index)).collect();
+        let top = flow.scroll_top(self.current_page, self.scroll_y);
+        (self.current_page, self.scroll_y) = flow.anchor(top);
+        self.viewport.pan_x = self.viewport.pan_x.clamp(0.0, self.max_pan(&flow, top));
+        let visible = flow.visible_pages(top);
+        let requested = flow.requested_pages(top);
+        self.visible_images = visible.clone().filter_map(|index| self.pages.get(&index)?.upgrade()).collect();
+        // Remember evicted prefetches until they leave this window to avoid decode loops.
+        self.pages.retain(|index, image| image.strong_count() > 0 || requested.contains(index));
+        self.requested_pages = requested.into_iter().filter(|index| !self.errors.contains(index) && self.pages.get(index).is_none_or(|image| visible.contains(index) && image.strong_count() == 0)).collect();
         if self.load_task.is_some() || self.requested_pages.is_empty() {
             return;
         }
         self.load_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let next = this.update(cx, |view, _| {
-                    let next = view.requested_pages.pop_front();
-                    view.loading_page = next;
-                    if next.is_none() {
-                        view.load_task = None;
-                    }
-                    next.map(|index| (index, view.reader.clone()))
-                });
-                let Ok(Some((index, reader))) = next else { return };
+            while let Ok(Some((index, reader))) = this.update(cx, |view, _| view.requested_pages.pop_front().map(|index| (index, view.reader.clone()))) {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
                         let bytes = reader.read_page(index).await.map_err(|error| error.to_string())?;
-                        image_decode::decode(bytes).map(|page| PageImage::from_bgra(page.pixels).with_source_size(page.width, page.height))
+                        image_decode::decode(&bytes)
                     })
                     .await;
                 if this
                     .update(cx, |view, cx| {
-                        view.loading_page = None;
                         match result {
                             Ok(page) => {
-                                gpui_image_eviction::track_image(&page.image, cx);
+                                track_image(&page.image, cx);
                                 view.page_sizes.insert(index, (page.width, page.height));
-                                let flow = view.flow();
-                                let visible = flow.visible_pages(flow.scroll_top(view.current, view.offset));
-                                let bytes = page.byte_len;
-                                view.pages.insert_protected(index, Arc::new(page), bytes, |key| visible.contains(&key));
+                                view.pages.insert(index, Arc::downgrade(&page.image));
                             }
                             Err(error) => {
                                 log::warn!("Could not display comic page {}: {error}", index + 1);
-                                view.errors.insert(index, error);
+                                view.errors.insert(index);
                             }
                         }
-                        view.clamp_position();
-                        view.request_pages(cx);
-                        cx.notify();
+                        view.position_changed(cx);
                     })
                     .is_err()
                 {
                     return;
                 }
             }
+            let _ = this.update(cx, |view, _| view.load_task = None);
         }));
     }
 
-    fn evict_pages(&mut self) {
-        let flow = self.flow();
-        let visible = flow.visible_pages(flow.scroll_top(self.current, self.offset));
-        self.pages.trim(|key| visible.contains(&key));
-    }
-
-    fn layout(&self, index: usize) -> Option<PageLayout> {
+    fn layout(&self, index: usize, row: PageRow) -> Option<PageLayout> {
         let size = self.page_sizes.get(&index).copied()?;
-        let flow = self.flow();
-        let row = flow.rows[flow.row_for_page(index)];
-        Some(PageLayout::new(size, (row.cell_width, f32::from(self.viewport.size.height)), self.zoom, 0.0, self.pan_x))
+        Some(PageLayout::new(size, (row.cell_width, self.viewport.height), self.zoom, self.viewport.pan_x))
     }
 
-    fn record_position(&self) {
+    pub(crate) fn visible_page_range(&self) -> (usize, usize) {
         let flow = self.flow();
-        let visible = flow.visible_pages(flow.scroll_top(self.current, self.offset));
-        // Whole-page mode resumes at the current page. A nonzero saved offset
-        // denotes fit-width mode in the existing comic position format.
-        let offset = if self.zoom == Zoom::FitPage { 0.0 } else { self.offset };
-        self.positions.record(StoredPosition::comic_page(self.current, offset, self.reader.pages.len(), visible.len()), self.navigation_revision);
+        let visible = flow.visible_pages(flow.scroll_top(self.current_page, self.scroll_y));
+        (visible.start, visible.end - 1)
+    }
+
+    pub(crate) fn current_page(&self) -> usize {
+        self.current_page
+    }
+
+    pub(crate) fn restore_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.current_page = page.min(self.reader.pages.len().saturating_sub(1));
+        self.scroll_y = 0.0;
+        self.viewport.pan_x = 0.0;
+        self.position_changed(cx);
     }
 
     fn max_pan(&self, flow: &ComicLayout, top: f32) -> f32 {
         flow.visible_pages(top)
             .filter_map(|index| {
-                let size = self.page_sizes.get(&index).copied()?;
-                let cell_width = flow.rows[flow.row_for_page(index)].cell_width;
-                Some((PageLayout::new(size, (cell_width, f32::from(self.viewport.size.height)), self.zoom, 0.0, 0.0).width - cell_width).max(0.0))
+                let row = flow.rows[flow.row_for_page(index)];
+                self.layout(index, row).map(|layout| (layout.width - row.cell_width).max(0.0))
             })
             .fold(0.0, f32::max)
     }
 
-    fn clamp_position(&mut self) {
-        let flow = self.flow();
-        let top = flow.scroll_top(self.current, self.offset);
-        (self.current, self.offset) = flow.anchor(top);
-        self.pan_x = self.pan_x.clamp(0.0, self.max_pan(&flow, top));
+    fn position_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_pages(cx);
+        cx.emit(PageEvent::PositionChanged { page: self.current_page, total: self.reader.pages.len(), last_visible_page: self.visible_page_range().1 });
+        cx.notify();
     }
 
-    fn move_viewport(&mut self, top: f32, pan_x: f32, cx: &mut Context<Self>) {
+    fn move_viewport(&mut self, top: f32, pan_x: f32, cx: &mut Context<Self>) -> bool {
         let flow = self.flow();
         let top = top.clamp(0.0, flow.max_scroll);
-        let (current, offset) = flow.anchor(top);
         let pan_x = pan_x.clamp(0.0, self.max_pan(&flow, top));
-        if (self.current, self.offset, self.pan_x) == (current, offset, pan_x) {
-            return;
+        let (page, scroll_y) = flow.anchor(top);
+        if (self.current_page, self.scroll_y, self.viewport.pan_x) == (page, scroll_y, pan_x) {
+            return false;
         }
-        if self.current != current {
-            self.navigation_revision += 1;
-        }
-        self.current = current;
-        self.offset = offset;
-        self.pan_x = pan_x;
-        self.record_position();
-        self.evict_pages();
-        self.request_pages(cx);
-        cx.notify();
+        self.current_page = page;
+        self.scroll_y = scroll_y;
+        self.viewport.pan_x = pan_x;
+        self.position_changed(cx);
+        true
     }
 
-    fn go_to(&mut self, page: usize, cx: &mut Context<Self>) {
-        let flow = self.flow();
+    pub(crate) fn go_to(&mut self, page: usize, cx: &mut Context<Self>) {
         let page = page.min(self.reader.pages.len().saturating_sub(1));
-        self.history.begin_jump((self.current, self.offset, self.pan_x));
-        self.move_viewport(flow.rows[flow.row_for_page(page)].top, 0.0, cx);
-        self.history.settle(&(self.current, self.offset, self.pan_x));
-        cx.notify();
+        cx.emit(PageEvent::NavigationJump { from: self.current_page });
+        self.restore_page(page, cx);
     }
 
-    fn turn(&mut self, direction: i32, cx: &mut Context<Self>) {
+    pub(crate) fn turn_page(&mut self, forward: bool, cx: &mut Context<Self>) {
         let flow = self.flow();
-        self.move_viewport(flow.scroll_top(self.current, self.offset) + direction as f32 * flow.viewport_height, self.pan_x, cx);
+        self.move_viewport(flow.scroll_top(self.current_page, self.scroll_y) + if forward { flow.viewport_height } else { -flow.viewport_height }, self.viewport.pan_x, cx);
     }
 
-    fn scroll(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+    pub(crate) fn scroll(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) -> bool {
         let flow = self.flow();
-        self.move_viewport(flow.scroll_top(self.current, self.offset) - dy, self.pan_x - dx, cx);
+        self.move_viewport(flow.scroll_top(self.current_page, self.scroll_y) - dy, self.viewport.pan_x - dx, cx)
     }
 
     fn adjust_columns(&mut self, delta: isize, cx: &mut Context<Self>) {
         let next = self.columns.saturating_add_signed(delta).clamp(1, MAX_COLUMNS);
         if next != self.columns {
             self.columns = next;
-            self.pan_x = 0.0;
-            self.clamp_position();
-            self.record_position();
-            self.evict_pages();
-            self.request_pages(cx);
-            cx.notify();
+            self.viewport.pan_x = 0.0;
+            self.position_changed(cx);
         }
     }
 
-    fn adjust_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
+    pub(crate) fn adjust_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
         if !factor.is_finite() || factor <= 0.0 || factor == 1.0 {
             return;
         }
-        if let Some(layout) = self.layout(self.current) {
+        let flow = self.flow();
+        if let Some(layout) = self.layout(self.current_page, flow.rows[flow.row_for_page(self.current_page)]) {
             self.zoom = Zoom::Fixed((layout.scale * factor).clamp(0.01, 16.0));
-            self.clamp_position();
-            self.record_position();
-            self.request_pages(cx);
-            cx.notify();
-        }
-    }
-
-    fn finish_swipe(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some((dx, dy)) = self.swipe.finish() {
-            if let Some(forward) = components::swipe_turns_forward_with_direction(gpui::point(dx, dy), window, self.right_to_left) {
-                self.turn(if forward { 1 } else { -1 }, cx);
-            }
-        }
-    }
-
-    pub(crate) fn native_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar.is_visible() && self.chrome.is_visible() {
-            self.hide_sidebar(window, cx);
-        } else if !components::has_native_back_button() && self.history.availability().0 {
-            self.navigate_history(false, window, cx);
-        } else {
-            self.close_reader(window, cx);
+            self.position_changed(cx);
         }
     }
 }
 
-impl Render for ComicReaderView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        components::sync_reader_rem_size(window, cx);
-        crate::invalidation::record_render(Component::ComicShell);
-        let theme = components::browser_theme(cx);
-        let overlay = chrome::sidebar_overlays_document(window);
-        let active_tab = if overlay { self.sidebar.effective(true) } else { Some(self.sidebar_tab()) };
-        let active_tab = active_tab.map(|tab| if matches!(tab, SidebarTab::Contents | SidebarTab::Settings) { tab } else { SidebarTab::Contents });
-        let visible = self.chrome.is_visible();
-        let active_tab = active_tab.filter(|_| visible);
-        self.chrome.sync_system_bars(visible, cx);
+impl Render for ComicDocument {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let preferences = ReaderSettings::preferences(cx);
-        let available_width = f32::from(window.viewport_size().width) - chrome::sidebar_width(active_tab.is_some(), window, cx);
-        let horizontal_margin = preferences.synchronized.comic_horizontal_margin_px().min(((available_width - 100.0) / 2.0).max(0.0));
-        let vertical_margin = preferences.synchronized.comic_vertical_margin_px().min(((f32::from(window.viewport_size().height) - 100.0) / 2.0).max(0.0));
         if self.page_gap != preferences.synchronized.comic_page_gap_px() {
             self.page_gap = preferences.synchronized.comic_page_gap_px();
-            self.clamp_position();
-            self.request_pages(cx);
+            self.position_changed(cx);
         }
         let entity = cx.entity();
         let mut document = div().id("comic-document").debug_selector(|| "comic-document".into()).size_full().relative().overflow_hidden().bg(gpui::rgb(0x242424)).track_focus(&self.focus).key_context("ComicReaderDocument");
         let flow = self.flow();
-        let scroll_top = flow.scroll_top(self.current, self.offset);
-        let visible_pages = flow.visible_pages(scroll_top);
+        let scroll_top = flow.scroll_top(self.current_page, self.scroll_y);
         for row_index in flow.visible_rows(scroll_top) {
             let row = flow.rows[row_index];
             let cell_width = row.cell_width;
             for index in row.first..row.first + row.count {
                 let slot = if self.right_to_left { row.count - 1 - (index - row.first) } else { index - row.first };
                 let cell = div().debug_selector(move || format!("comic-page-{index}")).absolute().left(px(slot as f32 * (cell_width + row.gap))).top(px(row.top - scroll_top)).w(px(cell_width)).h(px(row.height)).overflow_hidden();
-                if let Some(page) = self.pages.get(index) {
-                    let layout = PageLayout::new((page.width, page.height), (cell_width, f32::from(self.viewport.size.height)), self.zoom, 0.0, self.pan_x);
+                if let Some((image, layout)) = self.pages.get(&index).and_then(Weak::upgrade).zip(self.layout(index, row)) {
+                    track_image(&image, cx);
                     let top = (row.height - layout.height).max(0.0) * 0.5;
-                    document = document.child(cell.child(img(page.image.clone()).absolute().left(px(layout.left)).top(px(top)).w(px(layout.width)).h(px(layout.height)).bg(gpui::rgb(0xffffff))));
+                    document = document.child(cell.child(img(image).absolute().left(px(layout.left)).top(px(top)).w(px(layout.width)).h(px(layout.height)).bg(gpui::rgb(0xffffff))));
                 } else {
-                    let message = if self.errors.contains_key(&index) { format!(text!(reader::could_not_display_page), index + 1) } else { format!(text!(reader::loading_page), index + 1) };
-                    document = document.child(cell.flex().items_center().justify_center().text_color(gpui::rgb(0xffffff)).child(message).when(self.errors.contains_key(&index), |body| {
-                        body.child(components::outlined_text_button(("comic-retry", index), text!(common::retry)).on_click(cx.listener(move |view, _, _, cx| {
+                    let message = if self.errors.contains(&index) { format!(text!(reader::could_not_display_page), index + 1) } else { format!(text!(reader::loading_page), index + 1) };
+                    document = document.child(cell.flex().items_center().justify_center().text_color(gpui::rgb(0xffffff)).child(message).when(self.errors.contains(&index), |body| {
+                        body.child(components::action_button(("comic-retry", index), text!(common::retry)).on_click(cx.listener(move |view, _, _, cx| {
                             view.errors.remove(&index);
-                            view.request_pages(cx);
+                            view.refresh_pages(cx);
                         })))
                     }));
                 }
@@ -363,15 +260,10 @@ impl Render for ComicReaderView {
         let document = document
             .on_prepaint(move |bounds, _, cx| {
                 measure_target.update(cx, |view, cx| {
-                    if view.viewport != bounds {
-                        let previous = (view.current, view.offset, view.pan_x);
-                        view.viewport = bounds;
-                        view.clamp_position();
-                        if previous != (view.current, view.offset, view.pan_x) {
-                            view.record_position();
-                        }
-                        view.request_pages(cx);
-                        cx.notify();
+                    if view.viewport.bounds != bounds {
+                        view.viewport.bounds = bounds;
+                        view.viewport.resize(f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        view.position_changed(cx);
                     }
                 });
             })
@@ -379,7 +271,7 @@ impl Render for ComicReaderView {
                 MouseButton::Left,
                 cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                     view.focus.focus(window, cx);
-                    view.drag = Some((event.position, view.flow().scroll_top(view.current, view.offset), view.pan_x));
+                    view.drag = Some((event.position, view.flow().scroll_top(view.current_page, view.scroll_y), view.viewport.pan_x));
                     view.dragged = false;
                 }),
             )
@@ -416,93 +308,42 @@ impl Render for ComicReaderView {
                     view.dragged = false;
                     return;
                 }
-                let fraction = f32::from(event.position().x - view.viewport.origin.x) / f32::from(view.viewport.size.width).max(1.0);
-                if fraction < 0.25 || fraction > 0.75 {
-                    let direction = if (fraction < 0.25) != view.right_to_left { -1 } else { 1 };
-                    view.turn(direction, cx);
+                if chrome::is_page_tap(event) {
+                    cx.emit(PageEvent::PageTapped { position: event.position() });
                 }
             }))
             .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, window, cx| {
-                let (dx, dy) = match event.delta {
-                    ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
-                    ScrollDelta::Lines(delta) => (delta.x * 32.0, delta.y * 32.0),
-                    ScrollDelta::Pages(delta) => (delta.x * f32::from(view.viewport.size.width), delta.y * f32::from(view.viewport.size.height)),
+                let input = view.viewport.gestures.scroll(event, window, view.right_to_left);
+                let (delta, turn) = match input {
+                    PageScroll::Turn(forward) => {
+                        view.viewport.gestures.cancel_gesture();
+                        (None, forward)
+                    }
+                    PageScroll::Touch(delta) => {
+                        let from_edge = components::in_bottom_gesture_edge(event.position, window);
+                        let (travel, turn) = view.viewport.gestures.touch_scroll(delta, event.touch_phase, from_edge, view.right_to_left);
+                        (travel.map(|_| delta), turn)
+                    }
+                    PageScroll::Trackpad(delta) => (Some(delta), view.viewport.gestures.trackpad_turn(event, view.right_to_left)),
+                    PageScroll::Wheel(delta) => (Some(delta), None),
                 };
-                if matches!(event.delta, ScrollDelta::Pages(_)) {
-                    view.swipe.begin(false);
-                    view.swipe.push(dx, dy);
-                    view.finish_swipe(window, cx);
-                } else if window.is_touch_scroll() {
-                    if matches!(event.touch_phase, TouchPhase::Started) {
-                        view.swipe.begin(components::in_bottom_gesture_edge(event.position, window));
+                if delta.is_some_and(|delta| view.scroll(delta.x, delta.y, cx)) {
+                    if !matches!(input, PageScroll::Wheel(_)) {
+                        view.viewport.gestures.consume_pan();
                     }
-                    if matches!(event.touch_phase, TouchPhase::Cancelled) {
-                        view.swipe.cancel();
-                    }
-                    if view.swipe.push(dx, dy).is_some() {
-                        let previous = (view.current, view.offset, view.pan_x);
-                        view.scroll(dx, dy, cx);
-                        if previous != (view.current, view.offset, view.pan_x) {
-                            view.swipe.mark_panned();
-                        }
-                    }
-                    if matches!(event.touch_phase, TouchPhase::Ended) {
-                        view.finish_swipe(window, cx);
-                    }
-                } else if matches!(event.delta, ScrollDelta::Pixels(_)) || view.touchpad.is_active() || matches!(event.delta, ScrollDelta::Lines(delta) if delta.x.abs() > delta.y.abs()) {
-                    let turn = view.touchpad.update(event);
-                    let previous = (view.current, view.offset, view.pan_x);
-                    view.scroll(dx, dy, cx);
-                    if previous != (view.current, view.offset, view.pan_x) {
-                        view.touchpad.consume();
-                    } else if let Some(travel) = turn {
-                        let forward = if travel.x != 0.0 { (travel.x < 0.0) != view.right_to_left } else { travel.y < 0.0 };
-                        view.turn(if forward { 1 } else { -1 }, cx);
-                    }
-                } else {
-                    view.scroll(dx, dy, cx);
+                } else if let Some((forward, _)) = turn {
+                    view.turn_page(forward, cx);
                 }
-                view.chrome.hide_for_motion(window, cx);
+                cx.emit(PageEvent::Motion);
                 cx.stop_propagation();
             }))
-            .on_pinch(cx.listener(|view, event: &PinchEvent, window, cx| {
-                view.swipe.cancel();
-                view.touchpad.consume();
-                if event.phase != TouchPhase::Cancelled {
-                    view.adjust_zoom(1.0 + event.delta, cx);
-                    view.chrome.hide_for_motion(window, cx);
+            .on_pinch(cx.listener(|view, event: &PinchEvent, _, cx| {
+                if let Some(factor) = view.viewport.gestures.pinch(event) {
+                    view.adjust_zoom(factor, cx);
+                    cx.emit(PageEvent::Motion);
                 }
                 cx.stop_propagation();
             }));
-        let count = self.reader.pages.len();
-        let percent = book_model::pdf_page_progress(visible_pages.end - 1, count);
-        let progress_label = format!(text!(reader::percent_rounded), percent = percent);
-        let sidebar = active_tab.map(|tab| {
-            let body = self.render_panel(tab, window, cx);
-            let content = SidebarContent::new(body);
-            toolbar::reader_sidebar(self, &entity, content, theme, window, cx)
-        });
-        let surface = ReaderSurface {
-            document: self.positions.with_notice(components::reader_document_body().px(px(horizontal_margin)).py(px(vertical_margin)).bg(gpui::rgb(0x242424)).child(document).into_any_element(), theme),
-            dock: None,
-            sidebar,
-            active_tab,
-            chrome_visible: visible,
-            document_ready: true,
-            loading_focus: self.focus.clone(),
-            title: self.title.clone(),
-            chapter: format!(text!(reader::page_of_count), self.current + 1, count = count),
-            progress_label,
-            progress_fraction: percent / 100.0,
-            progress_detail: format!("{}/{count}", self.current + 1),
-            bottom_bar_id: "comic-reader-bottom-bar",
-        };
-        let touch = cx.supports_touch_input() || components::uses_mobile_reader_controls(window);
-        let interactions = chrome::surface_interactions("comic", active_tab.is_some(), touch, cx, |view: &mut Self, action, _, cx| match action {
-            chrome::SurfaceAction::PreviousPage => view.turn(-1, cx),
-            chrome::SurfaceAction::NextPage => view.turn(1, cx),
-            chrome::SurfaceAction::ToggleChrome => {}
-        });
-        crate::shell::page::reader_surface(self, surface, theme, window, cx).children(interactions)
+        document
     }
 }

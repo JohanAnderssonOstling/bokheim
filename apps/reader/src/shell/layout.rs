@@ -1,155 +1,179 @@
-//! Reader sidebar layout and divider dragging.
+//! Common reader page assembly and action routing.
 
+use book_model::page_progress;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, InspectorElementId, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, RenderOnce, Style, Window, div, px};
-use gpui_component::ElementExt;
-use ui_components::browser_theme;
+use gpui::{AnyElement, ClickEvent, Context, Div, Stateful, Window};
+#[cfg(all(not(feature = "mobile"), any(target_family = "wasm", target_os = "linux", target_os = "macos", target_os = "windows")))]
+use gpui::{MouseButton, NavigationDirection};
+use gpui_component::menu::{ContextMenuExt, OpenContextMenu};
+use gpui_component::Theme;
+use ui_components as components;
+use ui_text::text;
 
-use super::chrome::set_sidebar_width;
+use super::{chrome, screenshot::Screenshot};
+use crate::settings::{ReaderSettings, SidebarTab};
+use crate::shell::input;
+use crate::shell::reader::{Document, ReaderView};
+use crate::{
+    CloseSearch, DecreaseScale, FocusReaderSearch, IncreaseScale, NavigateBack, NavigateForward, NextLine, NextPage, OpenReaderSettings, PreviousLine, PreviousPage, ReturnToLibrary, RevealReaderChrome, ToggleFullscreen, ToggleNotes,
+    ToggleSearch, ToggleSidebar, ToggleToc, ToggleTts,
+};
 
-const READER_SIDEBAR_MIN_WIDTH: f32 = 260.0;
-const READER_SIDEBAR_MAX_WIDTH: f32 = 520.0;
-
-pub(super) fn clamp_reader_sidebar_width(width: f32) -> f32 {
-    width.clamp(READER_SIDEBAR_MIN_WIDTH, READER_SIDEBAR_MAX_WIDTH)
+pub(crate) struct DocumentFrame {
+    pub(crate) document: Stateful<Div>,
+    pub(crate) chapter: String,
+    pub(crate) progress_fraction: f32,
+    pub(crate) progress_detail: String,
 }
 
-struct ReaderSplitState {
-    width: f32,
-    /// The rail's width, which sits left of the resizable panel.
-    rail: f32,
-    bounds: Bounds<Pixels>,
-    resizing: bool,
-}
-
-impl ReaderSplitState {
-    fn new(width: f32) -> Self {
-        Self { width: clamp_reader_sidebar_width(width), rail: 0.0, bounds: Bounds::default(), resizing: false }
+impl DocumentFrame {
+    pub(crate) fn for_pages(document: Stateful<Div>, chapter: String, visible_pages: Option<(usize, usize)>, count: usize) -> Self {
+        let percent = visible_pages.map_or(0.0, |(_, last)| page_progress(last, count));
+        let progress_detail = match visible_pages {
+            None => format!("0/{count}"),
+            Some((first, last)) if first == last => format!("{}/{count}", first + 1),
+            Some((first, last)) => format!(text!(reader::page_count), first + 1, last + 1, page_count = count),
+        };
+        Self { document, chapter, progress_fraction: percent / 100.0, progress_detail }
     }
 }
 
-/// A reader-specific two-pane layout whose sidebar has an absolute pixel width.
-///
-/// Unlike a proportional resizable panel group, window resizing never changes
-/// the sidebar width. Only dragging the divider updates it.
-#[derive(IntoElement)]
-struct ReaderSplit {
-    sidebar: AnyElement,
-    document: AnyElement,
-    /// The panel's width; the rail is added on top of it.
-    width: f32,
-    rail: f32,
-}
-
-impl RenderOnce for ReaderSplit {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = browser_theme(cx);
-        let requested_width = clamp_reader_sidebar_width(self.width);
-        let state = window.use_keyed_state("reader-layout", cx, |_, _| ReaderSplitState::new(requested_width));
-        let rail = self.rail;
-        state.update(cx, |state, _| {
-            state.rail = rail;
-            if !state.resizing && (state.width - requested_width).abs() >= 0.5 {
-                state.width = requested_width;
-            }
+impl ReaderView {
+    pub(crate) fn render_pdf_document(&mut self, sidebar_visible: bool, theme: components::BrowserTheme, window: &mut Window, cx: &mut Context<Self>) -> DocumentFrame {
+        let preferences = ReaderSettings::preferences(cx);
+        let page_gap = preferences.synchronized.pdf_page_gap_px();
+        let ruler_style = preferences.pdf_reading_ruler;
+        let ruler_lines = preferences.pdf_reading_ruler_lines;
+        let (horizontal_margin, vertical_margin) = chrome::fixed_page_margins(preferences.synchronized.pdf_horizontal_margin_px(), preferences.synchronized.pdf_vertical_margin_px(), sidebar_visible, window, cx);
+        let selection_handles_visible = self.dictionary.is_none() && self.annotations.session.selected().is_none() && !sidebar_visible;
+        self.document.pdf().update(cx, |pdf, cx| {
+            pdf.set_selection_handles_visible(selection_handles_visible, cx);
+            pdf.set_reading_ruler(ruler_style, ruler_lines, theme.accent, cx);
+            pdf.set_page_gap(page_gap, cx);
         });
-        let width = state.read(cx).width + rail;
-
-        let start_resize = state.clone();
-        let track_bounds = state.clone();
-        div()
-            .id("reader-layout")
-            .relative()
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .overflow_hidden()
-            .child(div().h_full().w(px(width)).min_w(px(width)).max_w(px(width)).flex_none().min_h_0().overflow_hidden().child(self.sidebar))
-            .child(div().h_full().min_h_0().min_w_0().flex_1().overflow_hidden().child(self.document))
-            // The divider is the sidebar's only outer boundary. Keep it a
-            // single `theme.rule` line, matching the sidebar header, tabs,
-            // and controls; the former sidebar border plus this handle made
-            // a visibly heavier two-tone seam.
-            .child(div().id("reader-resize-handle").absolute().top_0().left(px(width - 4.0)).h_full().w(px(9.0)).cursor_col_resize().flex().justify_center().child(div().h_full().w(px(1.0)).bg(theme.rule)).on_mouse_down(
-                MouseButton::Left,
-                move |_, _, cx| {
-                    cx.stop_propagation();
-                    start_resize.update(cx, |state, cx| {
-                        state.resizing = true;
-                        cx.notify();
-                    });
-                },
-            ))
-            .on_prepaint(move |bounds, _, cx| {
-                track_bounds.update(cx, |state, _| state.bounds = bounds);
-            })
-            .child(ReaderSplitEventSink { state })
-    }
-}
-
-struct ReaderSplitEventSink {
-    state: Entity<ReaderSplitState>,
-}
-
-impl IntoElement for ReaderSplitEventSink {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for ReaderSplitEventSink {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, Self::RequestLayoutState) {
-        (window.request_layout(Style::default(), None, cx), ())
-    }
-
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut Self::RequestLayoutState, _: &mut Window, _: &mut App) -> Self::PrepaintState {}
-
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut Self::RequestLayoutState, _: &mut Self::PrepaintState, window: &mut Window, _cx: &mut App) {
-        let move_state = self.state.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-            if !phase.bubble() || !move_state.read(cx).resizing {
-                return;
-            }
-            let bounds = move_state.read(cx).bounds;
-            let rail = move_state.read(cx).rail;
-            let width = clamp_reader_sidebar_width(f32::from(event.position.x - bounds.left()) - rail);
-            move_state.update(cx, |state, cx| {
-                if (state.width - width).abs() >= 0.5 {
-                    state.width = width;
-                    cx.notify();
+        let (visible_pages, page_count) = {
+            let pdf = self.document.pdf().read(cx);
+            (pdf.visible_page_range(), pdf.page_count())
+        };
+        let section_title = self.toc.active_title().unwrap_or(&self.title).to_owned();
+        let document = components::reader_content()
+            .id("pdf-reader-document")
+            .child(self.document.pdf().clone())
+            .px(horizontal_margin)
+            .py(vertical_margin)
+            .bg(theme.page_bg)
+            .on_click(cx.listener(|reader, event, window, cx| {
+                if chrome::is_page_tap(event) {
+                    reader.dismiss_context_actions(cx);
+                    reader.handle_document_tap(event.position(), window, cx);
                 }
-            });
-        });
-
-        let end_state = self.state.clone();
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-            if !phase.bubble() || !end_state.read(cx).resizing {
-                return;
-            }
-            let width = end_state.read(cx).width;
-            end_state.update(cx, |state, cx| {
-                state.resizing = false;
-                cx.notify();
-            });
-            set_sidebar_width(width, cx);
-        });
+            }))
+            .on_aux_click(cx.listener(|reader, event: &ClickEvent, window, cx| {
+                if event.is_secondary() && components::uses_mobile_reader_controls(window) {
+                    reader.open_selection_context_sheet(cx);
+                }
+            }))
+            .on_long_press(cx.listener(|reader, _, _, cx| {
+                reader.open_selection_context_sheet(cx);
+                cx.stop_propagation();
+            }));
+        let document = if components::uses_mobile_reader_controls(window) {
+            document.on_action(cx.listener(|reader, _: &OpenContextMenu, _, cx| reader.open_selection_context_sheet(cx))).into_any_element()
+        } else {
+            let context_target = cx.entity();
+            document.context_menu(move |menu, window, cx| context_target.read(cx).selection_context_actions(false, cx).popup(menu, &context_target, window)).into_any_element()
+        };
+        let body = components::reader_document_body().id("pdf-reader-document-surface").child(document);
+        DocumentFrame::for_pages(body, section_title, visible_pages, page_count)
     }
-}
 
-pub(super) fn reader_split(sidebar: impl IntoElement, document: impl IntoElement, sidebar_width: f32, rail: f32) -> impl IntoElement {
-    ReaderSplit { sidebar: sidebar.into_any_element(), document: document.into_any_element(), width: sidebar_width, rail }
+    pub(crate) fn render_page(&self, document: DocumentFrame, dock: Option<AnyElement>, sidebar: Option<AnyElement>, theme: components::BrowserTheme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let chrome_visible = self.controls.chrome_visible;
+        let active_tab = sidebar.as_ref().map(|_| self.sidebar_tab());
+        self.controls.sync_system_bars(cx);
+        let DocumentFrame { document, chapter, progress_fraction, progress_detail } = document;
+        let document = document.into_any_element();
+        let window_title = components::reader_window_title(&self.title, &chapter);
+        let cached_title = window.use_keyed_state("reader-window-title", cx, |_, _| String::new());
+        if cached_title.read(cx) != &window_title {
+            window.set_window_title(&window_title);
+            cached_title.update(cx, |cached, _| *cached = window_title);
+        }
+        let mobile = components::uses_mobile_reader_controls(window);
+        let document = if window.supports_region_capture() || crate::windows::native_windows_available() {
+            components::reader_document_body()
+                .id("reader-screenshot-document")
+                .debug_selector(|| "reader-screenshot-document".into())
+                .when(matches!(self.screenshot, Screenshot::Dragging(_)), |document| document.cursor(gpui::CursorStyle::Crosshair))
+                // Register capture listeners before the document's listeners, including
+                // on the first frame before a drag has caused any redraw.
+                .child(input::document_pointer_input(cx))
+                .child(document)
+                .children(self.screenshot.overlay(window.mouse_position(), theme))
+                .into_any_element()
+        } else {
+            document
+        };
+        let history_controls = if mobile && chrome_visible && sidebar.is_none() { self.render_history_controls(theme, cx) } else { Vec::new() };
+        let document = components::reader_document_layer(document, history_controls).into_any_element();
+
+        let typography = Theme::global(cx);
+        let page = components::app_page(typography.font_family.clone(), typography.font_size, theme).key_context("Reader");
+        #[cfg(all(not(feature = "mobile"), any(target_family = "wasm", target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let page = [(NavigationDirection::Back, false), (NavigationDirection::Forward, true)].into_iter().fold(page, |page, (direction, forward)| {
+            page.on_mouse_down(
+                MouseButton::Navigate(direction),
+                cx.listener(move |reader, _, window, cx| {
+                    if components::mouse_navigation_enabled() {
+                        reader.navigate_history(forward, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+        });
+        let page = page
+            .on_action(cx.listener(|reader, _: &NavigateBack, window, cx| reader.navigate_history(false, window, cx)))
+            .on_action(cx.listener(|reader, _: &NavigateForward, window, cx| reader.navigate_history(true, window, cx)))
+            .on_action(cx.listener(|reader, _: &PreviousPage, window, cx| reader.turn_page(false, window, cx)))
+            .on_action(cx.listener(|reader, _: &NextPage, window, cx| reader.turn_page(true, window, cx)))
+            .on_action(cx.listener(|reader, _: &PreviousLine, window, cx| reader.step_line(false, window, cx)))
+            .on_action(cx.listener(|reader, _: &NextLine, window, cx| reader.step_line(true, window, cx)))
+            .on_action(cx.listener(|reader, _: &ToggleSidebar, window, cx| reader.toggle_sidebar_controls(window, cx)))
+            .on_action(cx.listener(|reader, _: &ToggleToc, window, cx| reader.show_contents(window, cx)))
+            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
+            .on_action(cx.listener(|reader, _: &RevealReaderChrome, _, cx| reader.controls.set_chrome_visible(true, cx)))
+            .on_action(cx.listener(|reader, _: &ToggleNotes, window, cx| reader.toggle_sidebar_tab(SidebarTab::Notes, window, cx)))
+            .on_action(cx.listener(|reader, _: &ToggleTts, _, cx| reader.press_tts(cx)))
+            .on_action(cx.listener(|reader, _: &FocusReaderSearch, window, cx| reader.focus_search(window, cx)))
+            .on_action(cx.listener(|reader, _: &OpenReaderSettings, window, cx| reader.select_sidebar_tab(SidebarTab::Settings, window, cx)))
+            .on_action(cx.listener(|reader, _: &ToggleSearch, window, cx| reader.focus_search(window, cx)))
+            .on_action(cx.listener(|reader, _: &CloseSearch, window, cx| reader.hide_sidebar(window, cx)))
+            .on_action(cx.listener(|reader, _: &IncreaseScale, _, cx| reader.adjust_scale(true, cx)))
+            .on_action(cx.listener(|reader, _: &DecreaseScale, _, cx| reader.adjust_scale(false, cx)))
+            .on_action(cx.listener(|reader, _: &ReturnToLibrary, window, cx| reader.return_to_library(window, cx)));
+        if !mobile {
+            let rail = self.render_rail(progress_fraction, progress_detail, theme, window, cx);
+            let sidebar = sidebar.map(|sidebar| (sidebar, chrome::fitted_sidebar_width(window, cx)));
+            return components::reader_desktop_page(page, rail.into_any_element(), document, dock, sidebar, chrome::set_sidebar_width);
+        }
+        let top_bar = chrome_visible.then(|| self.render_top_bar(chapter, progress_fraction, theme, cx));
+        let bottom_bar = chrome_visible.then(|| {
+            let id = match self.document {
+                Document::Epub(_) => "epub-reader-bottom-bar",
+                Document::Pdf(_) => "pdf-reader-bottom-bar",
+                Document::Comic(_) => "comic-reader-bottom-bar",
+            };
+            self.render_bottom_bar(id, theme, window, cx)
+        });
+        let partial_sheet = active_tab == Some(SidebarTab::Settings);
+
+        let dismiss = cx.listener(|reader, event, window, cx| {
+            cx.stop_propagation();
+            if chrome::is_page_tap(event) {
+                reader.hide_sidebar(window, cx);
+            }
+        });
+        components::reader_mobile_page(page, document, dock, sidebar.map(|sheet| (sheet, partial_sheet)), top_bar, bottom_bar, theme, window, dismiss)
+    }
 }

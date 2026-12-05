@@ -3,7 +3,7 @@ use crate::failure::{failure, failure_details, input};
 use library_model::{AnnotationExportFailureKind as Kind, AnnotationExportFormat};
 use md5::{Digest, Md5};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -297,9 +297,8 @@ mod tests {
     use content_address::{BookId, ContentHash};
     use library_database::{Database, ImportCommit};
     use library_files::AssetStore;
-    use library_model::{AnnotationExportConflict, AnnotationExportOptions, AnnotationExportOutcome, PublishedStagedBook};
+    use library_model::{AnnotationExportOptions, AnnotationExportOutcome, LibraryId, PublishedStagedBook, ROOT_DIR_ID};
     use std::io::Cursor;
-    use sync_common::{LibraryId, ROOT_DIR_ID};
 
     #[test]
     fn readest_partial_hash_matches_upstream_sample_boundaries() {
@@ -405,57 +404,50 @@ mod tests {
         fs::write(&readest_path, json!({"schemaVersion":3,"updatedAt":1,"progress":[7,20],"location":"readest position","viewSettings":{"fontSize":19},"booknotes":notes}).to_string()).unwrap();
         let library = LibraryId::new_v4();
         let checksum = ContentHash::from(blake3::hash(bytes));
-        let book = BookId::for_local_content(checksum);
+        let book = BookId::from_initial_content(checksum);
         let database = Database::open(temp.path().join("library.sqlite3")).unwrap();
-        database.initialize_library_for(library).await.unwrap();
-        database
-            .commit_import(ImportCommit {
-                source_identity: None,
-                byte_checksum: Some(checksum),
-                audiobook_content_hash: None,
-                parent_id: ROOT_DIR_ID,
-                file_name: "Book.epub".into(),
-                format: BookFormat::Epub,
-                book_id: book,
-                size_bytes: bytes.len() as u64,
-                inspection_version: 1,
-                inspection: Some(InspectedBook { metadata: BookRecord { metadata: BookDetails { title: "Book".into(), ..Default::default() }, description: String::new() }, pdf: None, audiobook: None, toc: vec![] }),
-                published: PublishedStagedBook { name: "Book.epub".into(), relative_path: "/Book.epub".into(), published: true, fingerprint: Some(1) },
-                request_thumbnail: false,
-                restore_paths: vec![],
-            })
-            .await
-            .unwrap();
-        database
-            .upsert_annotation(&Annotation {
-                id: "bokheim-note".into(),
-                book_id: book,
-                anchor: AnnotationAnchor::epub_publication_cfi("epubcfi(/6/2!/4/2/1:3)"),
-                exact_text: "From Bokheim".into(),
-                note: "Own note".into(),
-                style: AnnotationStyle::Strikethrough,
-                color: 0xffcc00,
-                created_at: 20,
-                modified_at: 21,
-                toc_ordinal: None,
-                progress: None,
-                deleted: false,
-            })
-            .await
-            .unwrap();
-        let assets = AssetStore::open(root.to_str().unwrap()).unwrap();
-        let output = temp.path().join("exports");
-        let options = AnnotationExportOptions {
-            destination: output.clone(),
-            formats: vec![AnnotationExportFormat::Markdown, AnnotationExportFormat::Foliate, AnnotationExportFormat::Readest],
-            install_readers: true,
-            conflict: AnnotationExportConflict::Replace,
-            overrides: vec![],
+        database.run(move |database| database.initialize_library()).await.unwrap();
+        let owned_import = ImportCommit {
+            source_identity: None,
+            byte_checksum: Some(checksum),
+            audiobook_content_hash: None,
+            parent_id: ROOT_DIR_ID,
+            format: BookFormat::Epub,
+            book_id: book,
+            size_bytes: bytes.len() as u64,
+            inspection_version: 1,
+            inspection: Some(InspectedBook { metadata: BookRecord { metadata: BookDetails { title: "Book".into(), ..Default::default() }, description: String::new() }, pdf: None, audiobook: None, toc: vec![] }),
+            published: PublishedStagedBook { physical_size_bytes: None, name: "Book.epub".into(), relative_path: "/Book.epub".into(), published: true, fingerprint: Some(1) },
+            request_thumbnail: false,
+            restore_paths: vec![],
         };
-        let before = database.sync_outbox_watermark().await.unwrap();
+        database.run(move |database| database.commit_import(owned_import, None, None)).await.unwrap();
+        let owned_value = (*(&Annotation {
+            kind: book_model::AnnotationKind::Passage,
+            source: book_model::AnnotationSource::User,
+            recurrence: None,
+            id: "bokheim-note".into(),
+            book_id: book,
+            anchor: AnnotationAnchor::epub_publication_cfi("epubcfi(/6/2!/4/2/1:3)"),
+            exact_text: "From Bokheim".into(),
+            note: "Own note".into(),
+            style: AnnotationStyle::Strikethrough,
+            color: 0xffcc00,
+            created_at: 20,
+            modified_at: 21,
+            toc_ordinal: None,
+            progress: None,
+            deleted: false,
+        }))
+            .clone();
+        database.run(move |database| database.upsert_annotation(&owned_value)).await.unwrap();
+        let assets = AssetStore::open(root.to_str().unwrap(), &root.join(".bokheim/private-assets")).unwrap();
+        let output = temp.path().join("exports");
+        let options = AnnotationExportOptions { destination: output.clone(), formats: vec![AnnotationExportFormat::Markdown, AnnotationExportFormat::Foliate, AnnotationExportFormat::Readest], install_readers: true };
+        let before = database.run(move |database| database.sync_outbox_watermark()).await.unwrap();
         for _ in 0..2 {
             let catalog = ReaderProfiles::from_directories(vec![foliate_root.clone()], vec![(readest_root.clone(), temp.path().join("config"))]).unwrap();
-            let mut books = database.annotation_export_snapshot().await.unwrap();
+            let mut books = database.run(move |database| database.annotation_export_snapshot()).await.unwrap();
             let plan = crate::plan(library, &books, &options).unwrap();
             let report = crate::native::export_with_profiles(&database, &assets, library, options.clone(), &mut books, plan, Some(catalog)).await.unwrap();
             assert!(report.results.iter().all(|result| matches!(result.outcome, AnnotationExportOutcome::Written)), "{report:?}");

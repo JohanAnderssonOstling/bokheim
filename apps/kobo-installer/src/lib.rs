@@ -1,8 +1,7 @@
-use ui_text::text;
+use ui_text::{path_label, text};
 
 use kobo_package::{MENU_CONFIGURATION as NICKEL_MENU_CONFIGURATION_PATH, REQUIRED_FILES as REQUIRED_INSTALLED_FILES};
 use kobo_package::{Policy, destination, inspect, visit};
-use path_label::path_label;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

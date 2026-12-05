@@ -1,6 +1,6 @@
 //! Dictionary ownership and direct async access, shared by clients using one root.
 use crate::{Client, ClientFuture, DictionaryDownloads, DictionaryImport, DictionaryInfo, DictionaryLookup, DictionarySnapshot, DictionaryStore, OperationResult as Result};
-use client_platform_runtime::executor::BackendExecutor;
+use client_platform_runtime::executor;
 #[cfg(target_arch = "wasm32")]
 use client_platform_runtime::file_storage::StorageLock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -11,9 +11,9 @@ use std::{
     path::PathBuf,
     sync::{Arc, Weak},
 };
-use tokio::sync::watch;
 #[cfg(target_arch = "wasm32")]
 use tokio::sync::OnceCell;
+use tokio::sync::watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -25,14 +25,13 @@ struct Inner {
     #[cfg(target_arch = "wasm32")]
     root: PathBuf,
     store: Arc<DictionaryStore>,
-    executor: BackendExecutor,
     #[cfg(target_arch = "wasm32")]
     notifications: OnceCell<web::Notifications>,
 }
 #[derive(Clone)]
 pub struct LocalClient(Arc<Inner>);
 impl LocalClient {
-    pub fn new(root: impl Into<PathBuf>, executor: BackendExecutor) -> Self {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let open = |clients: &mut HashMap<PathBuf, Weak<Inner>>| {
             clients.retain(|_, client| client.strong_count() > 0);
@@ -44,7 +43,6 @@ impl LocalClient {
                 store: Arc::new(DictionaryStore::open(&root)),
                 #[cfg(target_arch = "wasm32")]
                 root: root.clone(),
-                executor,
                 #[cfg(target_arch = "wasm32")]
                 notifications: OnceCell::new(),
             });
@@ -65,7 +63,7 @@ impl LocalClient {
     }
     async fn write<T, F: Future<Output = Result<T>>>(&self, operation: impl FnOnce(Arc<DictionaryStore>) -> F) -> Result<T> {
         let state = self.state().await?;
-        state.executor.with_io_context(async {
+        executor::with_io_context(async {
             #[cfg(target_arch = "wasm32")]
             let _write = StorageLock::acquire(&state.root).await?;
             let outcome = operation(state.store.clone()).await;
@@ -81,19 +79,19 @@ impl Client for LocalClient {
     fn list(&self) -> ClientFuture<'_, Vec<DictionaryInfo>> {
         Box::pin(async move {
             let state = self.state().await?;
-            state.executor.with_io_context(state.store.list()).await
+            executor::with_io_context(state.store.list()).await
         })
     }
     fn snapshot(&self, languages: Vec<String>) -> ClientFuture<'_, DictionarySnapshot> {
         Box::pin(async move {
             let state = self.state().await?;
-            state.executor.with_io_context(state.store.snapshot(&languages)).await
+            executor::with_io_context(state.store.snapshot(&languages)).await
         })
     }
     fn downloads(&self, languages: Vec<String>) -> ClientFuture<'_, DictionaryDownloads> {
         Box::pin(async move {
             let state = self.state().await?;
-            state.executor.with_io_context(state.store.downloads(&languages)).await
+            executor::with_io_context(state.store.downloads(&languages)).await
         })
     }
     fn download(&self, id: String) -> ClientFuture<'_, Vec<DictionaryInfo>> {
@@ -114,7 +112,7 @@ impl Client for LocalClient {
     fn lookup(&self, query: String, languages: Vec<String>) -> ClientFuture<'_, DictionaryLookup> {
         Box::pin(async move {
             let state = self.state().await?;
-            state.executor.with_io_context(state.store.lookup(query, languages)).await
+            executor::with_io_context(state.store.lookup(query, languages)).await
         })
     }
 }

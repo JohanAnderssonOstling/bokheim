@@ -1,8 +1,8 @@
-use crate::{
-    building_path, dump_date, error, fs, open_library_id, params, valid_open_library_description, AuthorRecord, BTreeSet, Connection, EditionRecord, KeyReference, MetadataError, OptionalExtension, Path, SystemTime,
-    WorkRecord, BUILDER_SCHEMA_VERSION, IMPORT_CACHE_KIB, LCC_SCHEME, MAX_NOTATION_BYTES, SCHEMA_VERSION, UNIX_EPOCH,
-};
 use super::pipeline::read_open_library_resumable;
+use crate::{
+    building_path, dump_date, error, fs, open_library_id, params, valid_open_library_description, AuthorRecord, BTreeSet, Connection, EditionRecord, KeyReference, MetadataError, OptionalExtension, Path, SystemTime, WorkRecord,
+    BUILDER_SCHEMA_VERSION, IMPORT_CACHE_KIB, LCC_SCHEME, MAX_NOTATION_BYTES, SCHEMA_VERSION, UNIX_EPOCH,
+};
 use metadata_contract::{classification_consensus_notation, ClassificationScheme};
 
 pub fn import_snapshot(editions_path: &Path, works_path: &Path, authors_path: &Path, output_path: &Path, record_limit: Option<usize>) -> Result<(), MetadataError> {
@@ -20,7 +20,7 @@ pub fn import_subject_editions(editions_path: &Path, works_path: &Path, authors_
 
 fn import_snapshot_mode(editions_path: &Path, works_path: &Path, authors_path: &Path, output_path: &Path, record_limit: Option<usize>, subjects_only: bool) -> Result<(), MetadataError> {
     if output_path.exists() {
-        return Err(MetadataError(format!("output already exists: {}", output_path.display())));
+        return Err(MetadataError::from(format!("output already exists: {}", output_path.display())));
     }
     let building_path = building_path(output_path);
     let resuming = building_path.exists();
@@ -33,7 +33,7 @@ fn import_snapshot_mode(editions_path: &Path, works_path: &Path, authors_path: &
         validate_import_inputs(&connection, &building_path, editions_path, works_path, authors_path, record_limit)?;
         let saved_mode: i64 = connection.query_row("SELECT value FROM metadata_metric WHERE name='subject_editions_only'", [], |r| r.get(0)).map_err(error)?;
         if saved_mode != i64::from(subjects_only) {
-            return Err(MetadataError("unfinished snapshot uses a different edition selection mode".into()));
+            return Err(MetadataError::from("unfinished snapshot uses a different edition selection mode"));
         }
         println!("resuming metadata snapshot build {}", building_path.display());
     } else {
@@ -84,7 +84,7 @@ fn import_snapshot_mode(editions_path: &Path, works_path: &Path, authors_path: &
             connection.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;").map_err(error)?;
             let integrity: String = connection.query_row("PRAGMA integrity_check", (), |row| row.get(0)).map_err(error)?;
             if integrity != "ok" {
-                return Err(MetadataError(format!("metadata database integrity check failed: {integrity}")));
+                return Err(MetadataError::from(format!("metadata database integrity check failed: {integrity}")));
             }
             connection.execute("INSERT INTO import_checkpoint(phase,records_read,completed) VALUES('snapshot_finalize',0,1) ON CONFLICT(phase) DO UPDATE SET completed=1", ()).map_err(error)?;
         }
@@ -121,7 +121,7 @@ pub(crate) fn register_import_inputs(connection: &Connection, editions: &Path, w
 pub(crate) fn validate_import_inputs(connection: &Connection, building: &Path, editions: &Path, works: &Path, authors: &Path, record_limit: Option<usize>) -> Result<(), MetadataError> {
     let builder_version = connection.query_row("SELECT value FROM metadata_metric WHERE name='builder_schema_version'", (), |row| row.get::<_, i64>(0)).optional().map_err(error)?;
     if builder_version != Some(BUILDER_SCHEMA_VERSION) {
-        return Err(MetadataError(format!(
+        return Err(MetadataError::from(format!(
             "unfinished snapshot {} uses builder schema {}; current builder schema v{BUILDER_SCHEMA_VERSION} must be rebuilt from its pinned inputs after the stale building file is removed",
             building.display(),
             builder_version.map_or_else(|| "unknown".to_owned(), |version| format!("v{version}")),
@@ -130,16 +130,16 @@ pub(crate) fn validate_import_inputs(connection: &Connection, building: &Path, e
     let expected_limit = record_limit.map(i64::try_from).transpose().map_err(error)?;
     let settings = connection
         .query_row("SELECT record_limit FROM import_setting WHERE singleton=1", (), |row| row.get::<_, Option<i64>>(0))
-        .map_err(|failure| MetadataError(format!("unfinished snapshot cannot be resumed (missing compatible checkpoint schema): {failure}")))?;
+        .map_err(|failure| MetadataError::from(format!("unfinished snapshot cannot be resumed (missing compatible checkpoint schema): {failure}")))?;
     if settings != expected_limit {
-        return Err(MetadataError("unfinished snapshot was created with a different record limit".to_owned()));
+        return Err(MetadataError::from("unfinished snapshot was created with a different record limit".to_owned()));
     }
     for (name, path) in [("editions", Some(editions)), ("works", Some(works)), ("authors", Some(authors))] {
         let Some(path) = path else { continue };
         let identity = import_input_identity(path)?;
         let stored = connection.query_row("SELECT path,size_bytes,modified_ms FROM import_input WHERE name=?1", [name], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).optional().map_err(error)?;
         if stored.as_ref() != Some(&identity) {
-            return Err(MetadataError(format!("cannot resume: {name} dump path, size, or modification time changed")));
+            return Err(MetadataError::from(format!("cannot resume: {name} dump path, size, or modification time changed")));
         }
     }
     Ok(())
@@ -169,6 +169,9 @@ pub(crate) fn import_editions(connection: &mut Connection, path: &Path, limit: O
 fn import_editions_mode(connection: &mut Connection, path: &Path, limit: Option<usize>, subjects_only: bool) -> Result<usize, MetadataError> {
     let count = read_open_library_resumable::<EditionRecord>(connection, path, limit, "editions", |transaction, records| {
         let mut edition_insert = transaction.prepare_cached("INSERT INTO edition_stage(edition_id,work_id) VALUES(?1,?2)").map_err(error)?;
+        let mut description_insert = transaction.prepare_cached("INSERT OR REPLACE INTO edition_description(edition_id,description) VALUES(?1,?2)").map_err(error)?;
+        let mut description_work_insert = transaction.prepare_cached("INSERT OR IGNORE INTO edition_description_work VALUES(?1,?2)").map_err(error)?;
+        let mut description_isbn_insert = transaction.prepare_cached("INSERT OR IGNORE INTO edition_description_isbn VALUES(?1,?2)").map_err(error)?;
         let mut isbn_insert = transaction.prepare_cached("INSERT INTO edition_isbn_stage(isbn13,edition_id) VALUES(?1,?2)").map_err(error)?;
         let mut bibliography_insert = transaction.prepare_cached("INSERT INTO edition_bibliography_stage(edition_id,title,normalized_title,book_year) VALUES(?1,?2,?3,?4)").map_err(error)?;
         let mut publisher_insert = transaction.prepare_cached("INSERT INTO edition_publisher_stage(edition_id,position,name,normalized_name) VALUES(?1,?2,?3,?4)").map_err(error)?;
@@ -179,6 +182,17 @@ fn import_editions_mode(connection: &mut Connection, path: &Path, limit: Option<
             let Some(edition_id) = open_library_id(&record.key, 'M') else { continue };
             let mut isbns = BTreeSet::new();
             isbns.extend(record.isbn_10.iter().chain(&record.isbn_13).filter_map(|isbn| crate::Isbn13::parse(isbn)));
+            // Description coverage is independent of ISBN/LCC admission.
+            if let Some(description) = record.description.as_deref().and_then(valid_open_library_description) {
+                description_insert.execute(params![edition_id, description]).map_err(error)?;
+                let works = record.works.iter().filter_map(|work| open_library_id(&work.key, 'W')).filter(|id| *id > 0).collect::<BTreeSet<_>>();
+                if works.len() == 1 {
+                    description_work_insert.execute(params![works.first().expect("one work"), edition_id]).map_err(error)?;
+                }
+                for isbn in &isbns {
+                    description_isbn_insert.execute(params![isbn, edition_id]).map_err(error)?;
+                }
+            }
             if subjects_only && !isbns.is_empty() {
                 continue;
             }

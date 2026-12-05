@@ -1,9 +1,9 @@
 //! Text and events shared by native and browser narration.
-use crate::SpeechError;
-use std::ops::Range;
+use crate::{NarrationVoice, SpeechError};
+use serde::Deserialize;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeechFailure {
     Interrupted,
@@ -14,74 +14,47 @@ pub enum SpeechFailure {
     ServiceUnavailable,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SpeechEvent {
-    Requested { generation: u64, index: usize, glyph_start: u32, max_chars: usize },
-    Started { generation: u64, index: usize, glyph_ranges: Vec<Range<u32>> },
+    Requested { generation: u64, index: usize, cursor: u32, max_chars: usize },
+    Started { generation: u64, index: usize, marker: u64 },
     Finished { generation: u64 },
     Failed { generation: u64, failure: SpeechFailure, message: SpeechError },
-    Remote { generation: u64, command: SpeechControl },
+    Selected { generation: u64, index: usize },
+    TransportChanged { generation: u64 },
+    Stopped { generation: u64 },
 }
 
-#[derive(Clone, Debug)]
-pub enum SpeechControl {
-    Pause,
-    Resume,
-    Stop,
-    Item { generation: u64, index: usize },
-}
-
-/// Original fragment text plus the reader's block boundary. Multiple fragments
-/// can belong to one paragraph or list item without introducing extra pauses.
-#[derive(Clone, Debug)]
-pub struct SpeechPassage {
-    pub(crate) text: Arc<str>,
-    pub(crate) ends_block: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) position: Option<ChunkPosition>,
-}
-
-/// A bounded piece of original text and its source position, extracted together
-/// by the reader. `next_glyph` is absent at the logical item's end.
-#[derive(Debug)]
-pub struct SpeechChunk {
-    pub text: String,
-    pub glyph_ranges: Vec<Range<u32>>,
-    pub next_glyph: Option<u32>,
-}
-
-#[derive(Clone, Debug)]
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct ChunkPosition {
-    pub(crate) glyph_ranges: Vec<Range<u32>>,
-    pub(crate) next_glyph: Option<u32>,
-}
-
-impl SpeechPassage {
-    pub fn new(text: impl Into<String>, ends_block: bool) -> Self {
-        Self {
-            text: text.into().into(),
-            ends_block,
-            #[cfg(not(target_arch = "wasm32"))]
-            position: None,
+impl SpeechEvent {
+    /// Every content event belongs to one generation of the speech session.
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Requested { generation, .. }
+            | Self::Started { generation, .. }
+            | Self::Finished { generation }
+            | Self::Failed { generation, .. }
+            | Self::Selected { generation, .. }
+            | Self::TransportChanged { generation }
+            | Self::Stopped { generation } => *generation,
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn from_chunk(chunk: SpeechChunk) -> Self {
-        Self { text: chunk.text.into(), ends_block: chunk.next_glyph.is_none(), position: Some(ChunkPosition { glyph_ranges: chunk.glyph_ranges, next_glyph: chunk.next_glyph }) }
-    }
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-    pub fn ends_block(&self) -> bool {
-        self.ends_block
-    }
+}
+
+/// A bounded piece of text with opaque reader-owned source handles. Speech
+/// transports these handles unchanged; it never interprets source coordinates.
+/// `next_cursor` is absent at the logical item's end.
+#[derive(Debug, serde::Serialize)]
+pub struct SpeechChunk {
+    pub text: String,
+    pub marker: u64,
+    pub next_cursor: Option<u32>,
 }
 
 /// Pause lengths applied during synthesis. `sentence_scale` stretches or
 /// shortens the pauses the voice makes inside a passage; `passage_gap` adds
 /// seconds of silence after each passage, shortened by the reading speed.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Pauses {
     pub sentence_scale: f32,
     pub passage_gap: f32,
@@ -89,4 +62,29 @@ pub struct Pauses {
 
 impl Pauses {
     pub const NATURAL: Self = Self { sentence_scale: 1.0, passage_gap: 0.0 };
+}
+
+/// Book information presented by system playback controls.
+#[derive(Clone, Default, PartialEq)]
+pub struct MediaMetadata {
+    pub title: String,
+    pub author: String,
+    pub chapter: String,
+    pub chapter_key: usize,
+    pub cover: Arc<[u8]>,
+}
+
+/// Apply voice, language, speed and pauses as one change, restarting at most once.
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub struct SpeechSettings {
+    pub rate: f32,
+    pub pauses: Pauses,
+    pub languages: Vec<String>,
+    pub voice: NarrationVoice,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        Self { rate: 1.0, pauses: Pauses::NATURAL, languages: Vec::new(), voice: NarrationVoice::default() }
+    }
 }

@@ -76,7 +76,7 @@ impl Render for Probe {
             .p(px(16.0))
             .gap(px(16.0))
             .bg(theme.page_bg)
-            .child(components::outlined_text_button("probe-button", "Tap").w(px(120.0)).h(px(48.0)).on_click(cx.listener(|view, _, _, cx| {
+            .child(components::action_button("probe-button", "Tap").w(px(120.0)).h(px(48.0)).on_click(cx.listener(|view, _, _, cx| {
                 view.taps += 1;
                 cx.notify();
             })))
@@ -128,8 +128,8 @@ impl Render for Probe {
                         cx.notify();
                     })))),
             )
-            .child(components::outlined_text_button("probe-close", "Blur").w(px(120.0)).h(px(48.0)))
-            .child(components::outlined_text_button("probe-dom", "DOM field").w(px(120.0)).h(px(48.0)).on_click(|_, _, _| open_probe_dialog()))
+            .child(components::action_button("probe-close", "Blur").w(px(120.0)).h(px(48.0)))
+            .child(components::action_button("probe-dom", "DOM field").w(px(120.0)).h(px(48.0)).on_click(|_, _, _| open_probe_dialog()))
     }
 }
 

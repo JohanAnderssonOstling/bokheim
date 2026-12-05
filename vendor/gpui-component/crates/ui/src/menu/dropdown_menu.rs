@@ -2,10 +2,10 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, Context, DismissEvent, ElementId, Entity, Focusable, InteractiveElement, IntoElement,
-    RenderOnce, SharedString, StyleRefinement, Styled, Window,
+    RenderOnce, SharedString, StyleRefinement, Styled, Subscription, Window,
 };
 
-use crate::{Selectable, button::Button, menu::PopupMenu, popover::Popover};
+use crate::{Selectable, button::Button, menu::PopupMenu, popover::{Popover, PopoverState}};
 
 /// A dropdown menu trait for buttons and other interactive elements
 pub trait DropdownMenu: Styled + Selectable + InteractiveElement + IntoElement + 'static {
@@ -35,6 +35,8 @@ impl DropdownMenu for Button {}
 #[derive(IntoElement)]
 pub struct DropdownMenuPopover<T: Selectable + IntoElement + 'static> {
     id: ElementId,
+    state: Option<Entity<PopoverState>>,
+    centered: bool,
     style: StyleRefinement,
     anchor: Anchor,
     trigger: T,
@@ -53,11 +55,25 @@ where
     ) -> Self {
         Self {
             id: SharedString::from(format!("dropdown-menu:{:?}", id)).into(),
+            state: None,
+            centered: false,
             style: StyleRefinement::default(),
             anchor: anchor.into(),
             trigger,
             builder: Rc::new(builder),
         }
+    }
+
+    /// Use shared popover state to open this menu from a composite control.
+    pub fn with_state(mut self, state: Entity<PopoverState>) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    /// Center the menu even when the primary input is a mouse.
+    pub fn centered(mut self, centered: bool) -> Self {
+        self.centered = centered;
+        self
     }
 
     /// Set the anchor corner for the dropdown menu popover.
@@ -76,6 +92,7 @@ where
 #[derive(Default)]
 struct DropdownMenuState {
     menu: Option<Entity<PopupMenu>>,
+    _subscription: Option<Subscription>,
 }
 
 impl<T> RenderOnce for DropdownMenuPopover<T>
@@ -88,10 +105,19 @@ where
             window.use_keyed_state(self.id.clone(), cx, |_, _| DropdownMenuState::default());
         let closing_state = menu_state.clone();
 
-        Popover::new(SharedString::from(format!("popover:{}", self.id)))
+        let mut popover = Popover::new(SharedString::from(format!("popover:{}", self.id)))
+            .centered(self.centered);
+        if let Some(state) = self.state {
+            popover = popover.with_state(state);
+        }
+
+        popover
             .on_open_change(move |open, _, cx| {
                 if !*open {
-                    let menu = closing_state.update(cx, |state, _| state.menu.take());
+                    let menu = closing_state.update(cx, |state, _| {
+                        state._subscription = None;
+                        state.menu.take()
+                    });
                     if let Some(menu) = menu { menu.update(cx, |menu, _| menu.deactivate()); }
                 }
             })
@@ -100,7 +126,7 @@ where
             .trigger(self.trigger)
             .trigger_style(self.style)
             .anchor(self.anchor)
-            .content(move |_, window, cx| {
+            .content(move |state, window, cx| {
                 // Here is special logic to only create the PopupMenu once and reuse it.
                 // Because this `content` will called in every time render, so we need to store the menu
                 // in state to avoid recreating at every render.
@@ -114,26 +140,34 @@ where
                         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
                             builder(menu, window, cx)
                         });
-                        menu_state.update(cx, |state, _| {
-                            state.menu = Some(menu.clone());
+                        // Restore the trigger's original focus, rather than the
+                        // popover's temporary focus, when switching dropdowns.
+                        menu.update(cx, |menu, cx| {
+                            if menu.previous_focus_handle.as_ref() == Some(&state.focus_handle(cx)) {
+                                menu.set_previous_focus(state.previous_focus_handle.clone(), cx);
+                            }
                         });
                         menu.focus_handle(cx).focus(window, cx);
 
                         // Listen for dismiss events from the PopupMenu to close the popover.
-                        let popover_state = cx.entity();
-                        window
+                        let popover_state = cx.weak_entity();
+                        let subscription = window
                             .subscribe(&menu, cx, {
-                                let menu_state = menu_state.clone();
+                                let menu_state = menu_state.downgrade();
                                 move |_, _: &DismissEvent, window, cx| {
-                                    popover_state.update(cx, |state, cx| {
+                                    _ = popover_state.update(cx, |state, cx| {
                                         state.dismiss(window, cx);
                                     });
-                                    menu_state.update(cx, |state, _| {
+                                    _ = menu_state.update(cx, |state, _| {
                                         state.menu = None;
+                                        state._subscription = None;
                                     });
                                 }
-                            })
-                            .detach();
+                            });
+                        menu_state.update(cx, |state, _| {
+                            state.menu = Some(menu.clone());
+                            state._subscription = Some(subscription);
+                        });
 
                         menu.clone()
                     }

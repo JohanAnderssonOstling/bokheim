@@ -1,6 +1,7 @@
 //! ISBN extraction from filenames and title-like text.
-use book_model::{from_content_candidate, BookMetadata, IdentifierError, Scope};
+use book_model::{from_content_candidate, BookMetadata, Scope};
 use std::collections::BTreeSet;
+use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FilenameIsbn {
@@ -64,7 +65,7 @@ pub fn from_filename_single(value: &str) -> Option<String> {
     (values.len() == 1).then(|| values.into_iter().next()).flatten()
 }
 
-pub fn record(value: &str, book: &mut BookMetadata) -> Result<(), IdentifierError> {
+pub fn record(value: &str, book: &mut BookMetadata) -> io::Result<()> {
     for isbn in from_filename(value) {
         book_model::push_isbn(&mut book.identifiers, isbn, Scope::Edition)?;
     }

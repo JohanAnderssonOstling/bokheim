@@ -1,9 +1,9 @@
 //! Windows desktop binding. Live files change only in the external startup helper.
 pub use crate::update_binding::{bind_desktop as bind, healthy, trial_pending};
-use update_client::UpdateError;
-use linux_update_host::windows::{WindowsHost, WindowsStartup};
-pub use linux_update_host::windows_process::{Entry, enter};
+use native_update_host::windows::{WindowsHost, WindowsStartup};
+pub use native_update_host::windows_process::{Entry, enter};
 use std::path::Path;
+use update_client::UpdateError;
 
 /// Register for this user only, with no administrator privileges.
 pub fn register_reader_scheme() -> Result<(), UpdateError> {
@@ -27,7 +27,7 @@ pub fn register_reader_scheme() -> Result<(), UpdateError> {
 }
 
 pub fn helper_entry(data: &Path) -> Result<bool, UpdateError> {
-    linux_update_host::windows_process::helper_entry(data, env!("CARGO_PKG_VERSION"), crate::update_binding::discovery_config)
+    native_update_host::windows_process::helper_entry(data, env!("CARGO_PKG_VERSION"), crate::update_binding::discovery_config)
 }
 
 /// False means the copied helper is ready and this process must exit.
@@ -39,7 +39,7 @@ pub fn initialize(data: &Path, trial: Option<&str>, startup_arguments: &[String]
     let installation = executable.parent().ok_or("executable has no directory")?;
     let mut host = WindowsHost::open(data, installation, env!("CARGO_PKG_VERSION"), config)?;
     if matches!(host.startup(trial)?, WindowsStartup::Helper) {
-        match linux_update_host::windows_process::spawn_helper_with_arguments(data, installation, startup_arguments) {
+        match native_update_host::windows_process::spawn_helper_with_arguments(data, installation, startup_arguments) {
             Ok(()) => return Ok(false),
             Err(error) => {
                 let required = std::fs::metadata(&executable).map_err(UpdateError::operation)?.len();

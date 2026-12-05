@@ -1,16 +1,16 @@
-//! Execution and bounded storage scheduling for native and browser clients.
-pub mod connectivity;
-pub mod executor;
-pub mod profiling;
-pub mod file_storage;
-pub mod filesystem;
-pub mod storage_queue;
+//! Platform services and host initialization for application orchestration.
+//! Shared execution and storage primitives retain one implementation in the core.
+pub use client_platform_runtime_core::{byte_budget, coordinator, executor, file_storage, filesystem, profiling, protocol, task_scope, worker_lifecycle};
 
-pub mod coordinator;
+/// Conventional locations for hosts using shared desktop application data.
+#[cfg(feature = "host")]
+pub mod locations;
 
-pub mod byte_budget;
-pub mod protocol;
-pub mod task_scope;
-pub mod worker_lifecycle;
+/// Mounted-device discovery for native hosts.
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+pub mod kobo {
+    pub use client_platform_kobo::{detect_kobo_devices, KoboDevice};
+}
 
-pub mod text_search;
+#[cfg(all(feature = "host", target_arch = "wasm32"))]
+pub use client_platform_web as web;

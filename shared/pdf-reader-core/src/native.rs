@@ -105,9 +105,9 @@ impl PdfDocumentSession {
         Self::load(move || LocalDocumentSession::from_reader(source_name, reader))
     }
 
-    pub fn from_reader_with_metadata<R: Read + Seek + Send + 'static>(source_name: impl Into<String>, reader: R, book_id: &str, metadata: Option<PdfReaderMetadata>) -> PdfResult<Self> {
+    pub fn from_reader_with_metadata<R: Read + Seek + Send + 'static>(source_name: impl Into<String>, reader: R, book_id: &BookId, metadata: Option<PdfReaderMetadata>) -> PdfResult<Self> {
         let source_name = source_name.into();
-        let book_id = book_id.to_owned();
+        let book_id = *book_id;
         Self::load(move || LocalDocumentSession::from_reader_with_metadata(source_name, reader, &book_id, metadata))
     }
 
@@ -150,10 +150,10 @@ impl PdfDocumentSession {
         run(self.work(move |document| document.search_page(page_index, &query)))
     }
 
-    pub async fn search_pages(&self, mut pages: std::ops::Range<usize>, query: String) -> PdfResult<Vec<PdfSearchHit>> {
+    pub async fn search_pages(&self, mut pages: std::ops::Range<usize>, query: String, options: PdfSearchOptions) -> PdfResult<Vec<PdfSearchHit>> {
         request(self.work(move |document| {
             pages.try_fold(Vec::new(), |mut hits, page| {
-                hits.extend(document.search_page(page, &query)?);
+                hits.extend(document.search_page_with_options(page, &query, options)?);
                 Ok(hits)
             })
         }))
@@ -185,7 +185,9 @@ impl PdfDocumentSession {
         run(self.work(move |document| {
             let Some(index) = number.checked_sub(1).and_then(|index| i32::try_from(index).ok()) else { return Ok(None) };
             let Ok(page) = document.document.pages().get(index) else { return Ok(None) };
-            let bitmap = page.render_with_config(&PdfRenderConfig::new().set_target_width(2200).set_maximum_width(2600).set_maximum_height(3200)).map_err(|error| PdfError::from_error(&error).context(format!("rendering inspection page {number}")))?;
+            let bitmap = page
+                .render_with_config(&PdfRenderConfig::new().set_target_width(2200).set_maximum_width(2600).set_maximum_height(3200))
+                .map_err(|error| PdfError::from_error(&error).context(format!("rendering inspection page {number}")))?;
             Ok(Some(RenderedPdfImage { rgba: bitmap.as_rgba_bytes(), pixel_width: bitmap.width() as u32, pixel_height: bitmap.height() as u32, source: RenderedPdfImageSource::RenderedPage }))
         }))
     }
@@ -253,7 +255,7 @@ mod tests {
         session.render_page(0, Some(320))?;
         session.search_page(0, "text")?;
         block_on(session.render_for_display(PageRenderKey::new(0, 320)))?;
-        block_on(session.search_pages(0..1, "text".into()))?;
+        block_on(session.search_pages(0..1, "text".into(), PdfSearchOptions::new()))?;
         let reads = observed.try_iter().collect::<Vec<_>>();
         assert!(!reads.is_empty());
         assert!(reads.into_iter().all(|thread| thread == owner));

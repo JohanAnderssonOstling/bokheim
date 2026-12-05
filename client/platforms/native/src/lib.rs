@@ -6,8 +6,3 @@ pub mod filesystem;
 
 #[cfg(feature = "websocket")]
 pub mod socket;
-
-/// Native databases do not require browser VFS capacity reservations.
-pub async fn reserve_database_capacity(_additional: usize) -> std::io::Result<()> {
-    Ok(())
-}

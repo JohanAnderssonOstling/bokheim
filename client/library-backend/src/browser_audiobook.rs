@@ -1,32 +1,38 @@
 //! Local media retains a storage lease. Remote media uses a playback grant.
 
-use crate::asset_store::AssetStore;
+use crate::LibraryError;
 use crate::library::DirectPlayback;
 pub use crate::library::{PlaybackLocation, PlaybackSource};
-use crate::{BackendError, BookId};
 use book_access::RemoteFileError;
-use book_model::{BookFormat, tracks_match_archive};
+use book_model::BookFormat;
+use client_platform_web::transport::resources::{AsyncCallback, LocalMediaLease};
 use client_platform_web::web_storage::FileReader;
-use library_database::DatabaseClient;
+use content_address::BookId;
 use library_model::PlaybackMetadata;
+use operation_failure::OperationError;
 use std::future::Future;
+use wasm_bindgen::JsValue;
 
-pub type PlaybackLease = client_platform_web::audiobook::PlaybackLease;
-pub type BrowserAudiobook = client_platform_web::audiobook::BrowserAudiobook<PlaybackMetadata, DirectPlayback>;
+pub struct BrowserAudiobook {
+    pub source: PlaybackSource,
+    pub(crate) renew: Option<AsyncCallback>,
+    pub(crate) _lease: Option<crate::library::book::browser::BookSubscription>,
+}
 
-/// The browser fast path authorizes remote playback only after one local probe.
-pub(crate) async fn open_remote_audio(db: &DatabaseClient, assets: &AssetStore, book: BookId, remote: impl Future<Output = Result<DirectPlayback, RemoteFileError>>) -> Result<Option<PlaybackSource>, BackendError> {
-    let format = db.book_format(&book).await?;
-    if !matches!(format, Some(BookFormat::M4b | BookFormat::Mp3Folder)) || assets.playback_reader(&book).await.map_err(BackendError::operation)?.is_some() {
-        return Ok(None);
+impl BrowserAudiobook {
+    pub fn renewal(&self) -> JsValue {
+        self.renew.as_ref().map(|renew| renew.value()).unwrap_or(JsValue::UNDEFINED)
     }
-    let metadata = db.audiobook_playback_metadata(&book).await?;
-    let (source, _lease) = prepare(metadata, None, remote).await?;
-    Ok(Some(source))
+    pub fn direct_config(&self) -> Result<JsValue, OperationError> {
+        let PlaybackLocation::Direct(config) = &self.source.location else { return Ok(JsValue::UNDEFINED) };
+        client_platform_web::audiobook::playback_config(config)
+    }
 }
 
 /// Remote authorization is polled only when no local file was supplied.
-pub(crate) async fn prepare(metadata: Option<PlaybackMetadata>, file: Option<FileReader>, remote: impl Future<Output = Result<DirectPlayback, RemoteFileError>>) -> Result<(PlaybackSource, PlaybackLease), BackendError> {
+pub(crate) async fn prepare(
+    book: BookId, metadata: Option<PlaybackMetadata>, file: Option<FileReader>, remote: impl Future<Output = Result<DirectPlayback, RemoteFileError>>,
+) -> Result<(PlaybackSource, Option<LocalMediaLease>), LibraryError> {
     let mut metadata = metadata.ok_or("audiobook addition has no valid playback facts")?;
     let format = metadata.format;
     if !matches!(format, BookFormat::M4b | BookFormat::Mp3Folder) {
@@ -35,18 +41,15 @@ pub(crate) async fn prepare(metadata: Option<PlaybackMetadata>, file: Option<Fil
     // Playback uses persisted facts without waiting for optional artwork.
     let (location, local_lease) = match file {
         Some(file) if format == BookFormat::Mp3Folder => {
-            let current_hash = file.book_id().await.map_err(BackendError::operation)?;
-            if !current_hash.is_some_and(|book_id| tracks_match_archive(&metadata.tracks, book_id)) {
-                return Err("audiobook addition has no valid playback facts".into());
+            if metadata.tracks.is_empty() || file.book_id().await? != Some(book) {
+                return Err("audiobook track index does not match the local book".into());
             }
             let (file, members) = client_platform_runtime::executor::run_blocking(move || {
                 let mut file = file;
                 let members = audiobook_archive::archived_tracks(&mut file)?;
                 Ok::<_, std::io::Error>((file, members))
             })
-            .await
-            .map_err(BackendError::operation)?
-            .map_err(BackendError::operation)?;
+            .await??;
             if members.len() != metadata.tracks.len() {
                 return Err("local audiobook track count differs from its metadata".into());
             }
@@ -55,22 +58,25 @@ pub(crate) async fn prepare(metadata: Option<PlaybackMetadata>, file: Option<Fil
                     return Err("local audiobook tracks differ from their metadata".into());
                 }
                 track.offset = member.offset;
+                if !track.valid() {
+                    return Err("Downloaded audiobook has an invalid track index".into());
+                }
             }
-            let (urls, lease) = client_platform_web::transport::resources::local_track_media_lease(file, &metadata.tracks).await.map_err(BackendError::operation)?;
+            let ranges = metadata.tracks.iter().map(|track| track.offset..track.offset + track.length);
+            let (urls, lease) = client_platform_web::transport::resources::local_track_media_lease(file, ranges).await?;
             (PlaybackLocation::LocalTracks(urls), Some(lease))
         }
         Some(file) => {
-            let (url, lease) = client_platform_web::transport::resources::local_media_lease(file).await.map_err(BackendError::operation)?;
+            let (url, lease) = client_platform_web::transport::resources::local_media_lease(file).await?;
             (PlaybackLocation::LocalUrl(url), Some(lease))
         }
         None => {
-            let source = remote.await.map_err(BackendError::operation)?;
-            if format == BookFormat::Mp3Folder && !tracks_match_archive(&metadata.tracks, source.book_id) {
+            let source = remote.await?;
+            if format == BookFormat::Mp3Folder && (metadata.tracks.is_empty() || source.book_id != book) {
                 return Err("audiobook track index does not match the playback archive".into());
             }
             (PlaybackLocation::Direct(source), None)
         }
     };
-    let lease = PlaybackLease::local(local_lease);
-    Ok((PlaybackSource { metadata, location }, lease))
+    Ok((PlaybackSource { metadata, location }, local_lease))
 }

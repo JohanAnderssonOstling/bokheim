@@ -1,4 +1,5 @@
 //! Source evidence is separate from accepted author identity identifiers.
+use crate::AuthorityIdentifier;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -17,18 +18,13 @@ pub struct WikidataAuthorEvidence {
     pub aliases: Vec<String>,
     pub birth_year: Option<i32>,
     pub death_year: Option<i32>,
-    pub identifiers: Vec<WikidataAuthorityId>,
+    pub identifiers: Vec<AuthorityIdentifier>,
     pub image: Option<String>,
     pub source_entity: String,
     /// unlinked, authority, corroborated, provisional, ambiguous, or conflict.
     pub identity_match: String,
     pub open_library_author_id: Option<String>,
     pub shared_work_count: u32,
-}
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct WikidataAuthorityId {
-    pub authority: String,
-    pub value: String,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WikidataClassificationEvidence {

@@ -221,7 +221,7 @@ impl ReadingText {
     fn index_toc(&self, entries: Vec<index::Entry>) -> Vec<BookTocEntry> {
         crate::toc::nest_entries(entries.into_iter().filter_map(|entry| {
             let link = self.target(entry.position)?;
-            Some((entry.level, BookTocEntry { title: entry.title, target: link, children: Vec::new() }))
+            Some((entry.level, BookTocEntry { title: entry.title, target: link.into(), children: Vec::new() }))
         }))
     }
 
@@ -365,7 +365,7 @@ impl ReadingText {
             resources.insert(uri.clone(), html);
             documents.push(uri);
         }
-        Ok(PreparedText { resources: PreparedResources::new(resources, None, documents), document_weights: weights, toc: self.entries })
+        Ok(PreparedText::new(PreparedResources::new(resources, None, documents), weights, self.entries))
     }
 }
 

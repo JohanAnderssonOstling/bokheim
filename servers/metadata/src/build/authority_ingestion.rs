@@ -14,12 +14,12 @@ pub(crate) fn available(c: &Connection) -> Result<bool, MetadataError> {
     }
     let status: String = c.query_row("SELECT status FROM wikidata_ingestion WHERE id=1", [], |r| r.get(0)).map_err(error)?;
     if status != "complete" {
-        return Err(MetadataError("authority ingestion is incomplete".into()));
+        return Err(MetadataError::from("authority ingestion is incomplete"));
     }
     Ok(true)
 }
 fn qkey(qid: &str) -> Result<i64, MetadataError> {
-    qid.strip_prefix('Q').and_then(|q| q.parse::<i64>().ok()).filter(|q| *q > 0).map(|q| -q).ok_or_else(|| MetadataError("invalid Wikidata QID".into()))
+    qid.strip_prefix('Q').and_then(|q| q.parse::<i64>().ok()).filter(|q| *q > 0).map(|q| -q).ok_or_else(|| MetadataError::from("invalid Wikidata QID"))
 }
 fn schema(c: &Connection) -> Result<(), MetadataError> {
     c.execute_batch("PRAGMA journal_mode=WAL;
@@ -90,7 +90,7 @@ fn put_author_profile(c: &Connection, input: &Connection, a: &metadata_contract:
         let names = crate::build::enrichment::load_author_names(c, &ids)?;
         let identifiers = crate::build::enrichment::load_author_identifiers(c, &ids)?;
         for (id, name) in names {
-            candidates.push(AuthorMetadata { open_library_author_id: format!("OL{id}A"), name, identifiers: identifiers.get(&id).cloned().unwrap_or_default(), source: AuthorSource::ExactEdition, position: 0 });
+            candidates.push(AuthorMetadata { open_library_author_id: format!("OL{id}A"), name, identifiers: identifiers.get(&id).cloned().unwrap_or_default(), source: EvidenceScope::ExactEdition, position: 0 });
         }
         if !candidates.is_empty() {
             let mut evidence = vec![metadata_contract::WikidataBookEvidence { authors: vec![profile.clone()], ..Default::default() }];
@@ -216,29 +216,29 @@ fn write_book(c: &Connection, input: &Connection, isbn: Isbn13, book: &metadata_
 /// Target is a staging copy. Writes existing relational tables, not a response cache.
 pub fn ingest_wikidata_authorities(service: &Resolver, evidence: &Path, target: &Path) -> Result<(), MetadataError> {
     if service.state.database.canonicalize().map_err(error)? == target.canonicalize().map_err(error)? {
-        return Err(MetadataError("ingestion requires a staging authority copy".into()));
+        return Err(MetadataError::from("ingestion requires a staging authority copy"));
     }
     let input = Connection::open_with_flags(evidence, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
     let value = |key: &str| input.query_row("SELECT value FROM state WHERE key=?1", [key], |r| r.get::<_, String>(0)).map_err(error);
     if value("status")? != "complete" || value("schema_version")? != "1" || value("ol_dump_date")? != service.state.snapshot.dump_date {
-        return Err(MetadataError("incomplete or incompatible Wikidata input".into()));
+        return Err(MetadataError::from("incomplete or incompatible Wikidata input"));
     }
     let isbn_only = value("ingestion_scope").ok().as_deref() == Some("isbn");
     let bibliography_status: Option<String> = input.query_row("SELECT value FROM state WHERE key='bibliography_status'", [], |r| r.get(0)).optional().map_err(error)?;
     if !isbn_only && bibliography_status.as_deref().is_some_and(|s| s != "complete") {
-        return Err(MetadataError("bibliography input is incomplete".into()));
+        return Err(MetadataError::from("bibliography input is incomplete"));
     }
     let signature = serde_json::to_string(&("relational-v3", isbn_only, value("source").unwrap_or_else(|_| evidence.display().to_string()), &service.state.snapshot)).map_err(error)?;
     let mut c = Connection::open(target).map_err(error)?;
     let date: String = c.query_row("SELECT dump_date FROM snapshot WHERE singleton=1", [], |r| r.get(0)).map_err(error)?;
     if date != service.state.snapshot.dump_date {
-        return Err(MetadataError("staging snapshot differs from ingestion source".into()));
+        return Err(MetadataError::from("staging snapshot differs from ingestion source"));
     }
     schema(&c)?;
     let previous: Option<(String, String)> = c.query_row("SELECT signature,after_isbn FROM wikidata_ingestion WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(error)?;
     let mut after = match previous {
         Some((old, cursor)) if old == signature => cursor,
-        Some(_) => return Err(MetadataError("ingestion source changed".into())),
+        Some(_) => return Err(MetadataError::from("ingestion source changed")),
         None => String::new(),
     };
     c.execute("INSERT INTO wikidata_ingestion(id,signature,status,after_isbn) VALUES(1,?1,'building','') ON CONFLICT(id) DO UPDATE SET status='building'", [signature]).map_err(error)?;
@@ -254,7 +254,7 @@ pub fn ingest_wikidata_authorities(service: &Resolver, evidence: &Path, target: 
         drop(identities);
         let tx = c.transaction().map_err(error)?;
         for (old, result) in before.iter().zip(&merged) {
-            let isbn = Isbn13::parse(&result.requested_isbn).ok_or_else(|| MetadataError("invalid ingestion ISBN".into()))?;
+            let isbn = Isbn13::parse(&result.requested_isbn).ok_or_else(|| MetadataError::from("invalid ingestion ISBN"))?;
             let books = evidence.get(&isbn.to_string()).cloned().unwrap_or_default();
             if !old.matches.is_empty() && books.len() != 1 {
                 continue;

@@ -1,10 +1,11 @@
 //! Copy first, then atomically remove a revalidated source selection.
 use super::LibraryClient;
-use crate::BackendError;
+use crate::LibraryError;
+use content_address::BookId;
 use library_database::transfer::TransferPlan;
 pub use library_database::transfer::TransferSelection;
+use library_model::DirId;
 use std::collections::HashMap;
-use sync_common::{BookId, DirId};
 
 #[derive(Default, Debug)]
 pub struct LibraryTransferOutcome {
@@ -13,7 +14,27 @@ pub struct LibraryTransferOutcome {
     pub removed_folders: Vec<(DirId, Option<DirId>)>,
     pub removed_placements: Vec<(BookId, DirId)>,
     /// Completed destination changes remain undoable after a partial failure.
-    pub error: Option<BackendError>,
+    pub error: Option<LibraryError>,
+}
+impl LibraryTransferOutcome {
+    pub fn undo_entry(&self, source: &LibraryClient, label: String) -> super::undo::UndoEntry {
+        use super::undo::{UndoEntry, UndoStep};
+        let mut entry = UndoEntry::new(label);
+        for &directory in &self.created_folders {
+            entry.push(UndoStep::TrashDirectory { directory });
+        }
+        for &(book, directory) in &self.created_placements {
+            entry.push(UndoStep::RemoveBookFromDirectory { book, directory });
+        }
+        // Reverse execution restores the source before removing destination changes.
+        for &(directory, parent) in &self.removed_folders {
+            entry.push_in(source, UndoStep::RestoreDirectory { directory, parent });
+        }
+        for &(book, directory) in &self.removed_placements {
+            entry.push_in(source, UndoStep::RestoreBookPlacement { book, directory });
+        }
+        entry
+    }
 }
 impl LibraryClient {
     pub async fn transfer_from(&self, source: &LibraryClient, selection: TransferSelection, destination: DirId, move_source: bool) -> LibraryTransferOutcome {
@@ -23,7 +44,7 @@ impl LibraryClient {
         }
         outcome
     }
-    async fn transfer_from_inner(&self, source: &LibraryClient, selection: TransferSelection, destination: DirId, move_source: bool, outcome: &mut LibraryTransferOutcome) -> Result<(), BackendError> {
+    async fn transfer_from_inner(&self, source: &LibraryClient, selection: TransferSelection, destination: DirId, move_source: bool, outcome: &mut LibraryTransferOutcome) -> Result<(), LibraryError> {
         if self.id() == source.id() {
             return Err("use ordinary placement operations within one library".into());
         }
@@ -34,7 +55,7 @@ impl LibraryClient {
         let mut folders = HashMap::new();
         for folder in &plan.folders {
             let parent = if plan.roots.contains(&folder.id) { destination } else { *folders.get(&folder.parent_id.ok_or("source folder has no parent")?).ok_or("source folder hierarchy is incomplete")? };
-            let copy: DirId = self.create_directory_with_id(parent, folder.label.clone()).await?;
+            let copy: DirId = self.create_directory(parent, folder.label.clone()).await?;
             folders.insert(folder.id, copy);
             if plan.roots.contains(&folder.id) {
                 outcome.created_folders.push(copy);

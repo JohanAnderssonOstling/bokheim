@@ -4,11 +4,12 @@ use crate::books::toc::{TocSql, entry_title};
 use crate::browse::{DetailSql, invalid_integer_column, invalid_text_column, parse_uuid_column};
 use crate::query_methods::{first_column, query_last, query_rows, text_column};
 use crate::{Database, DatabaseError, chapters_from_navigation};
-use book_model::{AUTHOR_MARC_RELATOR_CODE, NARRATOR_MARC_RELATOR_CODE};
+use book_model::{AUTHOR_MARC_RELATOR_CODE, BookLocation, NARRATOR_MARC_RELATOR_CODE};
+use content_address::BookId;
 use description_storage::{Source as DescriptionSource, read as read_description};
 use library_model::{BookDetail, BookDetailAuthor, BookTocEntry};
 use library_replica::LibraryStateEntry;
-use sync_common::{BookId, wire};
+use library_replica::storage;
 
 impl Database {
     /// Everything one book's page states, in one snapshot rather than a request
@@ -39,7 +40,7 @@ impl Database {
 
             let source_directory_id = first_column::<Option<String>>(|read| self.connection.book_detail_directory(hash, read))?.flatten();
             let path = match source_directory_id.as_deref() {
-                Some(directory) => self.dir_path_components(&sync_common::DirId::parse_str(directory).map_err(DatabaseError::operation)?)?,
+                Some(directory) => self.dir_path_components(&library_model::DirId::parse_str(directory)?)?,
                 None => Vec::new(),
             };
             let path = path.into_iter().map(|component| library_model::BrowsePathSegment { id: library_model::BrowseLocation::Folder(component.id), name: component.name }).collect();
@@ -70,7 +71,7 @@ impl Database {
                 None
             };
             for (index, entry) in toc.iter_mut().enumerate() {
-                if book_model::audiobook_toc_position(&entry.target).is_some() {
+                if entry.target.audiobook_position().is_some() {
                     entry.title = book_model::audiobook_chapter_display_title(&entry.title, index + 1);
                 }
             }
@@ -79,13 +80,13 @@ impl Database {
             // that contains it. Other formats store the entry the reader resolved.
             let (current_entry, current_target) = if is_audiobook {
                 match chapter {
-                    Some(chapter) => (Some(chapter.title), Some(book_model::audiobook_toc_target(chapter.start_ms))),
+                    Some(chapter) => (Some(chapter.title), Some(BookLocation::Audiobook(chapter.start_ms))),
                     None => (None, None),
                 }
             } else {
-                let target = first_column::<Option<String>>(|read| self.connection.reading_entry_select(hash, read))?.flatten();
+                let target = first_column::<Option<Vec<u8>>>(|read| self.connection.reading_entry_select(hash, read))?.flatten();
                 match target {
-                    Some(target) => (entry_title(&toc, &target), Some(target)),
+                    Some(target) => { let target = crate::stored_document::decode(&target)?; (entry_title(&toc, &target), Some(target)) },
                     None => (None, None),
                 }
             };
@@ -102,15 +103,8 @@ impl Database {
 /// None for a book added offline, which has no record until it syncs.
 fn year_from_record(record: Option<Vec<u8>>) -> Result<Option<i32>, DatabaseError> {
     let Some(record) = record else { return Ok(None) };
-    match wire::decode::<LibraryStateEntry>(&record, wire::MAX_DECODED_REQUEST_BYTES).map_err(DatabaseError::operation)? {
+    match storage::decode(&record)? {
         LibraryStateEntry::BookAdd { value, .. } => Ok(value.record.book.year),
-        _ => Err(DatabaseError::message("a book's year requires a book record")),
+        _ => Err(DatabaseError::from("a book's year requires a book record")),
     }
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn browse_book_detail(book_id: &BookId) -> BookDetail;
-    arguments (BookId,) = (book_id.clone(),);
-    execute database, arguments => database.browse_book_detail(&arguments.0);
 }

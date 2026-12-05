@@ -1,5 +1,6 @@
 //! Browser resources released with their Rust owner.
 use crate::web_storage::{FileReader, StorageError};
+use std::ops::Range;
 use wasm_bindgen::prelude::*;
 pub struct BlobUrl(String);
 impl BlobUrl {
@@ -25,22 +26,22 @@ pub struct LocalMediaLease {
 }
 
 pub async fn local_media_lease(file: FileReader) -> Result<(String, LocalMediaLease), StorageError> {
-    let url = BlobUrl::new(&file.upload_file().await?).map_err(StorageError::from)?;
+    let url = BlobUrl::new(&file.upload_file().await?)?;
     let value = url.url().to_owned();
     Ok((value, LocalMediaLease { _urls: vec![url], _file: file }))
 }
 
-/// Exposes stored ZIP entries as separate local MP3 resources. The ZIP uses
-/// stored entries, so each track is an exact slice of the pinned archive blob.
-pub async fn local_track_media_lease(file: FileReader, tracks: &[book_model::AudiobookTrack]) -> Result<(Vec<String>, LocalMediaLease), StorageError> {
+/// Exposes validated ZIP entry ranges as local MP3 resources. Each range is
+/// an exact slice of the pinned archive blob; callers validate track metadata.
+pub async fn local_track_media_lease(file: FileReader, ranges: impl ExactSizeIterator<Item = Range<u64>>) -> Result<(Vec<String>, LocalMediaLease), StorageError> {
     let archive = file.upload_file().await?;
-    let mut urls = Vec::with_capacity(tracks.len());
-    for track in tracks {
-        if !track.valid() || track.offset.checked_add(track.length).is_none_or(|end| end > archive.size() as u64) {
+    let mut urls = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if range.start >= range.end || range.end > archive.size() as u64 {
             return Err("Downloaded audiobook has an invalid track index".into());
         }
-        let audio = archive.slice_with_f64_and_f64_and_content_type(track.offset as f64, (track.offset + track.length) as f64, "audio/mpeg").map_err(StorageError::from)?;
-        urls.push(BlobUrl::new(&audio).map_err(StorageError::from)?);
+        let audio = archive.slice_with_f64_and_f64_and_content_type(range.start as f64, range.end as f64, "audio/mpeg")?;
+        urls.push(BlobUrl::new(&audio)?);
     }
     let values = urls.iter().map(|url| url.url().to_owned()).collect();
     Ok((values, LocalMediaLease { _urls: urls, _file: file }))

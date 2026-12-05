@@ -1,9 +1,9 @@
 //! Installed Microsoft speech voices, synthesized to memory rather than system playback.
+use super::{Audio, DeviceVoice, pcm};
 use crate::SpeechError;
 use operation_failure::Failure;
-use windows::core::Error as WindowsError;
-use super::{Audio, DeviceVoice, pcm};
 use std::time::{Duration, Instant};
+use windows::core::Error as WindowsError;
 use windows::{
     Media::SpeechSynthesis::SpeechSynthesizer,
     Storage::Streams::DataReader,
@@ -35,17 +35,12 @@ pub(super) fn voices() -> Result<Vec<DeviceVoice>, SpeechError> {
     let voices = SpeechSynthesizer::AllVoices().map_err(|error| windows_error(error).context("Could not list installed Windows voices"))?;
     let mut result = Vec::new();
     for voice in voices {
-        result.push(DeviceVoice {
-            id: voice.Id().map_err(windows_error)?.to_string(),
-            name: voice.DisplayName().map_err(windows_error)?.to_string(),
-            language: voice.Language().map_err(windows_error)?.to_string(),
-            engine: None,
-        });
+        result.push(DeviceVoice { id: voice.Id().map_err(windows_error)?.to_string(), name: voice.DisplayName().map_err(windows_error)?.to_string(), language: voice.Language().map_err(windows_error)?.to_string(), engine: None });
     }
     Ok(result)
 }
 
-pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -> bool, mut emit: impl FnMut(Audio) -> bool) -> Result<(), SpeechError> {
+pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -> bool) -> Result<Audio, SpeechError> {
     let _apartment = Apartment::new()?;
     let operation = || -> windows::core::Result<_> {
         let voice = SpeechSynthesizer::AllVoices()?
@@ -87,7 +82,7 @@ pub(super) fn synthesize(id: &str, text: &str, rate: f32, cancelled: impl Fn() -
     if cancelled() {
         return Err("Cancelled".into());
     }
-    if emit(result?) { Ok(()) } else { Err("Cancelled".into()) }
+    result
 }
 
 fn windows_error(error: WindowsError) -> SpeechError {

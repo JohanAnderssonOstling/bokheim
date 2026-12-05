@@ -8,7 +8,7 @@ pub fn installed_profile(marker: &str) -> io::Result<&'static Profile> {
     if !firmware_supported(firmware) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Requires Kobo firmware 4.6 or later in the 4.x series."));
     }
-    Profile::detect("", marker).map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))
+    Profile::detect("", marker)
 }
 
 /// Require the package to declare support for this device.

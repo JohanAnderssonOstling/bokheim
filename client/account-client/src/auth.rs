@@ -1,22 +1,21 @@
 use crate::Url;
 use crate::http::{decode_response, post_empty, request, send, with_body};
 use crate::session::{AuthError, Session};
-use account_contract::{AuthResponse, DeleteAccountRequest, EmailRequest, EmailVerificationRequest, LoginRequest, PASSWORD_MAX_BYTES, PublicRegistrationRequest, RefreshRequest, ResetPasswordRequest};
+use account_contract::{http::Contract, AuthResponse, DeleteAccountRequest, EmailRequest, EmailVerificationRequest, PasswordCredentials, RefreshRequest, ResetPasswordRequest, PASSWORD_MAX_BYTES};
 use reqwest::{Method, StatusCode};
-use sync_common::http::Contract;
 
 async fn post_auth(server_url: &Url, endpoint: &str, body: &impl Contract) -> Result<Session, AuthError> {
     let response: AuthResponse = decode_response(with_body(request(server_url, Method::POST, endpoint)?, body)?).await?;
-    Session::try_new(server_url.clone(), response.user_id, response.email, response.token, response.expires_at, response.refresh_token, response.refresh_expires_at)
+    Session::try_new(server_url.clone(), response.user.user_id, response.user.email, response.token, response.expires_at, response.refresh_token, response.refresh_expires_at)
 }
 
 pub async fn login(server_url: &Url, email: &str, password: &str) -> Result<Session, AuthError> {
-    post_auth(server_url, "api/auth/login", &LoginRequest { email: email.to_owned(), password: password.to_owned() }).await
+    post_auth(server_url, "api/auth/login", &PasswordCredentials { email: email.to_owned(), password: password.to_owned() }).await
 }
 
 pub async fn request_public_registration(server_url: &Url, email: &str, password: &str) -> Result<(), AuthError> {
     validate_password_length(password)?;
-    post_empty(server_url, "api/auth/register", &PublicRegistrationRequest { email: email.to_owned(), password: password.to_owned() }).await
+    post_empty(server_url, "api/auth/register", &PasswordCredentials { email: email.to_owned(), password: password.to_owned() }).await
 }
 
 pub async fn resend_verification(server_url: &Url, email: &str) -> Result<(), AuthError> {
@@ -74,6 +73,7 @@ pub async fn refresh_session(session: &Session) -> Result<Session, AuthError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use account_contract::http as wire;
     use axum::Router;
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -83,7 +83,6 @@ mod tests {
     use std::io::Write;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use sync_common::http as wire;
 
     #[tokio::test]
     async fn deletion_requires_server_confirmation_and_preserves_authentication_errors() {
@@ -150,12 +149,12 @@ mod tests {
     async fn refresh_and_snapshot_decode_gzip_without_changing_identity() {
         let received_old_refresh = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&received_old_refresh);
-        let library_id = sync_common::LibraryId::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let library_id = account_contract::LibraryId::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
         let expected_snapshot = account_contract::AccountSnapshotResponse {
-            libraries: vec![sync_common::api::libraries::LibrarySummary { library_id, library_name: "Classics".to_owned(), storage: Default::default() }],
+            libraries: vec![account_contract::LibraryDefinition { library_id, library_name: "Classics".to_owned(), storage: Default::default() }],
             deleted_library_ids: Vec::new(),
-            storage: account_contract::StorageUsageResponse { used_bytes: 40, reserved_bytes: 2, quota_bytes: 100 },
-            library_storage: vec![account_contract::LibraryStorageUsage { library_id: library_id.to_string(), used_bytes: 40 }],
+            storage: account_contract::StorageUsage { used_bytes: 40, reserved_bytes: 2, quota_bytes: 100 },
+            library_storage: vec![account_contract::LibraryStorageUsage { library_id, used_bytes: 40 }],
         };
         let response_snapshot = expected_snapshot.clone();
         let app = Router::new().route(
@@ -172,8 +171,7 @@ mod tests {
                         expires_at: 1_900_000_000,
                         refresh_token: "d".repeat(43),
                         refresh_expires_at: 1_910_000_000,
-                        user_id: "user-1".to_owned(),
-                        email: "reader@example.com".to_owned(),
+                        user: account_contract::AccountIdentity { user_id: "user-1".to_owned(), email: "reader@example.com".to_owned() },
                     })
                     .unwrap();
                     gzip_response(&encoded, wire::MEDIA_TYPE)

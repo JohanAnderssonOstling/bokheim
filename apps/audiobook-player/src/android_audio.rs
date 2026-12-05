@@ -1,12 +1,14 @@
 //! Android owns playback in a foreground service. This module owns the seekable
 //! playback source and forwards service position events to library persistence,
 //! independently of the GPUI activity's rendering/lifetime.
+use audio_playback::PlaybackBackend;
 
 use crate::PlaybackError;
-use crate::{AudiobookBook, PlaybackPosition, ReadSeek, lock_state, playback_progress, position_save_required};
+use crate::{AudiobookBook, ReadSeek, SleepChoice, SleepPlan, lock_state, playback_progress, position_save_required};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 #[cfg(not(target_arch = "wasm32"))]
 use library_backend::library::AudioStreamControl;
+use library_model::BookLocator;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -29,6 +31,38 @@ struct Bridge {
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Session>>>> = OnceLock::new();
+struct SleepState {
+    plan: Option<SleepPlan>,
+    observers: Vec<async_channel::Sender<()>>,
+}
+static SLEEP: Mutex<SleepState> = Mutex::new(SleepState { plan: None, observers: Vec::new() });
+
+/// Both docks observe the service's single timer; neither owns its expiry.
+pub fn sleep_plan() -> Option<SleepPlan> {
+    lock_state(&SLEEP).plan
+}
+
+pub fn watch_sleep() -> async_channel::Receiver<()> {
+    let (sender, receiver) = async_channel::bounded(1);
+    let _ = sender.try_send(());
+    lock_state(&SLEEP).observers.push(sender);
+    receiver
+}
+
+pub fn set_sleep(choice: SleepChoice) -> Result<(), PlaybackError> {
+    dispatch(json!({"command":"sleep", "remaining":match choice { SleepChoice::Minutes(minutes) => Some(minutes.saturating_mul(60_000)), _ => None },
+        "endOfChapter":matches!(choice, SleepChoice::EndOfChapter)}))
+}
+
+pub fn clear_sleep_if_idle() -> Result<(), PlaybackError> {
+    dispatch(json!({"command":"sleep", "ifIdle":true}))
+}
+
+fn observe_sleep(state: &Value) {
+    let mut sleep = lock_state(&SLEEP);
+    sleep.plan = state["remaining"].as_u64().map(|millis| SleepPlan::Until(web_time::Instant::now() + Duration::from_millis(millis))).or_else(|| state["chapter"].as_u64().map(|chapter| SleepPlan::EndOfChapter(chapter as usize)));
+    sleep.observers.retain(|observer| !matches!(observer.try_send(()), Err(async_channel::TrySendError::Closed(_))));
+}
 fn sessions() -> &'static Mutex<HashMap<u64, Arc<Session>>> {
     SESSIONS.get_or_init(Default::default)
 }
@@ -67,13 +101,13 @@ struct Status {
     last_saved: Option<Duration>,
     sequence: u64,
     rate: Option<f64>,
-    sleep_finished: bool,
     remote_seek: Option<Duration>,
-    initial_seek: Option<Duration>,
+    /// Shown while the service acknowledges a seek; never used as a durable position.
+    seek_target: Option<Duration>,
     requested: bool,
-    sleep_reset: Option<(Option<web_time::Instant>, Option<Duration>)>,
 }
 struct Session {
+    updates: (async_channel::Sender<()>, async_channel::Receiver<()>),
     read_generation: AtomicU64,
     control: Option<AudioStreamControl>,
     release: (async_channel::Sender<()>, async_channel::Receiver<()>),
@@ -83,22 +117,25 @@ struct Session {
     duration: Duration,
     global_offset: Duration,
     global_duration: Duration,
-    updates: async_channel::Sender<PlaybackPosition>,
+    save_position: Box<dyn Fn(Duration, f32) + Send + Sync>,
     status: Arc<Mutex<Status>>,
 }
 /// Retains only service observations, not the source, file, or progress sender.
 #[derive(Clone)]
-pub(crate) struct PositionSnapshot(Arc<Mutex<Status>>);
+pub(crate) struct PositionSnapshot(Arc<Mutex<Status>>, Duration);
 impl PositionSnapshot {
     pub fn take_seek_request(&self) -> Option<Duration> {
         lock_state(&self.0).remote_seek.take()
     }
+    pub fn saved_position(&self) -> Option<Duration> {
+        lock_state(&self.0).last_saved.map(|position| self.1.saturating_add(position))
+    }
     pub fn last_position(&self) -> Duration {
-        lock_state(&self.0).position
+        self.1.saturating_add(lock_state(&self.0).position)
     }
     pub fn confirmed_position(&self) -> Option<Duration> {
         let status = lock_state(&self.0);
-        status.confirmed.then_some(status.position)
+        status.confirmed.then_some(self.1.saturating_add(status.position))
     }
 }
 /// Called by Media3 on its loader thread; reads only the requested audio bytes.
@@ -135,7 +172,7 @@ pub fn interrupt_source(id: u64) {
         }
     }
 }
-pub(crate) struct AudioEngine {
+pub struct AudioEngine {
     id: u64,
     session: Arc<Session>,
     load: Value,
@@ -143,7 +180,8 @@ pub(crate) struct AudioEngine {
 }
 impl AudioEngine {
     pub(crate) fn open(
-        mut reader: Box<dyn ReadSeek>, file: Option<File>, control: Option<AudioStreamControl>, book: &AudiobookBook, track: Option<&book_model::AudiobookTrack>, initial: Duration, updates: async_channel::Sender<PlaybackPosition>,
+        mut reader: Box<dyn ReadSeek>, file: Option<File>, control: Option<AudioStreamControl>, book: &AudiobookBook, source: BookLocator, track: Option<&book_model::AudiobookTrack>, initial: Duration,
+        save_position: impl Fn(Duration, f32) + Send + Sync + 'static,
     ) -> Result<Self, PlaybackError> {
         BRIDGE.get().ok_or("Android audio bridge is not initialized")?;
         #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -157,23 +195,17 @@ impl AudioEngine {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let global_offset = track.map(|track| Duration::from_millis(track.start_ms)).unwrap_or_default();
         let duration = track.map(|track| Duration::from_millis(track.end_ms - track.start_ms)).unwrap_or(book.duration);
-        let chapter_ends = book
-            .chapters
-            .iter()
-            .filter_map(|chapter| (chapter.end() > global_offset && chapter.start() < global_offset + duration).then_some(chapter.end().saturating_sub(global_offset).min(duration).as_millis() as u64))
-            .collect::<Vec<_>>();
-        let chapters = book.chapters.iter().map(|chapter| {
-            json!({"start":chapter.start().as_millis() as u64, "end":chapter.end().as_millis() as u64, "title":crate::chapter_display_title(&chapter.title)})
-        }).collect::<Vec<_>>();
+        let chapters = book.chapters.iter().map(|chapter| json!({"start":chapter.start().as_millis() as u64, "end":chapter.end().as_millis() as u64, "title":crate::chapter_display_title(&chapter.title)})).collect::<Vec<_>>();
         // A JSON number array expands cover bytes into Java objects. Encode one string instead.
         let cover = book.cover.as_ref().map(|cover| STANDARD.encode(cover.bytes()));
         let load = json!({
-            "command":"load", "id":id, "path":path, "length":length,
+            "command":"load", "id":id, "source":format!("{}:{}", source.library_id(), source.book_id()), "path":path, "length":length,
             "title":book.title, "author":book.author, "coverBase64":cover, "chapters":chapters,
             "offset":global_offset.as_millis() as u64, "duration":duration.as_millis() as u64,
-            "position":initial.min(duration).as_millis() as u64, "chapterEnds":chapter_ends,
+            "position":initial.min(duration).as_millis() as u64,
         });
         let session = Arc::new(Session {
+            updates: async_channel::bounded(1),
             read_generation: AtomicU64::new(0),
             control,
             release: async_channel::bounded(1),
@@ -183,36 +215,44 @@ impl AudioEngine {
             duration,
             global_offset,
             global_duration: book.duration,
-            updates,
+            save_position: Box::new(save_position),
             status: Arc::new(Mutex::new(Status { position: initial.min(duration), ..Status::default() })),
         });
         Ok(Self { id, session, load, started: AtomicBool::new(false) })
     }
-    pub fn play(&self) { self.start(true); }
-    pub fn prepare_paused(&self) { self.start(false); }
-    fn start(&self, playing: bool) {
+    fn start(&self, playing: bool) -> Result<(), PlaybackError> {
         if let Some(control) = &self.session.control {
             control.set_paused(!playing);
         }
         let mut load = self.load.clone();
         {
             let mut status = lock_state(&self.session.status);
-            if let Some(position) = status.initial_seek.take() { status.position = position; }
             status.requested = playing;
-            load["position"] = json!(status.position.as_millis() as u64);
+            load["position"] = json!(status.seek_target.unwrap_or(status.position).as_millis() as u64);
             load["sequence"] = json!(status.sequence);
         }
         load["playWhenReady"] = json!(playing);
         self.started.store(true, Ordering::Release);
         lock_state(sessions()).insert(self.id, self.session.clone());
         if let Err(error) = dispatch(load) {
-            lock_state(&self.session.status).error = Some(error);
+            let mut status = lock_state(&self.session.status);
+            status.error = Some(error.clone());
+            status.requested = false;
+            drop(status);
             lock_state(sessions()).remove(&self.id);
             self.session.release.0.close();
+            return Err(error);
         }
+        Ok(())
+    }
+    pub fn events(&self) -> async_channel::Receiver<()> {
+        self.session.updates.1.clone()
     }
     pub fn take_seek_request(&self) -> Option<Duration> {
         self.position_snapshot().take_seek_request()
+    }
+    pub(crate) fn released(&self) -> bool {
+        self.session.release.0.is_closed()
     }
     pub fn playback_requested(&self) -> bool {
         lock_state(&self.session.status).requested
@@ -221,13 +261,14 @@ impl AudioEngine {
         dispatch(json!({"command":"artwork", "id":self.id, "coverBase64":STANDARD.encode(cover)}))
     }
     pub fn position(&self) -> Duration {
-        lock_state(&self.session.status).position
+        let status = lock_state(&self.session.status);
+        status.seek_target.unwrap_or(status.position)
     }
-    pub fn position_snapshot(&self) -> PositionSnapshot {
-        PositionSnapshot(self.session.status.clone())
+    pub(crate) fn position_snapshot(&self) -> PositionSnapshot {
+        PositionSnapshot(self.session.status.clone(), self.session.global_offset)
     }
     pub fn confirmed_position(&self) -> Option<Duration> {
-        self.position_snapshot().confirmed_position()
+        self.position_snapshot().confirmed_position().map(|position| position.saturating_sub(self.session.global_offset))
     }
     pub fn rate(&self) -> f64 {
         lock_state(&self.session.status).rate.unwrap_or_else(|| self.load["speed"].as_f64().unwrap_or(1.0))
@@ -242,19 +283,10 @@ impl AudioEngine {
     pub fn is_buffering(&self) -> bool {
         lock_state(&self.session.status).buffering
     }
-    pub fn toggle(&self) -> Result<(), PlaybackError> {
-        dispatch(json!({"command":"toggle", "id":self.id}))
-    }
-    pub fn pause(&self) -> Result<(), PlaybackError> {
-        dispatch(json!({"command":"pause", "id":self.id}))?;
-        if let Some(control) = &self.session.control {
-            control.set_paused(true);
-        }
-        Ok(())
-    }
     pub fn seek_to(&self, position: Duration) -> Result<(), PlaybackError> {
+        let position = position.min(self.session.duration);
         if !self.started.load(Ordering::Acquire) {
-            lock_state(&self.session.status).initial_seek = Some(position.min(self.session.duration));
+            lock_state(&self.session.status).seek_target = Some(position);
             return Ok(());
         }
         let sequence = {
@@ -262,9 +294,17 @@ impl AudioEngine {
             s.sequence += 1;
             s.remote_seek = None;
             s.confirmed = false;
+            s.seek_target = Some(position);
             s.sequence
         };
-        dispatch(json!({"command":"seek", "id":self.id, "position":position.min(self.session.duration).as_millis() as u64, "sequence":sequence}))
+        let result = dispatch(json!({"command":"seek", "id":self.id, "position":position.as_millis() as u64, "sequence":sequence}));
+        if result.is_err() {
+            let mut status = lock_state(&self.session.status);
+            if status.sequence == sequence {
+                status.seek_target = None;
+            }
+        }
+        result
     }
     pub fn set_tempo(&mut self, tempo: f32) -> Result<(), PlaybackError> {
         if !tempo.is_finite() || tempo <= 0.0 {
@@ -276,44 +316,14 @@ impl AudioEngine {
         }
         dispatch(json!({"command":"speed", "id":self.id, "speed":tempo}))
     }
-    pub fn set_sleep(&self, remaining: Option<Duration>, chapter_end: Option<Duration>) -> Result<(), PlaybackError> {
-        {
-            let mut status = lock_state(&self.session.status);
-            status.sleep_finished = false;
-            status.sleep_reset = None;
-        }
-        dispatch(json!({"command":"sleep", "id":self.id,
-            "remaining":remaining.map(|time| time.as_millis() as u64),
-            "chapterEnd":chapter_end.map(|time| time.saturating_sub(self.session.global_offset).as_millis() as u64)}))
-    }
-    pub fn take_sleep_reset(&self) -> Option<(Option<web_time::Instant>, Option<Duration>)> {
-        lock_state(&self.session.status).sleep_reset.take().map(|(deadline, chapter_end)| (deadline, chapter_end.map(|end| self.session.global_offset.saturating_add(end))))
-    }
-    pub fn take_sleep_finished(&self) -> bool {
-        std::mem::take(&mut lock_state(&self.session.status).sleep_finished)
-    }
     pub fn take_error(&self) -> Option<PlaybackError> {
         lock_state(&self.session.status).error.take()
     }
     /// Retire this file while keeping the Android service available for the
     /// replacement, including a paused seek initiated with the screen locked.
-    pub fn stop_for_seek(&self) {
+    pub fn detach(&self) {
         if self.started.load(Ordering::Acquire) {
             let _ = dispatch(json!({"command":"detach", "id":self.id}));
-        }
-    }
-    pub fn stop(&self) {
-        // Release can wait for the Media3 loader; unblock its native read first.
-        if let Some(control) = &self.session.control {
-            control.cancel();
-        }
-        if !self.started.load(Ordering::Acquire) || self.session.release.0.is_closed() {
-            return;
-        }
-        if let Err(error) = dispatch(json!({"command":"stop", "id":self.id})) {
-            log::warn!("Could not stop Android audio: {error}");
-            *lock_state(&self.session.stop_error) = Some(error);
-            self.session.release.0.close();
         }
     }
 
@@ -351,6 +361,10 @@ impl AudioEngine {
 /// Called on the Java service thread, including while the screen is off.
 pub fn playback_state(event: &str) {
     let Ok(event) = serde_json::from_str::<Value>(event) else { return };
+    if let Some(sleep) = event.get("sleep") {
+        observe_sleep(sleep);
+        return;
+    }
     let Some(id) = event["id"].as_u64() else { return };
     let session = lock_state(sessions()).get(&id).cloned();
     let Some(session) = session else { return };
@@ -358,13 +372,10 @@ pub fn playback_state(event: &str) {
     if let Some(target) = event["seekTarget"].as_u64() {
         if event["sequence"].as_u64().unwrap_or(0) >= status.sequence {
             status.remote_seek = Some(Duration::from_millis(target).min(session.global_duration));
+            let _ = session.updates.0.try_send(());
         }
         return;
     }
-    if let Some(reset) = event["sleepReset"].as_object() {
-        status.sleep_reset = Some((reset.get("remaining").and_then(Value::as_u64).map(|millis| web_time::Instant::now() + Duration::from_millis(millis)), reset.get("chapterEnd").and_then(Value::as_u64).map(Duration::from_millis)));
-    }
-    status.sleep_finished |= event["sleepFinished"].as_bool().unwrap_or(false);
     let released = event["released"].as_bool().unwrap_or(false);
     if let Some(error) = event["error"].as_str() {
         status.error = Some(serde_json::from_value(event["failure"].clone()).ok().map_or_else(|| PlaybackError::from(error), |failure| PlaybackError::classified(failure, error)));
@@ -373,12 +384,16 @@ pub fn playback_state(event: &str) {
         let playing = event["playing"].as_bool().unwrap_or(false);
         let force = released || event["force"].as_bool().unwrap_or(false) || playing != status.playing || !status.confirmed;
         status.confirmed = event["ready"].as_bool().unwrap_or(false);
+        if status.confirmed || released || event["error"].is_string() {
+            status.seek_target = None;
+        }
         if status.confirmed {
             status.position = Duration::from_millis(event["position"].as_u64().unwrap_or(0)).min(session.duration);
         }
         status.playing = playing;
         status.buffering = event["buffering"].as_bool().unwrap_or(false);
-        status.requested = event["requested"].as_bool().unwrap_or(playing || status.buffering);
+        let requested = event["requested"].as_bool().unwrap_or(playing || status.buffering);
+        status.requested = requested;
         status.ended = event["ended"].as_bool().unwrap_or(false);
         if let Some(control) = &session.control {
             let requested = event["requested"].as_bool().unwrap_or(playing || status.buffering);
@@ -387,7 +402,8 @@ pub fn playback_state(event: &str) {
         status.rate = event["speed"].as_f64().filter(|rate| rate.is_finite() && *rate > 0.0);
         if status.confirmed && position_save_required(status.last_saved, status.position, force) {
             let position = session.global_offset.saturating_add(status.position);
-            let _ = session.updates.try_send(PlaybackPosition::new(position, playback_progress(position, session.global_duration)));
+            // Java reports state on its main handler, outside the real-time decoder.
+            (session.save_position)(position, playback_progress(position, session.global_duration));
             status.last_saved = Some(status.position);
         }
     }
@@ -397,18 +413,22 @@ pub fn playback_state(event: &str) {
         }
         status.playing = false;
         status.buffering = false;
+        status.requested = false;
         session.release.0.close();
         lock_state(sessions()).remove(&id);
     }
+    drop(status);
+    let _ = session.updates.0.try_send(());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn session() -> (u64, Arc<Session>, async_channel::Receiver<PlaybackPosition>) {
+    fn session() -> (u64, Arc<Session>, async_channel::Receiver<(Duration, f32)>) {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (updates, receiver) = async_channel::unbounded();
         let session = Arc::new(Session {
+            updates: async_channel::bounded(1),
             read_generation: AtomicU64::new(0),
             control: Some(Default::default()),
             release: async_channel::bounded(1),
@@ -418,7 +438,9 @@ mod tests {
             duration: Duration::from_secs(600),
             global_offset: Duration::ZERO,
             global_duration: Duration::from_secs(600),
-            updates,
+            save_position: Box::new(move |position, progress| {
+                let _ = updates.try_send((position, progress));
+            }),
             status: Arc::new(Mutex::new(Status::default())),
         });
         sessions().lock().unwrap().insert(id, session.clone());
@@ -493,7 +515,7 @@ mod tests {
     #[test]
     fn release_during_pending_seek_retains_last_accepted_position() {
         let (id, session, _) = session();
-        let snapshot = PositionSnapshot(session.status.clone());
+        let snapshot = PositionSnapshot(session.status.clone(), session.global_offset);
         event(id, 0, 40_000, true, true, false);
         {
             let mut status = session.status.lock().unwrap();
@@ -546,7 +568,10 @@ mod tests {
         }
         let reads = Arc::new(AtomicU64::new(0));
         let reader = TrackedReader { cursor: Cursor::new(b"seekable M4B bytes"), reads: reads.clone() };
-        let mut audio = AudioEngine::open(Box::new(reader), None, None, &book, None, Duration::from_secs(90), updates).unwrap();
+        let mut audio = AudioEngine::open(Box::new(reader), None, None, &book, BookLocator::new(uuid::Uuid::nil(), library_backend::BookId::from_bytes([0; 32])), None, Duration::from_secs(90), move |position, progress| {
+            let _ = updates.try_send((position, progress));
+        })
+        .unwrap();
         assert_eq!(reads.load(Ordering::Relaxed), 0, "opening must not copy the stream");
         assert!(audio.load["path"].is_null());
         assert_eq!(audio.load["length"], 18);
@@ -556,7 +581,7 @@ mod tests {
         assert!(commands.lock().unwrap().is_empty(), "Preparing speed and stopping an unstarted reader must not contact a missing service");
         audio.seek_to(Duration::from_secs(30)).unwrap();
         assert!(commands.lock().unwrap().is_empty(), "A seek before loading must be included in the load command");
-        audio.prepare_paused();
+        audio.set_playing(false).unwrap();
         assert_eq!(read_source(audio.id, 9, 3).unwrap(), b"M4B");
         assert_eq!(read_source(audio.id, 0, 8).unwrap(), b"seekable");
         assert!(read_source(audio.id, 18, 8).unwrap().is_empty());
@@ -577,10 +602,14 @@ mod tests {
             let file = File::open(&original).unwrap();
             let (updates, _) = async_channel::unbounded();
             // An empty reader proves playback did not copy its bytes.
-            let audio = AudioEngine::open(Box::new(Cursor::new(Vec::<u8>::new())), Some(file), None, &book, None, Duration::ZERO, updates).unwrap();
+            let audio =
+                AudioEngine::open(Box::new(Cursor::new(Vec::<u8>::new())), Some(file), None, &book, BookLocator::new(uuid::Uuid::nil(), library_backend::BookId::from_bytes([0; 32])), None, Duration::ZERO, move |position, progress| {
+                    let _ = updates.try_send((position, progress));
+                })
+                .unwrap();
             assert!(audio.session.reader.lock().unwrap().is_none());
             let descriptor_path = PathBuf::from(audio.load["path"].as_str().unwrap());
-            audio.play();
+            audio.set_playing(true).unwrap();
             let id = audio.id;
             drop(audio);
             let renamed = directory.path().join("renamed.m4b");
@@ -603,5 +632,38 @@ mod tests {
         assert_eq!(session.status.lock().unwrap().error.as_ref().map(ToString::to_string).as_deref(), Some("Cannot start service"));
         assert!(receiver.try_recv().is_err());
         assert!(!sessions().lock().unwrap().contains_key(&id));
+    }
+}
+
+impl PlaybackBackend for AudioEngine {
+    fn set_playing(&self, playing: bool) -> Result<(), PlaybackError> {
+        if !self.started.load(Ordering::Acquire) {
+            return self.start(playing);
+        }
+        let sequence = {
+            let mut status = lock_state(&self.session.status);
+            status.sequence += 1;
+            status.requested = playing;
+            status.sequence
+        };
+        dispatch(json!({"command":if playing { "resume" } else { "pause" }, "id":self.id, "sequence":sequence}))?;
+        if !playing && let Some(control) = &self.session.control {
+            control.set_paused(true);
+        }
+        Ok(())
+    }
+    fn stop(&self) {
+        // Release can wait for the Media3 loader; unblock its native read first.
+        if let Some(control) = &self.session.control {
+            control.cancel();
+        }
+        if !self.started.load(Ordering::Acquire) || self.session.release.0.is_closed() {
+            return;
+        }
+        if let Err(error) = dispatch(json!({"command":"stop", "id":self.id})) {
+            log::warn!("Could not stop Android audio: {error}");
+            *lock_state(&self.session.stop_error) = Some(error);
+            self.session.release.0.close();
+        }
     }
 }

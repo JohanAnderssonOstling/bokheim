@@ -1,13 +1,13 @@
 use gpui::{
     Anchor, Anchored, AnyElement, App, Bounds, Context, Deferred, DismissEvent, Div, ElementId,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding,
+    Element, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
     MouseButton, ParentElement, Pixels, Point, Render, RenderOnce, Stateful, StatefulInteractiveElement as _, StyleRefinement,
     Styled, Subscription, Window, anchored, deferred, div, prelude::FluentBuilder as _, px,
 };
 use std::{cell::Cell, rc::Rc};
 
 use crate::{
-    ActiveTheme as _, ElementExt, Selectable, StyledExt as _, actions::Cancel, global_state::GlobalState, v_flex,
+    ActiveTheme as _, ElementExt, FocusTrapElement as _, Selectable, StyledExt as _, actions::Cancel, global_state::GlobalState, v_flex,
 };
 
 /// A viewport-centered touch overlay shared by popovers and manually placed menus.
@@ -32,13 +32,60 @@ pub fn centered_overlay(content: impl IntoElement, window: &Window, cx: &App) ->
 
 const CONTEXT: &str = "Popover";
 pub(crate) fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", Cancel, Some(CONTEXT))])
+    cx.bind_keys([
+        KeyBinding::new("escape", Cancel, Some(CONTEXT)),
+        #[cfg(not(target_os = "android"))]
+        KeyBinding::new("back", Cancel, Some(CONTEXT)),
+    ])
+}
+
+/// Give custom modal layouts the popover's focus and dismissal lifecycle.
+pub fn popover_scope<E, F: Fn(&mut Window, &mut App) + 'static>(
+    content: E,
+    state: &Entity<PopoverState>,
+    on_dismiss: F,
+    window: &Window,
+    cx: &mut App,
+) -> impl IntoElement + use<E, F>
+where
+    E: InteractiveElement + ParentElement + Styled + Element + 'static,
+{
+    let target = state.downgrade();
+    let on_dismiss = Rc::new(on_dismiss);
+    state.update(cx, |state, _| {
+        state.on_open_change = Some(Rc::new(move |open, window, cx| {
+            if !*open {
+                let target = target.clone();
+                let on_dismiss = on_dismiss.clone();
+                window.defer(cx, move |window, cx| {
+                    if target.upgrade().is_some_and(|state| !state.read(cx).is_open()) {
+                        on_dismiss(window, cx);
+                    }
+                });
+            }
+        }));
+    });
+    if state.read(cx).is_open() {
+        crate::Root::register_popover(state.downgrade(), window, cx);
+    }
+    let focus = state.focus_handle(cx);
+    content
+        .track_focus(&focus)
+        .key_context("Popover Dialog")
+        .on_action(window.listener_for(state, PopoverState::on_action_cancel))
+        .on_key_down(|event, _, cx| {
+            if event.keystroke.key != "escape" && event.keystroke.key_char.as_deref().is_none_or(|text| text.chars().all(char::is_control)) {
+                cx.stop_propagation();
+            }
+        })
+        .focus_trap("popover-scope", &focus)
 }
 
 /// A popover element that can be triggered by a button or any other element.
 #[derive(IntoElement)]
 pub struct Popover {
     id: ElementId,
+    state: Option<Entity<PopoverState>>,
     style: StyleRefinement,
     anchor: Anchor,
     position: Option<Point<Pixels>>,
@@ -59,6 +106,7 @@ pub struct Popover {
     mouse_button: MouseButton,
     appearance: bool,
     overlay_closable: bool,
+    centered: bool,
     on_open_change: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
 }
 
@@ -67,6 +115,7 @@ impl Popover {
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             id: id.into(),
+            state: None,
             style: StyleRefinement::default(),
             anchor: Anchor::TopLeft,
             position: None,
@@ -78,10 +127,23 @@ impl Popover {
             mouse_button: MouseButton::Left,
             appearance: true,
             overlay_closable: true,
+            centered: false,
             default_open: false,
             open: None,
             on_open_change: None,
         }
+    }
+
+    /// Use shared component state for programmatic opening and dismissal.
+    pub fn with_state(mut self, state: Entity<PopoverState>) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    /// Center the overlay even when the primary input is a mouse.
+    pub fn centered(mut self, centered: bool) -> Self {
+        self.centered = centered;
+        self
     }
 
     /// Set the anchor corner of the popover, default is [`Anchor::TopLeft`].
@@ -238,17 +300,25 @@ impl Styled for Popover {
 pub struct PopoverState {
     focus_handle: FocusHandle,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
-    previous_focus_handle: Option<FocusHandle>,
+    pub(crate) previous_focus_handle: Option<FocusHandle>,
     trigger_bounds: Bounds<Pixels>,
     trigger_bounds_captured: bool,
     open: bool,
+    priority: usize,
     on_open_change: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
+    can_cancel: Option<Rc<dyn Fn(&Window, &App) -> bool>>,
 
     _dismiss_subscription: Option<Subscription>,
 }
 
 impl PopoverState {
-    pub fn new(default_open: bool, cx: &mut App) -> Self {
+    pub fn new(default_open: bool, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|state, cx| {
+            if cx.has_global::<GlobalState>() {
+                GlobalState::global_mut(cx).unregister_deferred_popover(&state.focus_handle);
+            }
+        })
+        .detach();
         Self {
             focus_handle: cx.focus_handle(),
             tracked_focus_handle: None,
@@ -256,7 +326,9 @@ impl PopoverState {
             trigger_bounds: Bounds::default(),
             trigger_bounds_captured: false,
             open: default_open,
+            priority: 0,
             on_open_change: None,
+            can_cancel: None,
             _dismiss_subscription: None,
         }
     }
@@ -273,6 +345,19 @@ impl PopoverState {
         }
     }
 
+    /// Guard user cancellation, for example while a form request is running.
+    /// Programmatic dismissal can still close a completed form.
+    pub fn set_can_cancel(&mut self, can_cancel: impl Fn(&Window, &App) -> bool + 'static) {
+        self.can_cancel = Some(Rc::new(can_cancel));
+    }
+
+    /// Cancel through the same guard for keyboard, native Back, and dismissal events.
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && self.can_cancel.as_ref().is_none_or(|can_cancel| can_cancel(window, cx)) {
+            self.dismiss(window, cx);
+        }
+    }
+
     /// Open the popover if it is closed.
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.open {
@@ -280,7 +365,10 @@ impl PopoverState {
         }
     }
 
-    fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+    fn set_open(&mut self, open: bool, window: &Window, cx: &mut Context<Self>) {
+        if open && (!self.open || self.priority == 0) {
+            self.priority = crate::Root::menu_layer_priority(window, cx);
+        }
         self.open = open;
         if self.open {
             GlobalState::global_mut(cx).register_deferred_popover(&self.focus_handle);
@@ -295,9 +383,8 @@ impl PopoverState {
             // Save the focused element before opening, so we can restore it on close.
             self.previous_focus_handle = window.focused(cx);
         }
-        self.set_open(opening, cx);
+        self.set_open(opening, window, cx);
         if self.open {
-            let state = cx.entity();
             let focus_handle = if let Some(tracked_focus_handle) = self.tracked_focus_handle.clone()
             {
                 tracked_focus_handle
@@ -308,9 +395,9 @@ impl PopoverState {
 
             self._dismiss_subscription =
                 Some(
-                    window.subscribe(&cx.entity(), cx, move |_, _: &DismissEvent, window, cx| {
+                    window.subscribe(&cx.entity(), cx, move |state, _: &DismissEvent, window, cx| {
                         state.update(cx, |state, cx| {
-                            state.dismiss(window, cx);
+                            state.cancel(window, cx);
                         });
                         window.refresh();
                     }),
@@ -332,7 +419,7 @@ impl PopoverState {
     }
 
     fn on_action_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss(window, cx);
+        self.cancel(window, cx);
     }
 }
 
@@ -355,6 +442,7 @@ impl Popover {
         anchor: Anchor,
         position: Rc<Cell<Point<Pixels>>>,
         content: E,
+        priority: usize,
         window: &mut Window,
         cx: &mut App,
     ) -> Deferred
@@ -362,7 +450,7 @@ impl Popover {
         E: IntoElement + 'static,
     {
         if cx.supports_touch_input() {
-            return deferred(centered_overlay(content, window, cx)).with_priority(1);
+            return deferred(centered_overlay(content, window, cx)).with_priority(priority);
         }
         deferred(
             anchored()
@@ -371,7 +459,7 @@ impl Popover {
                 .position(position.get())
                 .child(div().relative().child(content)),
         )
-        .with_priority(1)
+        .with_priority(priority)
     }
 
     pub(crate) fn render_popover_content(
@@ -398,8 +486,10 @@ impl RenderOnce for Popover {
         let force_open = self.open;
         let default_open = self.default_open;
         let tracked_focus_handle = self.tracked_focus_handle.clone();
-        let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| {
-            PopoverState::new(default_open, cx)
+        let state = self.state.unwrap_or_else(|| {
+            window.use_keyed_state(self.id.clone(), cx, |_, cx| {
+                PopoverState::new(default_open, cx)
+            })
         });
 
         state.update(cx, |state, cx| {
@@ -408,11 +498,14 @@ impl RenderOnce for Popover {
             }
             state.on_open_change = self.on_open_change.clone();
             if let Some(force_open) = force_open {
-                state.set_open(force_open, cx);
+                state.set_open(force_open, window, cx);
+            } else if state.open && state.priority == 0 {
+                state.priority = crate::Root::menu_layer_priority(window, cx);
             }
         });
 
         let open = state.read(cx).open;
+        let priority = state.read(cx).priority;
         if open {
             crate::Root::register_popover(state.downgrade(), window, cx);
         }
@@ -444,10 +537,26 @@ impl RenderOnce for Popover {
                     state.update(cx, |state, cx| {
                         // We force set open to false to toggle it correctly.
                         // Because if the mouse down out will toggle open first.
-                        state.set_open(open, cx);
-                        state.toggle_open(window, cx);
+                        state.set_open(open, window, cx);
+                        if open {
+                            state.cancel(window, cx);
+                        } else {
+                            state.show(window, cx);
+                        }
                     });
                     cx.notify(parent_view_id);
+                }
+            })
+            .on_key_down({
+                let state = state.clone();
+                move |event, window, cx| {
+                    if !open && !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        cx.stop_propagation();
+                        state.update(cx, |state, cx| state.show(window, cx));
+                        cx.notify(parent_view_id);
+                    }
                 }
             })
             .on_prepaint({
@@ -483,7 +592,7 @@ impl RenderOnce for Popover {
                     let state = state.clone();
                     move |_, window, cx| {
                         cx.stop_propagation();
-                        state.update(cx, |state, cx| state.dismiss(window, cx));
+                        state.update(cx, |state, cx| state.cancel(window, cx));
                         cx.notify(parent_view_id);
                     }
                 })
@@ -496,14 +605,14 @@ impl RenderOnce for Popover {
                         let state = state.clone();
                         move |_, window, cx| {
                             state.update(cx, |state, cx| {
-                                state.dismiss(window, cx);
+                                state.cancel(window, cx);
                             });
                             cx.notify(parent_view_id);
                         }
                     })
                 })
                 .refine_style(&self.style)
-                .when(cx.supports_touch_input(), |this| {
+                .when(self.centered || cx.supports_touch_input(), |this| {
                     this.top_0().bottom_auto().left_0().right_auto()
                 })
                 .when(explicit_position.is_some(), |this| {
@@ -511,13 +620,18 @@ impl RenderOnce for Popover {
                 });
 
         if explicit_position.is_some() {
-            return el.child(deferred(anchored().anchor(self.anchor).position(position.get()).child(popover_content)).with_priority(1));
+            return el.child(deferred(anchored().anchor(self.anchor).position(position.get()).child(popover_content)).with_priority(priority));
+        }
+
+        if self.centered {
+            return el.child(deferred(centered_overlay(popover_content, window, cx)).with_priority(priority));
         }
 
         el.child(Self::render_popover(
             self.anchor,
             position,
             popover_content,
+            priority,
             window,
             cx,
         ))

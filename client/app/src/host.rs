@@ -10,20 +10,16 @@ pub use library_registry::LIBRARY_MANIFEST_FILENAME;
 #[cfg(target_arch = "wasm32")]
 pub mod web {
     pub use crate::web::*;
+    pub use client_platform_runtime::web::web_storage::StorageInitError;
 }
 
 /// CPU worker requests and execution.
 pub mod cpu {
     #[cfg(target_arch = "wasm32")]
     pub use crate::web::{initialize_bisac_reference, initialize_bundled_taxonomy};
-    pub use cpu_host::{BookTask, CpuRequest, CpuResponse, ThumbnailBytes, execute, execute_book_with_mobi};
+    pub use cpu_host::{execute, execute_book_with_mobi, BookTask, CpuRequest, CpuResponse, ThumbnailBytes};
 }
 
 /// Mounted Kobo discovery.
 #[cfg(not(target_arch = "wasm32"))]
-pub mod kobo {
-    pub use client_platform_kobo::{KoboDevice, detect_kobo_devices};
-}
-
-/// Gate background side effects during a host-owned update startup trial.
-pub use client_platform_runtime::executor::defer_background_work;
+pub use client_platform_runtime::kobo;

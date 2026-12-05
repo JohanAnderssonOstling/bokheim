@@ -3,7 +3,7 @@
 
 use ui_text::text;
 
-use operation_failure::{Classified, Failure, WifiFailure};
+use operation_failure::{Classified, Failure};
 
 /// A known recovery step for `error`, or the caller's action-specific
 /// fallback. Never shows the error's own text.
@@ -18,55 +18,21 @@ fn recovery(failure: Failure) -> Option<&'static str> {
         Failure::CloudStorageFull => text!(common::cloud_storage_is_full_free_up_space_in_your_account_then_retry),
         Failure::ReadOnlyStorage => text!(common::this_location_is_read_only_allow_changes_or_choose_a_writable_library),
         Failure::PermissionDenied => text!(common::access_denied_check_that_you_have_permission_to_use_the_folder),
-        Failure::StorageBusy => text!(common::another_tab_is_using_browser_storage_close_other_app_tabs_then_reload),
-        Failure::WebViewMissing => text!(common::the_system_browser_component_is_missing_install_webkitgtk_4_1_then_reopen),
-        Failure::InvalidAddress => text!(common::enter_a_complete_web_address_starting_with_https_or_http),
         Failure::Unauthorized | Failure::SignInRequired => text!(common::sign_in_again_then_retry_the_action),
         Failure::Forbidden => text!(common::access_denied_check_your_account_s_permissions_then_retry),
         Failure::NotFound => text!(common::item_unavailable_refresh_or_choose_another_item),
         Failure::RateLimited => text!(common::too_many_requests_please_wait_a_few_minutes_then_retry),
         Failure::ServiceUnavailable => text!(common::service_unavailable_please_try_again_later),
         Failure::ClientUpgradeRequired => text!(common::client_upgrade_required),
-        Failure::PasswordTooLong => text!(common::password_too_long_use_a_shorter_one),
         Failure::TimedOut => text!(common::request_timed_out_check_your_connection_and_retry),
         Failure::Offline => text!(common::couldn_t_connect_check_your_internet_connection_and_retry),
         Failure::LibraryFolderUnavailable => text!(common::library_folder_unavailable_reconnect_its_drive_or_choose_another_library),
         Failure::AccountChanged => text!(common::your_account_changed_during_this_action_retry),
-        Failure::DrmProtected => text!(common::drm_protected_books_aren_t_supported),
         Failure::UnreadableBook => text!(common::couldn_t_read_the_book_file_download_it_again_or_try_another),
-        Failure::BookFileUnavailable => text!(common::couldn_t_access_this_book_s_file_check_the_library_folder_and),
         Failure::InvalidBookContainer => text!(common::couldn_t_open_the_book_s_archive_or_file_headers_it_may),
         Failure::InvalidBookContent => text!(common::couldn_t_read_the_book_s_chapters_or_reading_order_try_another),
-        Failure::BookDocumentFailed => text!(common::a_chapter_couldn_t_be_prepared_for_display_try_another_chapter_or),
-        Failure::BookRendererFailed => text!(common::the_reader_couldn_t_display_the_prepared_book_reopen_the_app_if),
-        Failure::ReadingPositionUnavailable => text!(common::couldn_t_load_your_saved_reading_position_reopen_the_book_its_file),
-        Failure::Wifi(failure) => wifi_message(failure),
         Failure::Rejected => return None,
     })
-}
-
-/// Wi-Fi failures need recovery steps that work while the device is offline.
-pub fn wifi_error_message(error: &(impl Classified + ?Sized)) -> &'static str {
-    log::warn!("Wi-Fi request failed: {error}");
-    match error.failure() {
-        Some(Failure::Wifi(failure)) => wifi_message(failure),
-        _ => text!(common::couldn_t_update_wi_fi_retry_or_restart_the_app),
-    }
-}
-
-fn wifi_message(failure: WifiFailure) -> &'static str {
-    match failure {
-        WifiFailure::InvalidPassword => text!(common::enter_the_network_password_using_8_to_63_standard_keyboard_characters),
-        WifiFailure::AuthenticationFailed => text!(common::wi_fi_password_rejected_check_the_network_password_and_retry),
-        WifiFailure::UnsupportedSecurity => text!(common::this_network_s_security_type_isn_t_supported_try_another_network),
-        WifiFailure::NetworkGone => text!(common::wi_fi_network_unavailable_tap_refresh_and_choose_another_network),
-        WifiFailure::InvalidNetworkName => text!(common::enter_a_network_name_if_you_ve_already_entered_one_try_a),
-        WifiFailure::ScanTimedOut => text!(common::wi_fi_scan_timed_out_tap_refresh_to_retry),
-        WifiFailure::NoAddress => text!(common::couldn_t_get_a_network_address_reconnect_or_check_your_router),
-        WifiFailure::ConnectTimedOut => text!(common::wi_fi_connection_timed_out_check_the_password_move_closer_to_the),
-        WifiFailure::Sleeping => text!(common::wi_fi_is_unavailable_during_sleep_wake_the_device_and_retry),
-        WifiFailure::PowerControlUnavailable => text!(common::couldn_t_switch_wi_fi_on_or_off_use_the_device_s),
-    }
 }
 
 /// The account operations whose failures the forms explain, shared by the
@@ -114,8 +80,8 @@ pub fn authentication_error(error: &(impl Classified + ?Sized), action: AccountA
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountAction, authentication_error, user_facing_error, wifi_error_message};
-    use operation_failure::{Classified, Failure, WifiFailure};
+    use super::{AccountAction, authentication_error, user_facing_error};
+    use operation_failure::{Classified, Failure};
     use std::fmt;
 
     struct Failed(Option<Failure>);
@@ -147,16 +113,9 @@ mod tests {
     }
 
     #[test]
-    fn book_opening_messages_distinguish_content_display_and_saved_state() {
+    fn book_opening_messages_distinguish_container_and_content() {
         let fallback = "Could not open this book.";
-        for (failure, expected) in [
-            (Failure::BookFileUnavailable, "access this book's file"),
-            (Failure::InvalidBookContainer, "damaged or unsupported"),
-            (Failure::InvalidBookContent, "book’s chapters"),
-            (Failure::BookDocumentFailed, "open this chapter"),
-            (Failure::BookRendererFailed, "display this book"),
-            (Failure::ReadingPositionUnavailable, "saved reading position"),
-        ] {
+        for (failure, expected) in [(Failure::InvalidBookContainer, "damaged or unsupported"), (Failure::InvalidBookContent, "book’s chapters")] {
             let message = user_facing_error(&Failed(Some(failure)), fallback);
             assert!(message.contains(expected), "{failure:?}: {message}");
             assert!(!message.contains("private"));
@@ -171,14 +130,5 @@ mod tests {
         assert!(authentication_error(&refused, AccountAction::Reset).contains("new reset code"));
         assert!(authentication_error(&Failed(Some(Failure::RateLimited)), AccountAction::Login).contains("Too many requests"));
         assert!(authentication_error(&Failed(Some(Failure::ServiceUnavailable)), AccountAction::Register).contains("try again later"));
-    }
-
-    #[test]
-    fn wifi_recovery_does_not_require_an_existing_internet_connection() {
-        assert!(wifi_error_message(&Failed(Some(Failure::Wifi(WifiFailure::AuthenticationFailed)))).contains("Check the network password"));
-        assert!(wifi_error_message(&Failed(Some(Failure::Wifi(WifiFailure::ScanTimedOut)))).contains("Wi-Fi scan timed out"));
-        let message = wifi_error_message(&Failed(None));
-        assert!(!message.contains("private"));
-        assert!(message.contains("Couldn't update Wi-Fi"));
     }
 }

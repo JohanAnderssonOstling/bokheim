@@ -263,10 +263,7 @@ pub fn validate(concepts: &[UnifiedConceptDefinition]) -> Result<(), String> {
                 return Err(format!("unified concept {} references missing parent {parent}", concept.concept_id));
             }
             let label = labels_by_id.get(&concept.concept_id).ok_or_else(|| format!("unified concept {} has no label", concept.concept_id))?;
-            let parent_label = labels_by_id.get(parent).ok_or_else(|| format!("unified concept {} references unlabeled parent {parent}", concept.concept_id))?;
-            if label == parent_label {
-                return Err(format!("unified concept {} duplicates the preferred label of direct parent {parent}", concept.concept_id));
-            }
+            // An ancestor and descendant can share a label: their IDs and full paths remain distinct.
             if let Some(existing) = sibling_labels.insert((*parent, label.clone()), concept.concept_id) {
                 if existing != concept.concept_id {
                     return Err(format!("unified concepts {existing} and {} duplicate a preferred label beneath parent {parent}", concept.concept_id));

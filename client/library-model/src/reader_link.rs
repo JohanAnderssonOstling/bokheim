@@ -1,7 +1,7 @@
 //! Stable library-scoped reader destinations and their URL representation.
 
 use crate::BookLocator;
-use book_model::{AnnotationAnchor, EpubCfi};
+use book_model::AnnotationAnchor;
 use url::Url;
 
 /// A library-scoped reader destination. The saved location also works after
@@ -51,8 +51,8 @@ impl ReaderLink {
         }
         let anchor = anchor.ok_or("Reader link has no passage location.")?;
         match &anchor {
-            AnnotationAnchor::EpubCfi { .. } if anchor.epub_cfi_value().is_none_or(|cfi| EpubCfi::parse(cfi).is_err()) => return Err("Reader link has an invalid passage location."),
-            AnnotationAnchor::Pdf(pdf) if pdf.rects.iter().any(|rect| [rect.left, rect.top, rect.width, rect.height].iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))) => {
+            AnnotationAnchor::EpubCfi { cfi } if cfi.validate_anchor().is_err() => return Err("Reader link has an invalid passage location."),
+            AnnotationAnchor::Pdf(pdf) if pdf.rects.iter().any(|rect| !rect.is_valid()) => {
                 return Err("Reader link has invalid page coordinates.");
             }
             _ => {}

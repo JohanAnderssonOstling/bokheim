@@ -1,68 +1,51 @@
 //! Browser fixtures for production remote ZIP readers and shared range batching.
 #![cfg(target_arch = "wasm32")]
 
-use book_access::remote_file;
+use book_access::{AsyncBookSource, SparseBookSource, remote_file};
 use book_content::{Book, BookFormat, comic::ComicBook};
 use book_model::BookFormat as ContainerFormat;
-use library_backend::{
-    BackendError, BookId, BookSource, ResolvedBookData,
-    library::{
-        DirectPlayback, PlaybackSource, RemoteFile,
-        web_reader::{BookTransport, resolve_book},
-    },
-};
+use library_backend::{BookId, LibraryError};
+use operation_failure::OperationError;
 use wasm_bindgen::prelude::*;
 
-#[derive(Clone)]
-struct Transport {
-    client: reqwest::Client,
-    url: reqwest::Url,
-    format: ContainerFormat,
-}
-
-impl BookTransport for Transport {
-    async fn open_remote_audio(&self, _: BookId) -> Result<Option<PlaybackSource>, BackendError> {
-        Ok(None)
-    }
-
-    async fn renew_remote_audio(&self, _: BookId) -> Result<DirectPlayback, BackendError> {
-        Err(BackendError::message("browser ZIP source does not provide audio"))
-    }
-
-    async fn read_book_range(&self, _: String, _: u64, _: usize) -> Result<Vec<u8>, BackendError> {
-        Err(BackendError::message("browser ZIP source does not provide local file capabilities"))
-    }
-
-    async fn read_file_range(&self, source: RemoteFile, offset: u64, length: usize) -> Result<Vec<u8>, BackendError> {
-        remote_file::fetch_range(&self.client, self.url.clone(), &source, "fixture", offset, length).await.map_err(BackendError::operation)
-    }
-
-    async fn read_file_ranges(&self, source: RemoteFile, ranges: Vec<(u64, usize)>) -> Result<Vec<u8>, BackendError> {
-        remote_file::fetch_ranges(&self.client, self.url.clone(), &source, "fixture", &ranges).await.map_err(BackendError::operation)
-    }
-
-    async fn subscribe_book(&self, hash: BookId) -> Result<(async_channel::Receiver<()>, ResolvedBookData), BackendError> {
-        let (source, tail) = remote_file::describe_tail(&self.client, self.url.clone(), "fixture", hash).await.map_err(BackendError::operation)?;
-        let resolved = ResolvedBookData { format: self.format, pdf_metadata: None, source: BookSource::RemoteArchive { source, tail } };
-        // Exercise the worker wire representation as well as the reader path.
-        let resolved = serde_json::from_slice(&serde_json::to_vec(&resolved).map_err(BackendError::operation)?).map_err(BackendError::operation)?;
-        let (_, lease) = async_channel::unbounded();
-        Ok((lease, resolved))
+async fn open_archive(url: &str, format: ContainerFormat) -> Result<AsyncBookSource, LibraryError> {
+    let client = http_response::client();
+    let url: reqwest::Url = url.parse()?;
+    let (source, tail) = remote_file::describe_tail(&client, url.clone(), "fixture", BookId::from_bytes([0xdd; 32])).await?;
+    let offset = source.length.checked_sub(tail.len() as u64).ok_or("invalid ZIP tail")?;
+    let fetch_client = client.clone();
+    let fetch_source = source.clone();
+    let fetch_url = url.clone();
+    let sparse = SparseBookSource::browser(source.length, offset, tail, move |offset, length| {
+        let client = fetch_client.clone();
+        let source = fetch_source.clone();
+        let url = fetch_url.clone();
+        Box::pin(async move { remote_file::fetch_range(&client, url, &source, "fixture", offset, length).await.map_err(OperationError::operation) })
+    })?;
+    let batch_url = url;
+    let sparse = sparse.with_browser_prefetch(move |ranges| {
+        let client = client.clone();
+        let source = source.clone();
+        let url = batch_url.clone();
+        Box::pin(async move { remote_file::fetch_ranges(&client, url, &source, "fixture", &ranges).await.map_err(OperationError::operation) })
+    });
+    match format {
+        ContainerFormat::Epub => book_access::prepare_epub(sparse).await.map_err(LibraryError::from),
+        ContainerFormat::Cbz => Ok(sparse.into()),
+        _ => Err("expected a ZIP document".into()),
     }
 }
 
 #[wasm_bindgen(js_name = checkEpubOpening)]
 pub async fn check(url: String) -> Result<String, JsValue> {
     let result = async {
-        let transport = Transport { client: http_response::client(), url: url.parse().map_err(BackendError::operation)?, format: ContainerFormat::Epub };
-        let book = resolve_book(&transport, BookId::new(&"d".repeat(64))).await?.into_document()?;
-        let library_backend::library::DocumentSource::Async(source) = book.source else { return Err(BackendError::message("expected asynchronous EPUB")) };
-        let book = Book::open(BookFormat::Epub, move || source.reader()).await.map_err(BackendError::operation)?.prepare_reading().await.map_err(BackendError::operation)?;
+        let source = open_archive(&url, ContainerFormat::Epub).await?;
+        let book = Book::open(BookFormat::Epub, move || source.reader()).await?.prepare_reading().await?;
         assert_eq!(book.document_uris().len(), 1);
-        assert_eq!(book.resources.read_bytes(&book.document_uris()[0]).unwrap(), b"<html><body>Exact remote chapter</body></html>");
-        assert_eq!(book.resources.read_bytes("notes.xhtml").unwrap(), b"<html><body>Auxiliary notes</body></html>");
-        assert_eq!(book.resources.read_bytes("style.css").unwrap(), b"body { color: black; }");
-        Ok::<_, BackendError>(serde_json::json!({"documents": book.document_uris(), "eager_text": true}).to_string())
+        assert_eq!(book.text.resources.read_bytes(&book.document_uris()[0]).unwrap(), b"<html><body>Exact remote chapter</body></html>");
+        assert_eq!(book.text.resources.read_bytes("notes.xhtml").unwrap(), b"<html><body>Auxiliary notes</body></html>");
+        assert_eq!(book.text.resources.read_bytes("style.css").unwrap(), b"body { color: black; }");
+        Ok::<_, LibraryError>(serde_json::json!({"documents": book.document_uris(), "eager_text": true}).to_string())
     }
     .await;
     result.map_err(|error| JsValue::from_str(&error.to_string()))
@@ -71,9 +54,7 @@ pub async fn check(url: String) -> Result<String, JsValue> {
 #[wasm_bindgen(js_name = checkCbzOpening)]
 pub async fn check_cbz(url: String, deleted: bool) -> Result<String, JsValue> {
     let result = async {
-        let transport = Transport { client: http_response::client(), url: url.parse().map_err(BackendError::operation)?, format: ContainerFormat::Cbz };
-        let book = resolve_book(&transport, BookId::new(&"d".repeat(64))).await?.into_document()?;
-        let library_backend::library::DocumentSource::Async(source) = book.source else { return Err(BackendError::message("expected asynchronous CBZ")) };
+        let source = open_archive(&url, ContainerFormat::Cbz).await?;
         assert!(source.supports_prefetch());
         let prefetch = source.clone();
         let book = ComicBook::open_with_prefetch(
@@ -84,16 +65,15 @@ pub async fn check_cbz(url: String, deleted: bool) -> Result<String, JsValue> {
                 async move { source.prefetch(ranges).await }
             },
         )
-        .await
-        .map_err(BackendError::operation)?;
+        .await?;
         assert_eq!(book.metadata.title, "Remote comic");
-        let reader = book.into_reader().await.map_err(BackendError::operation)?;
+        let reader = book.into_reader().await?;
         let expected = if deleted { 10 } else { 2 };
         for _ in 0..2 {
-            let bytes = reader.read_page(1).await.map_err(BackendError::operation)?;
+            let bytes = reader.read_page(1).await?;
             assert_eq!(bytes, vec![expected; 512 * 1024]);
         }
-        Ok::<_, BackendError>(serde_json::json!({"resumed_page": 1, "pages": reader.pages.len(), "cached_reread": true}).to_string())
+        Ok::<_, LibraryError>(serde_json::json!({"resumed_page": 1, "pages": reader.pages.len(), "cached_reread": true}).to_string())
     }
     .await;
     result.map_err(|error| JsValue::from_str(&error.to_string()))
@@ -178,7 +158,6 @@ pub async fn check_opfs_repacking(bytes: Vec<u8>) -> Result<String, JsValue> {
     wait_for_private_assets(&library, 0).await?;
     Ok(serde_json::json!({"name":"opfs-repack", "tracks":2, "payload_bytes":4 * 1024 * 1024, "repack_ms":elapsed_ms, "source_pin":true, "unpublished":true, "failure_cleanup":true, "final_reader_cleanup":true}).to_string())
 }
-
 
 /// Drop an acquisition while its HTTP response is stalled after a persisted chunk.
 #[wasm_bindgen(js_name = checkOpfsCancellation)]

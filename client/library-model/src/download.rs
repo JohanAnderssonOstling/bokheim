@@ -1,7 +1,6 @@
 use content_address::BookId;
 use operation_failure::Failure;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 /// Progress and completion for browser HTTP downloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -9,8 +8,10 @@ use std::fmt;
 pub enum BrowserDownloadPhase {
     Preparing,
     Downloading,
+    Transferring,
     Importing,
     Completed,
+    CompletedWithWarnings,
     /// Why it failed, when that is known; the UI words it.
     Failed(Option<Failure>),
     Dismissed,
@@ -23,40 +24,17 @@ pub struct BrowserDownloadUpdate {
     pub phase: BrowserDownloadPhase,
     #[serde(default)]
     pub percent: Option<u8>,
-    /// Progress wording for an ongoing download. A failure's wording comes
-    /// from its phase, never from this text.
+    /// Localized progress or completion details supplied by the presenter.
     #[serde(default)]
     pub message: Option<String>,
-}
-
-/// Source download observations before a catalog entry has a library book identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CatalogImportProgress {
-    Downloading { downloaded_bytes: u64, total_bytes: Option<u64> },
-    Importing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct DownloadProgress(f32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DownloadProgressError;
-
-impl fmt::Display for DownloadProgressError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("download progress must be finite and between zero and one")
-    }
-}
-
-impl std::error::Error for DownloadProgressError {}
-
 impl DownloadProgress {
     pub const ZERO: Self = Self(0.0);
-
-    pub fn new(value: f32) -> Result<Self, DownloadProgressError> {
-        if value.is_finite() && (0.0..=1.0).contains(&value) { Ok(Self(value)) } else { Err(DownloadProgressError) }
-    }
 
     pub fn from_ratio(completed: u64, total: u64) -> Self {
         if total == 0 { Self::ZERO } else { Self((completed as f32 / total as f32).clamp(0.0, 1.0)) }
@@ -77,7 +55,6 @@ pub enum DownloadState {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct BookDownloadStatus {
-    #[serde(rename = "content_hash")]
     pub book_id: BookId,
     pub state: DownloadState,
 }

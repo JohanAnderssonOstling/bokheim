@@ -13,11 +13,10 @@ python3 apps/kobo-installer/linux/build-release.py --output /absolute/path/to/pa
 ```
 
 This builds an optimized executable, embeds the committed Kobo device package,
-and produces the AppImage and its SHA-256 sidecar. It reuses the persistent
-`linux-glibc217` Cargo cache and waits for any existing Rust compilation before
+and produces the AppImage and its SHA-256 sidecar. It uses the source checkout's
+`target/` directory and waits for any existing Rust compilation before
 building. Tests are not run. Use `--archive /absolute/path/to/package.tar.gz`
-to embed another locally built Kobo package. `CARGO_TARGET_DIR` and
-`BOKHEIM_BUILD_CACHE` override the cache location. See
+to embed another locally built Kobo package. See
 [`../desktop-gpui/linux/README.md`](../desktop-gpui/linux/README.md) for SDK and
 AppImage tool requirements.
 

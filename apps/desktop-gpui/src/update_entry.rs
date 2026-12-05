@@ -20,7 +20,7 @@ pub fn candidate_entry() -> bool {
     if action.as_deref() != Some(OsStr::new("--bokheim-prepare-update")) {
         return false;
     }
-    let result = args.next().ok_or("missing candidate job".into()).and_then(|p| linux_update_host::prepare_candidate(Path::new(&p), env!("CARGO_PKG_VERSION")));
+    let result = args.next().ok_or("missing candidate job".into()).and_then(|p| native_update_host::prepare_candidate(Path::new(&p), env!("CARGO_PKG_VERSION")));
     match result {
         Ok(()) => std::process::exit(0),
         Err(error) => {

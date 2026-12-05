@@ -2,9 +2,9 @@
 use crate::MetadataError;
 use book_model::BookSubject;
 use metadata_contract::matching::author_match_keys;
-use metadata_contract::{ClassificationMethod, ClassificationProvider, ClassificationScheme, ClassificationSource, EditionIdentityQuery, LookupStatus, RichWorkMetadataMatch, SiblingSubjectConsensus};
+use metadata_contract::{ClassificationMethod, ClassificationProvider, ClassificationScheme, EditionIdentityQuery, EvidenceScope, LookupStatus, RichWorkMetadataMatch, SiblingSubjectConsensus};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use subject_projection::{EDITION_SUBTREE_CONSENSUS_SOURCE, UNIFIED_SYSTEM_ID, unified_concept_exists, unified_concept_id};
+use subject_projection::{unified_concept_exists, unified_concept_id, EDITION_SUBTREE_CONSENSUS_SOURCE, UNIFIED_SYSTEM_ID};
 
 pub fn merge_rich_matches(matches: &[RichWorkMetadataMatch]) -> RichWorkMetadataMatch {
     metadata_contract::merge_rich_work_matches(matches, classification_similarity_keys)
@@ -80,10 +80,10 @@ pub fn rich_subjects(matched: &RichWorkMetadataMatch) -> Result<Vec<BookSubject>
             _ => continue,
         };
         let source = match (matched.open_library_work_id.is_some(), classification.source) {
-            (true, ClassificationSource::ExactEdition) => "openlibrary:metadata:exact-edition",
-            (true, ClassificationSource::Work) => "openlibrary:metadata:work",
-            (false, ClassificationSource::ExactEdition) => "metadata:exact-edition",
-            (false, ClassificationSource::Work) => "metadata:work",
+            (true, EvidenceScope::ExactEdition) => "openlibrary:metadata:exact-edition",
+            (true, EvidenceScope::Work) => "openlibrary:metadata:work",
+            (false, EvidenceScope::ExactEdition) => "metadata:exact-edition",
+            (false, EvidenceScope::Work) => "metadata:work",
         };
         subjects.push(BookSubject::new(None, &classification.notation, source, Some(authority.to_owned()), Some(classification.notation.clone())).map_err(|error| error.to_string())?);
     }
@@ -106,10 +106,11 @@ pub(crate) fn sibling_consensus_subjects(consensus: &SiblingSubjectConsensus) ->
         let code = format!("concept:{concept_id}");
         let label = supported.path.rsplit(" / ").next().unwrap_or(&supported.path);
         let fallback = if consensus.used_highest_support_fallback { "; highest support fallback" } else { "" };
-        let name = format!("{label} (weighted edition support: {:.2}%; {}/{} editions{fallback})", supported.support_fraction * 100.0, supported.supporting_editions, consensus.classified_editions);
+        let scope = if consensus.sample.as_ref().is_some_and(|sample| sample.truncated) { "edition sample" } else { "edition" };
+        let name = format!("{label} (weighted {scope} support: {:.2}%; {}/{} editions{fallback})", supported.support_fraction * 100.0, supported.supporting_editions, consensus.classified_editions);
         let donors = supported.evidence.iter().map(|e| format!("https://openlibrary.org/books/{}", e.open_library_edition_id)).collect::<BTreeSet<_>>();
         for donor in donors {
-            subjects.push(BookSubject::new(Some(donor), &name, EDITION_SUBTREE_CONSENSUS_SOURCE, Some(UNIFIED_SYSTEM_ID.into()), Some(code.clone())).map_err(|error| MetadataError(error.to_string()))?);
+            subjects.push(BookSubject::new(Some(donor), &name, EDITION_SUBTREE_CONSENSUS_SOURCE, Some(UNIFIED_SYSTEM_ID.into()), Some(code.clone())).map_err(|error| MetadataError::from(error.to_string()))?);
         }
     }
     Ok(subjects)
@@ -210,7 +211,7 @@ pub fn classification_only_fallback(query: &EditionIdentityQuery, matched: metad
         return None;
     }
     for classification in &mut classifications {
-        classification.source = ClassificationSource::Work;
+        classification.source = EvidenceScope::Work;
         classification.evidence.push(metadata_contract::ClassificationEvidence {
             method: ClassificationMethod::LocalTitleAuthorAfterIsbnMiss,
             isbn13: matched.canonical_isbn13.clone(),

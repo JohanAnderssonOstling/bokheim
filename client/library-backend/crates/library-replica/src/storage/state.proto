@@ -6,7 +6,7 @@ message PageColumns {
   uint32 count = 1;
   bytes widths = 2; // One or count little-endian f32 values.
   bytes heights = 3; // One or count little-endian f32 values.
-  bytes rotations = 4; // Zero, one or count little-endian u16 values.
+  reserved 4; // Retired rotation column; dimensions already include rotation.
 }
 
 message BookFacts {
@@ -15,7 +15,7 @@ message BookFacts {
 }
 
 message ReadingPositionState {
-  string location = 1;
+  BookLocation location = 1;
   float progress = 2;
 }
 
@@ -30,21 +30,26 @@ message BookAddition {
 
 message BookTocEntry {
   string title = 1;
-  string target = 2;
+  BookLocation target = 2;
+  // Maximum entries: 100000.
   repeated BookTocEntry children = 3;
 }
 
 message BookTocDocument {
+  // Maximum entries: 100000.
   repeated BookTocEntry entries = 1;
   optional uint64 duration_ms = 2;
   optional Tracks tracks = 3;
 }
 
 message Tracks {
+  // Maximum entries: 32767.
   repeated AudiobookTrack items = 1;
+  bytes book_id = 2;
 }
 
 message TocEntries {
+  // Maximum entries: 100000.
   repeated BookTocEntry items = 1;
 }
 
@@ -54,7 +59,7 @@ message AudiobookTrack {
   uint64 end_ms = 3;
   uint64 offset = 4;
   uint64 length = 5;
-  optional bytes archive_hash = 6;
+  reserved 6; // Retired per-track book identity.
 }
 
 message AudiobookChapter {
@@ -66,9 +71,13 @@ message AudiobookChapter {
 message RecordingEvidence {
   optional string album = 1;
   optional string subtitle = 2;
+  // Maximum entries: 4096.
   repeated string narrators = 3;
+  // Maximum entries: 4096.
   repeated string asins = 4;
+  // Maximum entries: 4096.
   repeated string isbns = 5;
+  // Maximum entries: 4096.
   repeated string publishers = 6;
   optional string date = 7;
   optional string recording_release_date = 8;
@@ -77,15 +86,18 @@ message RecordingEvidence {
 
 message LookupRequest {
   string title = 1;
+  // Maximum entries: 4096.
   repeated string authors = 2;
   uint64 duration_ms = 3;
   RecordingEvidence recording = 4;
+  // Maximum entries: 32767.
   repeated AudiobookChapter chapters = 5;
 }
 
 message ChapterReadStatus {
-  repeated string completed = 1;
-  optional string active = 2;
+  // Maximum entries: 100000.
+  repeated BookLocation completed = 1;
+  optional BookLocation active = 2;
 }
 
 message Annotation {
@@ -93,6 +105,7 @@ message Annotation {
   bytes book_id = 2;
   AnnotationAnchor anchor = 3;
   string exact_text = 4;
+  // 0 = Highlight, 1 = Underline, 2 = Squiggly, 3 = Strikethrough
   int32 style = 5;
   uint32 color = 6;
   string note = 7;
@@ -101,15 +114,31 @@ message Annotation {
   optional float progress = 10;
   uint64 modified_at = 11;
   bool deleted = 12;
+  optional AnnotationRecurrence recurrence = 13;
+  AnnotationKind kind = 14;
+  AnnotationSource source = 15;
+}
+
+message EpubCfi {
+  string value = 1;
+  // 0 = Document, 1 = Publication
+  int32 scope = 2;
+}
+
+message AnnotationRecurrence {
+  // 0 = Chapter, 1 = Book, 2 = Library
+  int32 scope = 1;
+  // Maximum entries: 4096.
+  repeated string aliases = 2;
 }
 
 message PdfAnnotationAnchor {
   uint32 page_index = 1;
-  repeated PdfAnnotationRect rects = 2;
-  optional string fallback_cfi = 3;
+  // Maximum entries: 4096.
+  repeated NormalizedRect rects = 2;
 }
 
-message PdfAnnotationRect {
+message NormalizedRect {
   float left = 1;
   float top = 2;
   float width = 3;
@@ -118,26 +147,34 @@ message PdfAnnotationRect {
 
 message PdfReaderMetadata {
   uint32 version = 1;
-  string book_id = 2;
+  bytes book_id = 2;
   PageColumns pages = 3;
-  repeated PdfStoredAnnotation annotations = 4;
+  reserved 4; // Retired document-wide annotation cache.
 }
 
-message PdfStoredAnnotation {
-  uint64 page_index = 1;
-  uint64 index = 2;
-  int32 kind = 3;
-  repeated Rect rects = 4;
-  string color = 5;
-  string text = 6;
-  string note = 7;
+message BookLocationDocument {
+  string inner = 1;
 }
 
-message Rect {
-  float left = 1;
-  float top = 2;
-  float width = 3;
-  float height = 4;
+message BookLocationEpub {
+  EpubCfi inner = 1;
+}
+
+message BookLocationPage {
+  uint32 inner = 1;
+}
+
+message BookLocationAudiobook {
+  uint64 inner = 1;
+}
+
+message BookLocation {
+  oneof kind {
+    BookLocationDocument document = 1;
+    BookLocationEpub epub = 2;
+    BookLocationPage page = 3;
+    BookLocationAudiobook audiobook = 4;
+  }
 }
 
 message BookLifecycleStatePresent {
@@ -173,31 +210,48 @@ message EnrichmentResult {
   }
 }
 
+message AnnotationKindPassage {
+}
+
+message AnnotationKindBookmark {
+  string name = 1;
+}
+
+message AnnotationKind {
+  oneof kind {
+    AnnotationKindPassage passage = 1;
+    AnnotationKindBookmark bookmark = 2;
+  }
+}
+
+message AnnotationSourceUser {
+}
+
+message AnnotationSourceEmbeddedPdf {
+  uint32 index = 1;
+  // 0 = Highlight, 1 = Underline, 2 = Squiggly, 3 = Strikethrough, 4 = Note
+  int32 kind = 2;
+}
+
+message AnnotationSource {
+  oneof kind {
+    AnnotationSourceUser user = 1;
+    AnnotationSourceEmbeddedPdf embedded_pdf = 2;
+  }
+}
+
 message AnnotationAnchorEpubCfi {
-  string cfi = 1;
+  EpubCfi cfi = 1;
 }
 
 message AnnotationAnchorPdf {
   PdfAnnotationAnchor inner = 1;
 }
 
-message AnnotationAnchorRecurring {
-  AnnotationAnchor origin = 1;
-  int32 scope = 2;
-}
-
-message AnnotationAnchorRecurringAliases {
-  AnnotationAnchor origin = 1;
-  int32 scope = 2;
-  repeated string aliases = 3;
-}
-
 message AnnotationAnchor {
   oneof kind {
     AnnotationAnchorEpubCfi epub_cfi = 1;
     AnnotationAnchorPdf pdf = 2;
-    AnnotationAnchorRecurring recurring = 3;
-    AnnotationAnchorRecurringAliases recurring_aliases = 4;
   }
 }
 
@@ -213,6 +267,7 @@ message LibraryStateEntryDirectoryParent {
 
 message LibraryStateEntryDirectoryLifecycle {
   bytes dir_id = 1;
+  // 0 = Present, 1 = Deleted, 2 = Purged
   int32 value = 2;
 }
 

@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::io;
 
 use serde::{Deserialize, Serialize};
 
@@ -83,8 +83,8 @@ pub struct Identifier {
 }
 
 impl Identifier {
-    pub fn new(value: impl AsRef<str>, scheme: Scheme, scope: Scope) -> Result<Self, IdentifierError> {
-        Ok(Self { value: bounded(value.as_ref()).map_err(|_| IdentifierError)?, scheme, scope })
+    pub fn new(value: impl AsRef<str>, scheme: Scheme, scope: Scope) -> io::Result<Self> {
+        Ok(Self { value: bounded(value.as_ref()).map_err(|_| invalid_identifier())?, scheme, scope })
     }
 
     pub fn value(&self) -> &str {
@@ -126,16 +126,9 @@ impl<'de> Deserialize<'de> for Identifier {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdentifierError;
-
-impl fmt::Display for IdentifierError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("identifier value or source is invalid")
-    }
+fn invalid_identifier() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "identifier value or source is invalid")
 }
-
-impl Error for IdentifierError {}
 
 /// Accept a complete ISBN value, optionally wrapped in an explicit ISBN label.
 /// Never carve numbers out of identifiers, URLs, filenames or dates.
@@ -176,7 +169,7 @@ pub fn from_metadata_value(value: &str) -> Option<String> {
 
 /// Add a canonical ISBN only when no ISBN with the same canonical value exists.
 /// The caller retains ownership of the source-specific scope.
-pub fn push_isbn(identifiers: &mut Vec<Identifier>, isbn: impl AsRef<str>, scope: Scope) -> Result<(), IdentifierError> {
+pub fn push_isbn(identifiers: &mut Vec<Identifier>, isbn: impl AsRef<str>, scope: Scope) -> io::Result<()> {
     let isbn = canonical_isbn(isbn.as_ref()).unwrap_or_else(|| isbn.as_ref().to_owned());
     if identifiers.iter().any(|identifier| identifier.scheme() == &Scheme::Isbn && identifier.canonical_value().as_deref() == Some(isbn.as_str())) {
         return Ok(());

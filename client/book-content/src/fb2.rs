@@ -269,7 +269,7 @@ fn prepare_text(root: &Node, mut types: HashMap<String, String>) -> io::Result<P
             collect_toc(node, uri, &mut toc);
         }
     }
-    Ok(PreparedText { resources: PreparedResources::new(bytes, Some(types), documents), document_weights: weights, toc })
+    Ok(PreparedText::new(PreparedResources::new(bytes, Some(types), documents), weights, toc))
 }
 
 fn index_links(node: &mut Node, uri: &str, links: &mut HashMap<String, String>, counter: &mut usize) {
@@ -296,7 +296,7 @@ fn collect_toc(node: &Node, uri: &str, entries: &mut Vec<BookTocEntry>) {
             for child in node.children().filter(|node| node.name == "section") {
                 collect_toc(child, uri, &mut children);
             }
-            entries.push(BookTocEntry { title, target: format!("/{uri}#{}", node.attr("data-fb2-id").unwrap_or_default()), children });
+            entries.push(BookTocEntry { title, target: (format!("/{uri}#{}", node.attr("data-fb2-id").unwrap_or_default())).into(), children });
             return;
         }
     }

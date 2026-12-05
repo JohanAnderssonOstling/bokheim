@@ -1,15 +1,13 @@
 //! Native library-file access and adjacent transfer staging.
 
 use crate::APP_HIDDEN_DIR;
-use crate::filesystem::{copy_entry, rename_entry};
+use crate::filesystem::rename_entry;
 use client_platform_native::filesystem::parent_directory;
 use client_platform_runtime::executor::run_blocking;
 #[cfg(not(target_arch = "wasm32"))]
 use client_platform_runtime::filesystem as fs;
 #[cfg(not(target_arch = "wasm32"))]
 use client_platform_runtime::filesystem::temporary;
-#[cfg(not(target_arch = "wasm32"))]
-use client_platform_runtime::filesystem::walk;
 use client_platform_runtime::filesystem::{File, OpenOptions};
 use client_platform_runtime::profiling::ProfileSpan;
 use content_address::{ContentHash, HashingReader, hash_file};
@@ -22,7 +20,7 @@ pub(crate) mod projection;
 pub(crate) use projection::create_directory;
 pub(crate) use projection::readable_path;
 
-pub(crate) use super::{AssetStoreError, BookId, BookLease};
+pub(crate) use super::{AssetStoreError, BookId};
 pub(crate) use book_access::BoxedBookReader;
 pub(crate) use library_model::RelativeBookPath;
 pub(crate) use std::collections::HashSet;
@@ -64,38 +62,32 @@ pub(crate) fn upload_stream(book: super::VerifiedBook) -> impl futures_util::Str
     })
 }
 
-pub(crate) struct Lease {
+pub struct BookLease {
     // Closing the owned file releases its lock when the lease is dropped.
     _file: File,
 }
 
-pub(crate) fn lease(handle: &Handle, hash: &str, exclusive: bool) -> Result<Option<Lease>, AssetStoreError> {
+pub(crate) fn lease(handle: &Handle, hash: &str, exclusive: bool) -> Result<Option<BookLease>, AssetStoreError> {
     if !handle.enabled.load(Ordering::Acquire) {
-        return Err(AssetStoreError::operation("library storage is unavailable"));
+        return Err(AssetStoreError::other("library storage is unavailable"));
     }
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(handle.leases_root.join(hash)).inspect_err(|_| {
-        root_available(handle);
-    })?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(handle.leases_root.join(hash))?;
     let result = if exclusive { FileExt::try_lock_exclusive(&file) } else { FileExt::try_lock_shared(&file) };
     match result {
-        Ok(()) => Ok(Some(Lease { _file: file })),
+        Ok(()) => Ok(Some(BookLease { _file: file })),
         Err(error) if error.kind() == ErrorKind::WouldBlock || error.raw_os_error().is_some_and(|code| Some(code) == lock_contended_error().raw_os_error()) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-pub(crate) fn open(library_locator: &str) -> Result<Handle, AssetStoreError> {
-    #[cfg(target_os = "android")]
-    let private_leases = Some(client_platform_android::book::lease_root()?);
-    #[cfg(not(target_os = "android"))]
-    let private_leases: Option<&Path> = None;
+pub(crate) fn open(library_locator: &str, assets_root: &Path) -> Result<Handle, AssetStoreError> {
     let library_root = PathBuf::from(library_locator);
+    #[cfg(target_os = "android")]
+    fs::recover_document_tree(&library_root)?;
     let root = library_root.join(APP_HIDDEN_DIR).join("assets");
     // Create children one level at a time. Never recreate a library root
     // that disappears after its identity was checked.
-    for directory in [parent_directory(&root)?.to_path_buf(), root.clone(), root.join("thumbnail")] {
-        create_child_directory(&directory)?;
-    }
+    create_child_directory(parent_directory(&root)?)?;
     let marker = parent_directory(&root)?.join("storage-identity");
     let identity = match fs::read_to_string(&marker) {
         Ok(value) => value,
@@ -114,19 +106,22 @@ pub(crate) fn open(library_locator: &str) -> Result<Handle, AssetStoreError> {
         }
         Err(error) => return Err(error.into()),
     };
-    // Android shared storage does not implement flock. Keep the same OS-backed
-    // shared/exclusive locks on private storage, namespaced by canonical library
-    // path so independently opened handles and processes coordinate correctly.
-    let leases = match private_leases {
-        Some(base) => base.join(blake3::hash(fs::canonicalize(&root)?.to_string_lossy().as_bytes()).to_hex().as_str()),
-        None => root.join("leases"),
+    // Book leases stay keyed by physical root, including during a move, but
+    // all platforms keep lock files on private storage rather than beside books.
+    let leases = parent_directory(assets_root)?.join("leases").join(blake3::hash(fs::canonicalize(&library_root)?.to_string_lossy().as_bytes()).to_hex().as_str());
+    fs::create_dir_all(&leases)?;
+    fs::create_dir_all(assets_root.join("thumbnail"))?;
+    let handle = Handle {
+        library_root,
+        assets_root: assets_root.to_owned(),
+        storage_identity: identity,
+        leases_root: leases,
+        enabled: Arc::new(AtomicBool::new(true)),
+        root_failure: Default::default(),
+        import_batch: None,
+        root_access: Default::default(),
     };
-    if private_leases.is_some() {
-        fs::create_dir_all(&leases)?;
-    } else {
-        create_child_directory(&leases)?;
-    }
-    Ok(Handle { library_root, assets_root: root, storage_identity: identity, leases_root: leases, enabled: Arc::new(AtomicBool::new(true)), root_failure: Default::default(), import_batch: None, root_access: Default::default() })
+    Ok(handle)
 }
 
 pub(crate) fn root_available(handle: &Handle) -> bool {
@@ -163,7 +158,7 @@ pub(crate) fn m4b_sidecar_cover(handle: &Handle, paths: &[RelativeBookPath]) -> 
             let mut bytes = Vec::new();
             fs::open(cover.path)?.take(audiobook_archive::MAX_COVER_BYTES + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 > audiobook_archive::MAX_COVER_BYTES {
-                return Err(AssetStoreError::operation("M4B cover exceeds byte limit"));
+                return Err(AssetStoreError::other("M4B cover exceeds byte limit"));
             }
             return Ok(Some(bytes));
         }
@@ -171,17 +166,9 @@ pub(crate) fn m4b_sidecar_cover(handle: &Handle, paths: &[RelativeBookPath]) -> 
     Ok(None)
 }
 
-pub(crate) fn content_matches(path: &Path, hash: &BookId) -> Result<bool, AssetStoreError> {
-    let mut proofs = Vec::new();
-    for ancestor in path.ancestors().skip(1) {
-        let metadata = ancestor.join(APP_HIDDEN_DIR);
-        if fs::is_file(&metadata.join("storage-identity")) {
-            let proof = metadata.join("assets").join("local-proofs").join(hash.to_hex());
-            proofs = read_local_proof(&proof)?.lines().take(64).filter_map(|line| line.parse::<ContentHash>().ok()).collect();
-            break;
-        }
-    }
-    let matches = |actual: ContentHash| hash.content_hash() == Some(actual) || proofs.contains(&actual);
+pub(crate) fn content_matches(path: &Path, hash: &BookId, assets_root: &Path) -> Result<bool, AssetStoreError> {
+    let proofs = read_local_proof(&assets_root.join("local-proofs").join(hash.to_hex()))?.lines().take(64).filter_map(|line| line.parse::<ContentHash>().ok()).collect::<Vec<_>>();
+    let matches = |actual: ContentHash| proofs.contains(&actual);
     if fs::is_dir(&path) {
         let tracks = audiobook_folder::discover(path)?;
         if tracks.is_empty() {
@@ -191,8 +178,8 @@ pub(crate) fn content_matches(path: &Path, hash: &BookId) -> Result<bool, AssetS
         if matches(content.checksum.into()) {
             return Ok(true);
         }
-        // Older downloads have only a transport-byte proof. Keep them usable
-        // until scanning associates their recording fingerprint with the ID.
+        // Downloads initially carry a transport-byte proof; scanning also
+        // records the packaging-independent member fingerprint.
         return Ok(matches(audiobook_folder::folder_hash(path)?.into()));
     }
     Ok(matches(hash_file(&mut fs::open(path)?)?))
@@ -208,7 +195,7 @@ fn read_local_proof(path: &Path) -> Result<String, AssetStoreError> {
     let mut proof = String::new();
     file.take(64 * 65 + 1).read_to_string(&mut proof)?;
     if proof.len() > 64 * 65 {
-        return Err(AssetStoreError::operation("local download proof exceeds its size limit"));
+        return Err(AssetStoreError::other("local download proof exceeds its size limit"));
     }
     Ok(proof)
 }
@@ -217,14 +204,16 @@ pub(crate) fn remember_local_checksum(handle: &Handle, id: &BookId, checksum: Co
     use std::io::Write;
 
     let _call = ProfileSpan::new("checksum_proof_persistence", "book");
-    let validation = ProfileSpan::new("checksum_proof_root_validation", "book");
-    if !root_available(handle) {
-        return Err(AssetStoreError::operation("library folder is unavailable"));
+    if !handle.enabled.load(Ordering::Acquire) {
+        return Err(AssetStoreError::other("library storage is unavailable"));
     }
-    drop(validation);
     let directory = handle.assets_root.join("local-proofs");
     let creation = ProfileSpan::new("checksum_proof_directory_creation", "book");
-    fs::create_dir_all(&directory)?;
+    match fs::create_dir(&directory) {
+        Ok(()) => sync_parent(&directory)?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
     drop(creation);
     let path = directory.join(id.to_hex());
     let read = ProfileSpan::new("checksum_proof_read", "book");
@@ -248,7 +237,7 @@ pub(crate) fn remember_local_checksum(handle: &Handle, id: &BookId, checksum: Co
         temporary.as_file().sync_all()?;
     }
     let rename = ProfileSpan::new("checksum_proof_rename", "book");
-    temporary.persist(&path).map_err(|error| AssetStoreError::operation(error.error))?;
+    temporary.persist(&path).map_err(|error| AssetStoreError::other(error.error))?;
     drop(rename);
     let _sync = ProfileSpan::new("checksum_proof_directory_sync", "book");
     sync_import_file(handle, &path)
@@ -258,7 +247,7 @@ pub(crate) fn placement_conflicts(handle: &Handle, hash: &BookId, relative: &Rel
     let path = placement_path(handle, relative);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if !(metadata.is_file() || metadata.is_dir()) || metadata.file_type().is_symlink() => Ok(true),
-        Ok(_) => Ok(!content_matches(&path, hash)?),
+        Ok(_) => Ok(!content_matches(&path, hash, &handle.assets_root)?),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -268,7 +257,6 @@ pub(crate) fn placement_conflicts(handle: &Handle, hash: &BookId, relative: &Rel
 // action checks that verified paths have not changed while preparing the job.
 pub(crate) struct VerifiedPath {
     pub(crate) path: PathBuf,
-    pub(crate) hash: BookId,
     pub(crate) directory: bool,
     pub(crate) length: u64,
     pub(crate) modified: std::time::SystemTime,
@@ -276,45 +264,51 @@ pub(crate) struct VerifiedPath {
 }
 
 impl VerifiedPath {
-    pub(crate) fn new(path: PathBuf, hash: &BookId) -> Result<Self, AssetStoreError> {
-        Self::matching(path, hash)?.ok_or_else(|| AssetStoreError::operation("file contains different book bytes"))
+    pub(crate) fn new(path: PathBuf, hash: &BookId, assets_root: &Path) -> Result<Self, AssetStoreError> {
+        Self::matching(path, hash, assets_root)?.ok_or_else(|| AssetStoreError::other("file contains different book bytes"))
     }
 
     /// A different identity is distinct from an unreadable/invalid placement.
     /// Only cleanup may treat that identity mismatch as obsolete work.
-    pub(crate) fn matching(path: PathBuf, hash: &BookId) -> Result<Option<Self>, AssetStoreError> {
+    pub(crate) fn matching(path: PathBuf, hash: &BookId, assets_root: &Path) -> Result<Option<Self>, AssetStoreError> {
         if import_in_progress(&path) {
-            return Err(AssetStoreError::operation("book publication is still being prepared"));
+            return Err(AssetStoreError::other("book publication is still being prepared"));
         }
-        Self::matching_unpublished(path, hash)
+        Self::matching_unpublished(path, hash, assets_root)
     }
 
-    fn matching_unpublished(path: PathBuf, hash: &BookId) -> Result<Option<Self>, AssetStoreError> {
+    pub(crate) fn matching_revision(path: PathBuf, checksum: ContentHash) -> Result<Option<Self>, AssetStoreError> {
+        if import_in_progress(&path) {
+            return Err(AssetStoreError::other("book publication is still being prepared"));
+        }
+        Self::matching_bytes(path, |path| {
+            let actual = if fs::is_dir(path) { audiobook_folder::folder_hash(path)?.into() } else { hash_file(&mut fs::open(path)?)? };
+            Ok(actual == checksum)
+        })
+    }
+
+    fn matching_unpublished(path: PathBuf, hash: &BookId, assets_root: &Path) -> Result<Option<Self>, AssetStoreError> {
+        Self::matching_bytes(path, |path| content_matches(path, hash, assets_root))
+    }
+
+    fn matching_bytes(path: PathBuf, verify: impl FnOnce(&Path) -> Result<bool, AssetStoreError>) -> Result<Option<Self>, AssetStoreError> {
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() || !(metadata.is_file() || metadata.is_dir()) {
-            return Err(AssetStoreError::operation("unsupported book placement"));
+            return Err(AssetStoreError::other("unsupported book placement"));
         }
         let revision = placement_revision(&path, metadata.is_dir())?;
-        let verified = Self { path, hash: *hash, directory: metadata.is_dir(), length: metadata.len(), modified: metadata.modified()?, revision };
-        if !content_matches(&verified.path, hash)? {
+        let verified = Self { path, directory: metadata.is_dir(), length: metadata.len(), modified: metadata.modified()?, revision };
+        if !verify(&verified.path)? {
             return Ok(None);
         }
-        verified.check()?;
+        verified.check_metadata()?;
         Ok(Some(verified))
-    }
-
-    pub(crate) fn check(&self) -> Result<(), AssetStoreError> {
-        self.check_metadata()?;
-        if self.directory && !content_matches(&self.path, &self.hash)? {
-            return Err(AssetStoreError::operation("book changed while preparing file work"));
-        }
-        Ok(())
     }
 
     pub(crate) fn check_metadata(&self) -> Result<(), AssetStoreError> {
         let metadata = fs::symlink_metadata(&self.path)?;
         if metadata.is_dir() != self.directory || metadata.file_type().is_symlink() || metadata.len() != self.length || metadata.modified()? != self.modified || placement_revision(&self.path, self.directory)? != self.revision {
-            return Err(AssetStoreError::operation("book changed while preparing file work"));
+            return Err(AssetStoreError::other("book changed while preparing file work"));
         }
         Ok(())
     }
@@ -325,7 +319,7 @@ impl VerifiedPath {
 /// to a byte digest so otherwise readable placements remain usable.
 fn placement_revision(path: &Path, directory: bool) -> Result<u64, AssetStoreError> {
     if directory {
-        return Ok(crate::filesystem::audiobook_fingerprint(path, &audiobook_folder::discover(path)?)?);
+        return Ok(crate::filesystem::audiobook_fingerprint(path)?);
     }
     match crate::filesystem::fingerprint(path) {
         Ok(revision) => Ok(revision),
@@ -365,32 +359,19 @@ pub(crate) enum PreparedPlacement {
 }
 
 impl PreparedPlacement {
-    pub(crate) fn publish(self) -> Result<(), AssetStoreError> {
-        self.publish_with_copy_fallback(true)
-    }
-
     pub(crate) fn publish_short(self) -> Result<(), AssetStoreError> {
-        self.publish_with_copy_fallback(false)
-    }
-
-    fn publish_with_copy_fallback(self, allow_copy: bool) -> Result<(), AssetStoreError> {
         match self {
             Self::Absent => Ok(()),
-            Self::Existing(file) => {
-                if allow_copy {
-                    file.check()
-                } else {
-                    file.check_metadata()
-                }
-            }
+            Self::Existing(file) => file.check_metadata(),
             Self::Copied(file) => {
                 let destination = file.destination.clone();
                 file.publish()?;
                 sync_parent(&destination)
             }
+
             Self::CopiedFolder { output, destination } => {
                 if fs::exists(&destination) {
-                    return Err(AssetStoreError::operation("placement destination changed"));
+                    return Err(AssetStoreError::other("placement destination changed"));
                 }
                 rename_entry(output.path(), &destination)?;
                 sync_parent(&destination)
@@ -400,38 +381,14 @@ impl PreparedPlacement {
                 verified.check_metadata()?;
                 let source = verified.path.clone();
                 if fs::exists(&destination) {
-                    return Err(AssetStoreError::operation("placement destination changed"));
+                    return Err(AssetStoreError::other("placement destination changed"));
                 }
-                match rename_entry(&source, &destination) {
-                    Ok(()) => {}
-                    Err(error) if allow_copy && error.kind() == ErrorKind::CrossesDevices => {
-                        // Stage the whole copy before publication. A failed copy
-                        // leaves both the source and destination untouched.
-                        let staging = temporary::Builder::new().prefix(".bokheim-copy-").tempdir_in(parent_directory(&destination)?)?;
-                        let staged = staging.path().join("contents");
-                        copy_entry(&source, &staged)?;
-                        if !content_matches(&staged, &verified.hash)? {
-                            return Err(AssetStoreError::operation("book changed during copy"));
-                        }
-                        verified.check()?;
-                        rename_entry(&staged, &destination)?;
-                        if fs::is_dir(&source) {
-                            fs::remove_dir_all(&source)?;
-                        } else {
-                            fs::remove_file(&source)?;
-                        }
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+                rename_entry(&source, &destination)?;
                 sync_parent(&destination)?;
                 sync_parent(&source)
             }
             Self::Removed(source) => {
-                if allow_copy {
-                    source.check()?;
-                } else {
-                    source.check_metadata()?;
-                }
+                source.check_metadata()?;
                 if source.directory {
                     fs::remove_dir_all(&source.path)?;
                 } else {
@@ -452,37 +409,15 @@ pub(crate) fn prepare_removal(handle: &Handle, hash: &BookId, relative: &Relativ
     }
     // The expected book is no longer at this path. Acknowledge only this
     // book's obsolete work/projection without touching the replacement bytes.
-    let Some(source) = VerifiedPath::matching(source, hash)? else { return Ok(PreparedPlacement::Absent) };
+    let Some(source) = VerifiedPath::matching(source, hash, &handle.assets_root)? else { return Ok(PreparedPlacement::Absent) };
     Ok(PreparedPlacement::Removed(source))
-}
-
-pub(crate) struct AsyncWriter {
-    // Field order closes the handle before removing an abandoned temporary file.
-    pub(crate) file: tokio::fs::File,
-    pub(crate) temporary_path: temporary::TempPath,
-}
-
-impl AsyncWriter {
-    pub(crate) async fn write_all(&mut self, buffer: &[u8]) -> Result<(), AssetStoreError> {
-        use tokio::io::AsyncWriteExt as _;
-        self.file.write_all(buffer).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn finish_book(mut self) -> Result<temporary::TempPath, AssetStoreError> {
-        use tokio::io::AsyncWriteExt as _;
-        self.file.flush().await?;
-        self.file.sync_all().await?;
-        drop(self.file);
-        Ok(self.temporary_path)
-    }
 }
 
 pub(crate) fn sync_parent(path: &Path) -> Result<(), AssetStoreError> {
     #[cfg(unix)]
     {
-        let parent = path.parent().ok_or_else(|| AssetStoreError::operation("asset has no parent"))?;
-        client_platform_native::filesystem::sync_directory(parent).map_err(|error| AssetStoreError::operation(Error::new(error.kind(), format!("could not sync changes to library folder '{}': {error}", parent.display()))))?;
+        let parent = path.parent().ok_or_else(|| AssetStoreError::other("asset has no parent"))?;
+        client_platform_native::filesystem::sync_directory(parent).map_err(|error| AssetStoreError::other(Error::new(error.kind(), format!("could not sync changes to library folder '{}': {error}", parent.display()))))?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -498,13 +433,7 @@ pub(crate) fn sync_import_file(handle: &Handle, path: &Path) -> Result<(), Asset
     }
 }
 
-#[cfg(target_os = "android")]
-pub(crate) use client_platform_android::book::persist_book_noclobber;
-
-#[cfg(not(target_os = "android"))]
-pub(crate) fn persist_book_noclobber(temporary: temporary::TempPath, destination: &Path) -> Result<(), temporary::PathPersistError> {
-    client_platform_native::filesystem::persist_noclobber(temporary, destination)
-}
+pub(crate) use client_platform_native::filesystem::persist_noclobber as persist_book_noclobber;
 
 /// A file whose expensive storage work is complete. Android may have to copy
 /// instead of rename on shared storage; do that during preparation, retaining
@@ -519,26 +448,31 @@ pub(crate) struct PreparedFile {
 }
 
 impl PreparedFile {
-    pub(crate) fn prepare(temporary: temporary::TempPath, destination: PathBuf, hash: &BookId) -> Result<Self, AssetStoreError> {
+    pub(crate) fn physical_size_bytes(&self) -> Result<u64, AssetStoreError> {
+        Ok(fs::metadata(self.temporary.as_ref().expect("unpublished file"))?.len())
+    }
+
+    pub(crate) fn prepare(temporary: temporary::TempPath, destination: PathBuf, hash: &BookId, checksum: Option<ContentHash>, assets_root: &Path) -> Result<Self, AssetStoreError> {
         #[cfg(target_os = "android")]
         {
-            let name = destination.file_name().ok_or_else(|| AssetStoreError::operation("book destination has no filename"))?;
+            let name = destination.file_name().ok_or_else(|| AssetStoreError::other("book destination has no filename"))?;
             let destination = fs::canonicalize(parent_directory(&destination)?)?.join(name);
             let imports = DIRECT_IMPORTS.get_or_init(Default::default);
             if !imports.lock().unwrap_or_else(PoisonError::into_inner).insert(destination.clone()) {
-                return Err(AssetStoreError::operation("book destination is being prepared"));
+                return Err(AssetStoreError::other("book destination is being prepared"));
             }
             let direct = DirectBook { path: destination.clone() };
             // This is the only Android compatibility-copy call. Preparation
             // runs off the library thread without the background job's gate.
-            persist_book_noclobber(temporary, &destination).map_err(AssetStoreError::operation)?;
+            persist_book_noclobber(temporary, &destination).map_err(AssetStoreError::other)?;
             let temporary = temporary::TempPath::try_from_path(&destination)?;
-            let verified = VerifiedPath::matching_unpublished(destination.clone(), hash)?.ok_or_else(|| AssetStoreError::operation("prepared file contains different book bytes"))?;
+            let verified = VerifiedPath::matching_bytes(destination.clone(), |path| if let Some(checksum) = checksum { Ok(hash_file(&mut fs::open(path)?)? == checksum) } else { content_matches(path, hash, assets_root) })?
+                .ok_or_else(|| AssetStoreError::other("prepared file contains different book bytes"))?;
             Ok(Self { temporary: Some(temporary), destination, verified, _direct: direct })
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = hash;
+            let _ = (hash, checksum, assets_root);
             Ok(Self { temporary: Some(temporary), destination })
         }
     }
@@ -549,12 +483,12 @@ impl PreparedFile {
         #[cfg(target_os = "android")]
         {
             self.verified.check_metadata()?;
-            self.temporary.take().expect("unpublished file").keep().map_err(AssetStoreError::operation)?;
+            self.temporary.take().expect("unpublished file").keep().map_err(AssetStoreError::other)?;
             Ok(())
         }
         #[cfg(not(target_os = "android"))]
         {
-            persist_book_noclobber(self.temporary.take().expect("unpublished file"), &self.destination).map_err(AssetStoreError::operation)
+            persist_book_noclobber(self.temporary.take().expect("unpublished file"), &self.destination).map_err(AssetStoreError::other)
         }
     }
 }
@@ -572,27 +506,14 @@ impl Drop for PreparedFile {
     }
 }
 
-pub(crate) struct StagedBook {
-    pub(crate) byte_checksum: ContentHash,
-    // A cleanup guard; direct imports use the final path from the outset.
-    pub(crate) temporary_path: temporary::TempPath,
-    pub(crate) book_id: BookId,
-    pub(crate) size_bytes: u64,
-    pub(crate) direct: Option<DirectBook>,
-}
-
-pub(crate) struct CopiedBook {
-    pub(crate) copied_digest: Option<(ContentHash, u64, u64)>,
-    pub(crate) temporary_path: temporary::TempPath,
-    pub(crate) direct: Option<DirectBook>,
-}
-
 pub(crate) static DIRECT_IMPORTS: OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
+#[cfg(target_os = "android")]
 pub(crate) struct DirectBook {
     pub(crate) path: PathBuf,
 }
 
+#[cfg(target_os = "android")]
 impl Drop for DirectBook {
     fn drop(&mut self) {
         if let Some(imports) = DIRECT_IMPORTS.get() {
@@ -604,7 +525,9 @@ impl Drop for DirectBook {
 pub(crate) fn import_in_progress(path: &Path) -> bool {
     let Some(imports) = DIRECT_IMPORTS.get() else { return false };
     let imports = imports.lock().unwrap_or_else(PoisonError::into_inner);
-    !imports.is_empty() && fs::canonicalize(&path).is_ok_and(|path| imports.contains(&path))
+    // Document locators are already absolute and have no symlink aliases.
+    // Their canonicalization would issue a provider metadata query per entry.
+    !imports.is_empty() && (imports.contains(path) || (!fs::is_document_path(path) && fs::canonicalize(path).is_ok_and(|path| imports.contains(&path))))
 }
 
 pub(crate) fn write_import_bytes(handle: &Handle, file: &mut File, source: &mut (dyn std::io::Read + Send), directory: &Path) -> Result<(ContentHash, u64), AssetStoreError> {
@@ -614,22 +537,22 @@ pub(crate) fn write_import_bytes(handle: &Handle, file: &mut File, source: &mut 
     loop {
         let read = match source.read(&mut buffer) {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            result => result.map_err(|error| AssetStoreError::operation(Error::new(error.kind(), format!("could not read the selected book: {error}"))))?,
+            result => result.map_err(|error| AssetStoreError::other(Error::new(error.kind(), format!("could not read the selected book: {error}"))))?,
         };
         if read == 0 {
             break;
         }
-        file.write_all(&buffer[..read]).map_err(|error| AssetStoreError::operation(Error::new(error.kind(), format!("could not write the imported book in library folder '{}': {error}", directory.display()))))?;
+        file.write_all(&buffer[..read]).map_err(|error| AssetStoreError::other(Error::new(error.kind(), format!("could not write the imported book in library folder '{}': {error}", directory.display()))))?;
     }
     if source.size_bytes() == 0 {
-        return Err(AssetStoreError::operation("book is empty".to_owned()));
+        return Err(AssetStoreError::other("book is empty".to_owned()));
     }
     #[cfg(target_os = "linux")]
     if let Some(batch) = &handle.import_batch {
         batch.queue_writeback(file, source.size_bytes());
     }
     if handle.import_batch.is_none() {
-        file.sync_all().map_err(|error| AssetStoreError::operation(Error::new(error.kind(), format!("could not flush the imported book in library folder '{}': {error}", directory.display()))))?;
+        file.sync_all().map_err(|error| AssetStoreError::other(Error::new(error.kind(), format!("could not flush the imported book in library folder '{}': {error}", directory.display()))))?;
     }
     Ok((source.checksum(), source.size_bytes()))
 }
@@ -643,58 +566,7 @@ pub(crate) async fn evict_book_files(handle: &Handle, _book: BookId, paths: Vec<
         Ok(lease)
     })
     .await
-    .map_err(AssetStoreError::operation)?
-}
-
-pub(crate) async fn evictable_book_bytes(handle: &Handle, _book: BookId, paths: Vec<RelativeBookPath>) -> Result<u64, AssetStoreError> {
-    let handle = handle.clone();
-    client_platform_runtime::executor::run_blocking(move || {
-        let mut total = 0_u64;
-        let mut counted = HashSet::new();
-        for relative in paths {
-            for path in projection::book_eviction_files(&placement_path(&handle, &relative))? {
-                if counted.insert(path.clone()) {
-                    total = total.saturating_add(fs::symlink_metadata(path)?.len());
-                }
-            }
-        }
-        Ok(total)
-    })
-    .await
-    .map_err(AssetStoreError::operation)?
-}
-
-pub(crate) async fn stored_book_bytes(handle: &Handle, _book: BookId, paths: Vec<RelativeBookPath>) -> Result<u64, AssetStoreError> {
-    book_bytes_at_paths(handle, paths).await
-}
-
-pub(crate) async fn book_bytes_at_paths(handle: &Handle, paths: Vec<RelativeBookPath>) -> Result<u64, AssetStoreError> {
-    let handle = handle.clone();
-    client_platform_runtime::executor::run_blocking(move || {
-        let mut total = 0_u64;
-        let mut counted = HashSet::new();
-        for relative in paths {
-            let path = placement_path(&handle, &relative);
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if metadata.is_file() && counted.insert(path.clone()) {
-                total = total.saturating_add(metadata.len());
-            } else if metadata.is_dir() {
-                for entry in walk::WalkDir::new(path).follow_links(false) {
-                    let entry = entry.map_err(AssetStoreError::operation)?;
-                    if entry.file_type().is_file() && counted.insert(entry.path().to_owned()) {
-                        total = total.saturating_add(entry.metadata().map_err(AssetStoreError::operation)?.len());
-                    }
-                }
-            }
-        }
-        Ok(total)
-    })
-    .await
-    .map_err(AssetStoreError::operation)?
+    .map_err(AssetStoreError::other)?
 }
 
 #[cfg(target_os = "android")]
@@ -768,81 +640,30 @@ pub(crate) fn read(handle: &Handle, name: String) -> Result<Option<Vec<u8>>, Ass
 /// Read contents asynchronously after resolving their library-relative path.
 pub(crate) async fn read_bytes(handle: &Handle, name: String) -> Result<Option<Vec<u8>>, AssetStoreError> {
     let Some(path) = readable_path(handle, name)? else { return Ok(None) };
-    match run_blocking(move || fs::read(path)).await.map_err(AssetStoreError::operation)? {
+    match run_blocking(move || fs::read(path)).await.map_err(AssetStoreError::other)? {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-pub(crate) fn update_thumbnail_cache(handle: &Handle, max_bytes: u64, incoming: Option<(&BookId, &[u8])>) -> Result<(), AssetStoreError> {
-    use std::{fs, io::Write};
-
-    if !root_available(handle) {
-        return Err(AssetStoreError::operation("library folder is unavailable"));
-    }
-    // Serialize pruning and publication across handles and processes, while
-    // callers download and decode different covers concurrently.
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(handle.leases_root.join("thumbnail-cache"))?;
-    FileExt::lock_exclusive(&lock)?;
-    if !root_available(handle) {
-        return Err(AssetStoreError::operation("library folder is unavailable"));
-    }
-    let reserved = incoming.map_or(0, |(_, bytes)| bytes.len() as u64);
-    let available = max_bytes.checked_sub(reserved).ok_or_else(|| AssetStoreError::operation("thumbnail exceeds cache limit"))?;
-    let directory = handle.assets_root.join("thumbnail");
-    let mut files = Vec::new();
-    let mut total = 0_u64;
-    for entry in fs::read_dir(&directory)? {
-        let entry = entry?;
-        // Never follow symlinks or recurse into other storage.
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.is_file() {
-            total = total.saturating_add(metadata.len());
-            files.push((metadata.modified()?, entry.path(), metadata.len()));
-        }
-    }
-    files.sort_unstable_by_key(|(modified, _, _)| *modified);
-    for (_, path, size) in files {
-        if total <= available {
-            break;
-        }
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        total = total.saturating_sub(size);
-    }
-    if let Some((hash, bytes)) = incoming {
-        // Reserve space before staging, so even the temporary write fits.
-        let mut file = temporary::Builder::new().prefix(".bokheim-thumbnail.part-").tempfile_in(&directory)?;
-        file.write_all(bytes)?;
-        file.as_file().sync_all()?;
-        let destination = directory.join(hash.to_hex());
-        file.persist(&destination).map_err(|error| error.error)?;
-        sync_parent(&destination)?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn write(handle: &Handle, name: String, bytes: &[u8]) -> Result<(), AssetStoreError> {
     if name.starts_with("book/") {
-        return Err(AssetStoreError::operation("native books require a library destination"));
+        return Err(AssetStoreError::other("native books require a library destination"));
     }
-    let hash = name.strip_prefix("thumbnail/").and_then(|name| name.split('.').next()).ok_or_else(|| AssetStoreError::operation("unsupported native asset path"))?;
-    let Some(lease) = lease(handle, hash, false)? else { return Err(AssetStoreError::operation("book is busy; retry thumbnail write")) };
+    let hash = name.strip_prefix("thumbnail/").and_then(|name| name.split('.').next()).ok_or_else(|| AssetStoreError::other("unsupported native asset path"))?;
+    let Some(lease) = lease(handle, hash, false)? else { return Err(AssetStoreError::other("book is busy; retry thumbnail write")) };
     write_files(handle, vec![(name, bytes.to_owned())], Some(lease)).await
 }
 
-pub(crate) async fn write_files(handle: &Handle, files: Vec<(String, Vec<u8>)>, lease: Option<Lease>) -> Result<(), AssetStoreError> {
+pub(crate) async fn write_files(handle: &Handle, files: Vec<(String, Vec<u8>)>, lease: Option<BookLease>) -> Result<(), AssetStoreError> {
     let root = handle.root_access.clone().read_owned().await;
     let handle = handle.clone();
     run_blocking(move || {
         use std::io::Write as _;
         let _access = (root, lease);
-        if !root_available(&handle) {
-            return Err(AssetStoreError::operation("library folder is unavailable"));
+        if !handle.enabled.load(Ordering::Acquire) {
+            return Err(AssetStoreError::other("library folder is unavailable"));
         }
         let mut prepared = Vec::with_capacity(files.len());
         for (name, bytes) in files {
@@ -852,8 +673,8 @@ pub(crate) async fn write_files(handle: &Handle, files: Vec<(String, Vec<u8>)>, 
             file.as_file().sync_all()?;
             prepared.push((file.into_temp_path(), destination));
         }
-        if !root_available(&handle) {
-            return Err(AssetStoreError::operation("library folder is unavailable"));
+        if !handle.enabled.load(Ordering::Acquire) {
+            return Err(AssetStoreError::other("library folder is unavailable"));
         }
         // Prepare every variant before publishing the set under its lease.
         for (temporary, destination) in prepared {
@@ -863,15 +684,15 @@ pub(crate) async fn write_files(handle: &Handle, files: Vec<(String, Vec<u8>)>, 
         Ok(())
     })
     .await
-    .map_err(AssetStoreError::operation)?
+    .map_err(AssetStoreError::other)?
 }
 
 pub(crate) fn remove(handle: &Handle, name: String) -> Result<bool, AssetStoreError> {
     if !handle.enabled.load(Ordering::Acquire) {
-        return Err(AssetStoreError::operation("library storage is unavailable"));
+        return Err(AssetStoreError::other("library storage is unavailable"));
     }
     if name.starts_with("book/") {
-        return Err(AssetStoreError::operation("native books require explicit paths"));
+        return Err(AssetStoreError::other("native books require explicit paths"));
     }
     match fs::remove_file(handle.assets_root.join(name)) {
         Ok(()) => Ok(true),
@@ -893,13 +714,13 @@ mod lease_location_tests {
     async fn missing_files_report_root_loss_once_and_leave_healthy_roots_alone() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let library = tempfile::tempdir().unwrap();
-        let store = super::super::AssetStore::open(library.path().to_str().unwrap()).unwrap();
+        let store = super::super::AssetStore::open(library.path().to_str().unwrap(), &library.path().join(".bokheim/private-assets")).unwrap();
         let failures = Arc::new(AtomicUsize::new(0));
         let reported = failures.clone();
         store.on_root_unavailable(move || {
             reported.fetch_add(1, Ordering::Relaxed);
         });
-        let hash = BookId::from(blake3::hash(b"missing book"));
+        let hash = BookId::from_initial_content((blake3::hash(b"missing book")).into());
         let paths = [RelativeBookPath::parse("book.epub").unwrap()];
 
         assert!(!store.book_exists(&hash, &paths).await.unwrap());
@@ -918,13 +739,13 @@ mod lease_location_tests {
     async fn a_returning_mount_reports_its_changed_identity_even_when_the_book_exists() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let library = tempfile::tempdir().unwrap();
-        let store = super::super::AssetStore::open(library.path().to_str().unwrap()).unwrap();
+        let store = super::super::AssetStore::open(library.path().to_str().unwrap(), &library.path().join(".bokheim/private-assets")).unwrap();
         let failures = Arc::new(AtomicUsize::new(0));
         let reported = failures.clone();
         store.on_root_unavailable(move || {
             reported.fetch_add(1, Ordering::Relaxed);
         });
-        let hash = BookId::from(blake3::hash(b"book"));
+        let hash = BookId::from_initial_content((blake3::hash(b"book")).into());
         let paths = [RelativeBookPath::parse("book.epub").unwrap()];
         std::fs::write(library.path().join("book.epub"), b"book").unwrap();
         assert!(store.book_exists(&hash, &paths).await.unwrap());
@@ -937,10 +758,10 @@ mod lease_location_tests {
     #[test]
     fn dropping_download_writer_removes_its_temporary_file() {
         let library = tempfile::tempdir().unwrap();
-        let store = super::super::AssetStore::open(library.path().to_str().unwrap()).unwrap();
+        let store = super::super::AssetStore::open(library.path().to_str().unwrap(), &library.path().join(".bokheim/private-assets")).unwrap();
         let destination = library.path().join("book.epub");
         std::fs::write(&destination, b"existing book").unwrap();
-        let hash = BookId::from(blake3::hash(b"existing book"));
+        let hash = BookId::from_initial_content((blake3::hash(b"existing book")).into());
         let path = RelativeBookPath::parse("book.epub").unwrap();
         let writer = store.begin_book_write(&path, &hash).unwrap();
         assert_eq!(std::fs::read_dir(library.path()).unwrap().count(), 3);
@@ -952,7 +773,7 @@ mod lease_location_tests {
     #[test]
     fn admitted_thumbnail_write_finishes_after_cancellation_and_releases_its_lease() {
         let library = tempfile::tempdir().unwrap();
-        let handle = open(library.path().to_str().unwrap()).unwrap();
+        let handle = open(library.path().to_str().unwrap(), &library.path().join(".bokheim/private-assets")).unwrap();
         let hash = blake3::hash(b"thumbnail owner").to_hex().to_string();
         let destination = handle.assets_root.join("thumbnail").join(&hash);
         std::fs::write(&destination, b"original cover").unwrap();
@@ -982,13 +803,13 @@ mod prepared_file_tests {
     #[test]
     fn prepared_removal_preserves_a_file_changed_before_publish() {
         let root = tempfile::tempdir().unwrap();
-        let handle = open(root.path().to_str().unwrap()).unwrap();
+        let handle = open(root.path().to_str().unwrap(), &root.path().join(".bokheim/private-assets")).unwrap();
         let path = root.path().join("book.epub");
         std::fs::write(&path, b"original").unwrap();
-        let hash = BookId::from(blake3::hash(b"original"));
+        let hash = BookId::from_initial_content((blake3::hash(b"original")).into());
         let prepared = prepare_removal(&handle, &hash, &RelativeBookPath::parse("/book.epub").unwrap()).unwrap();
         std::fs::write(&path, b"externally changed book").unwrap();
-        assert!(prepared.publish().is_err());
+        assert!(prepared.publish_short().is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"externally changed book");
     }
 }
@@ -1002,21 +823,21 @@ mod identity_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("book.m4b");
         std::fs::write(&path, include_bytes!("../../../tests/fixtures/embedded-cover.m4b")).unwrap();
-        let original_identity = BookId::from(hash_file(&mut File::open(&path).unwrap()).unwrap());
+        let original_identity = BookId::from_initial_content((hash_file(&mut File::open(&path).unwrap()).unwrap()).into());
         // A non-audio MP4 edit changes identity because all file bytes are hashed.
         use std::io::Write as _;
         OpenOptions::new().append(true).open(&path).unwrap().write_all(b"\0\0\0\x0cfreedata").unwrap();
-        assert!(!content_matches(&path, &original_identity).unwrap());
-        let identity = BookId::from(hash_file(&mut File::open(&path).unwrap()).unwrap());
-        assert!(content_matches(&path, &identity).unwrap());
-        let store = super::super::AssetStore::open(directory.path().to_str().unwrap()).unwrap();
+        assert!(!content_matches(&path, &original_identity, directory.path()).unwrap());
+        let identity = BookId::from_initial_content((hash_file(&mut File::open(&path).unwrap()).unwrap()).into());
+        assert!(content_matches(&path, &identity, directory.path()).unwrap());
+        let store = super::super::AssetStore::open(directory.path().to_str().unwrap(), &directory.path().join(".bokheim/private-assets")).unwrap();
         let copied = store.stage_book(RelativeBookPath::parse("copy.m4b").unwrap(), Box::new(File::open(&path).unwrap())).await.unwrap();
-        assert!(content_matches(copied.path(), &identity).unwrap());
+        assert!(content_matches(copied.path(), &identity, directory.path()).unwrap());
         // Renaming preserves bytes and therefore preserves identity.
         let renamed = directory.path().join("extensionless");
         std::fs::rename(path, &renamed).unwrap();
-        assert!(content_matches(&renamed, &identity).unwrap());
-        assert!(!content_matches(&renamed, &BookId::new(&"0".repeat(64))).unwrap());
+        assert!(content_matches(&renamed, &identity, directory.path()).unwrap());
+        assert!(!content_matches(&renamed, &BookId::from_bytes([0x00; 32]), directory.path()).unwrap());
     }
 }
 
@@ -1026,35 +847,4 @@ pub(crate) fn create_child_directory(path: &Path) -> Result<(), Error> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists && fs::is_dir(&path) => Ok(()),
         Err(error) => Err(error),
     }
-}
-
-/// Files in library folders keep their names. Only identity-keyed proof and
-/// thumbnail sidecars move; this is safe to repeat after a partial migration.
-pub(crate) fn migrate_book_ids(handle: &Handle, ids: &[(BookId, BookId)]) -> Result<(), AssetStoreError> {
-    for &(old, new) in ids {
-        let proof = handle.assets_root.join("local-proofs").join(old.to_hex());
-        for checksum in read_local_proof(&proof)?.lines() {
-            let checksum = checksum.parse::<ContentHash>().map_err(AssetStoreError::operation)?;
-            remember_local_checksum(handle, &new, checksum)?;
-        }
-        match fs::remove_file(&proof) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let directory = handle.assets_root.join("thumbnail");
-        let old = old.to_hex();
-        for file in fs::read_dir(&directory)? {
-            let file = file?;
-            let name = file.file_name();
-            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&old)).filter(|suffix| suffix.is_empty() || suffix.starts_with('.')) else { continue };
-            let destination = directory.join(format!("{new}{suffix}"));
-            if fs::try_exists(&destination)? {
-                fs::remove_file(file.path())?;
-            } else {
-                fs::rename(file.path(), destination)?;
-            }
-        }
-    }
-    Ok(())
 }

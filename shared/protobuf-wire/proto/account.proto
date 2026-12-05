@@ -2,20 +2,28 @@
 syntax = "proto3";
 package bokheim.http;
 
-import "sync.proto";
-
-message LoginRequest {
-  string email = 1;
-  string password = 2;
+message LibraryDefinition {
+  bytes library_id = 1;
+  string library_name = 2;
+  // 0 = Local, 1 = Bokheim
+  int32 storage = 3;
 }
 
-message DeleteAccountRequest {
-  string email = 1;
-  string password = 2;
-  string confirmation = 3;
+message CloudStorageChange {
+  bytes change_id = 1;
+  bool enabled = 2;
 }
 
-message PublicRegistrationRequest {
+message LibraryCloudStorage {
+  bytes library_id = 1;
+  bool enabled = 2;
+}
+
+message DeleteLibraryResponse {
+  bytes library_id = 1;
+}
+
+message PasswordCredentials {
   string email = 1;
   string password = 2;
 }
@@ -44,23 +52,22 @@ message AuthResponse {
   int64 expires_at = 2;
   string refresh_token = 3;
   int64 refresh_expires_at = 4;
-  string user_id = 5;
-  string email = 6;
+  AccountIdentity user = 5;
 }
 
-message MeResponse {
+message AccountIdentity {
   string user_id = 1;
   string email = 2;
 }
 
-message StorageUsageResponse {
+message StorageUsage {
   uint64 used_bytes = 1;
   uint64 reserved_bytes = 2;
   uint64 quota_bytes = 3;
 }
 
 message LibraryStorageUsage {
-  string library_id = 1;
+  bytes library_id = 1;
   uint64 used_bytes = 2;
 }
 
@@ -71,10 +78,10 @@ message BookStorageUsage {
 
 message AccountSnapshotResponse {
   // Maximum entries: 4096.
-  repeated LibrarySummary libraries = 1;
+  repeated LibraryDefinition libraries = 1;
   // Maximum entries: 4096.
   repeated bytes deleted_library_ids = 2;
-  StorageUsageResponse storage = 3;
+  StorageUsage storage = 3;
   // Maximum entries: 4096.
   repeated LibraryStorageUsage library_storage = 4;
 }
@@ -86,7 +93,7 @@ message SessionSummary {
   bool current = 4;
 }
 
-message SessionRevocationResponse {
+message SessionRevocation {
   bool revoked = 1;
   bool signed_out = 2;
 }
@@ -121,5 +128,12 @@ message AccountEntitlementsResponse {
   uint64 base_storage_quota_bytes = 1;
   uint64 storage_quota_bytes = 2;
   optional AccountSubscription subscription = 3;
+}
+
+message Notification {
+  uint32 kind = 1; // 1=hello, 2=library_changed, 3=libraries_changed, 4=reconcile
+  optional uint64 heartbeat_seconds = 2;
+  optional uint64 timeout_seconds = 3;
+  optional bytes library_id = 4;
 }
 

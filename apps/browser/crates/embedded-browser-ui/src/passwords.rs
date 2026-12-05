@@ -1,7 +1,7 @@
 //! Device-local browser passwords. The profile holds only site/account labels;
 //! secrets live in the OS credential store, outside all sync contracts.
-use ui_text::text;
 use operation_failure::OperationError;
+use ui_text::text;
 
 use keyring::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};

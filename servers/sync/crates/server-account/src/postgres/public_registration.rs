@@ -1,5 +1,5 @@
 use super::{crypto, email_taken, internal, issue_token_pair, issued_session, normalized_email, PostgresAccountService, TOKEN_LEN};
-use crate::core::{AccountEmailKind, AuthError, AuthenticatedUser, IssuedSession};
+use crate::core::{AccountEmailKind, AuthError, AccountIdentity, IssuedSession};
 use account_contract::{EMAIL_RESEND_COOLDOWN_SECONDS, PASSWORD_MAX_BYTES, PASSWORD_MIN_CHARACTERS};
 use chrono::{Duration, Utc};
 use sqlx::{Postgres, Transaction};
@@ -30,14 +30,14 @@ fn validate_configured_password(password: &str) -> Result<(), AuthError> {
 }
 
 impl PostgresAccountService {
-    pub(super) async fn ensure_configured_user_impl(&self, email: &str, password: &str) -> Result<AuthenticatedUser, AuthError> {
+    pub(super) async fn ensure_configured_user_impl(&self, email: &str, password: &str) -> Result<AccountIdentity, AuthError> {
         let email = normalized_email(email)?;
         validate_configured_password(password)?;
 
         let existing: Option<(String, Option<String>)> = sqlx::query_as("SELECT id, password_hash FROM users WHERE email=$1").bind(&email).fetch_optional(&self.pool).await.map_err(internal)?;
         if let Some((user_id, Some(password_hash))) = &existing {
             if self.verify_password(password.to_owned(), password_hash.clone()).await? {
-                return Ok(AuthenticatedUser { user_id: user_id.clone(), email });
+                return Ok(AccountIdentity { user_id: user_id.clone(), email });
             }
         }
 
@@ -62,7 +62,7 @@ impl PostgresAccountService {
         sqlx::query("DELETE FROM account_email_outbox WHERE recipient=$1").bind(&email).execute(&mut *transaction).await.map_err(internal)?;
         transaction.commit().await.map_err(internal)?;
         self.identity_cache.invalidate_user(&user_id);
-        Ok(AuthenticatedUser { user_id, email })
+        Ok(AccountIdentity { user_id, email })
     }
 
     pub(super) async fn request_public_registration_impl(&self, email: &str, password: &str) -> Result<(), AuthError> {
@@ -190,7 +190,7 @@ impl PostgresAccountService {
         sqlx::query("DELETE FROM account_email_outbox WHERE recipient=$1 AND message_kind='verify_email'").bind(&email).execute(&mut *transaction).await.map_err(internal)?;
         let tokens = issue_token_pair(&mut transaction, &user_id).await?;
         transaction.commit().await.map_err(internal)?;
-        Ok(issued_session(tokens, AuthenticatedUser { user_id, email }))
+        Ok(issued_session(tokens, AccountIdentity { user_id, email }))
     }
 
     pub(super) async fn request_password_reset_impl(&self, email: &str) -> Result<(), AuthError> {

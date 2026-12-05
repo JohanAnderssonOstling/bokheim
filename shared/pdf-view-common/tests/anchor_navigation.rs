@@ -189,7 +189,7 @@ fn crop_analysis_keeps_navigation_history_in_original_pdf_coordinates() {
     let next = FitWidthAnchor::new(1, 0.2);
     let mut pager = FitWidthAnchorPager::new([(page(0), vec![]), (page(1), vec![])], viewport, 2, original).unwrap();
     pager.seek(next, true).unwrap();
-    let cropped = FitWidthPage::new(0, 480.0, 1920.0).unwrap().with_source_crop(NormalizedRect::new(0.1, 0.1, 0.8, 0.8));
+    let cropped = FitWidthPage::new(0, 480.0, 1920.0).unwrap().with_source_crop(NormalizedRect::clamped(0.1, 0.1, 0.8, 0.8));
     pager.reconfigure([(cropped, vec![]), (page(1), vec![])], viewport, 2, next).unwrap();
     assert!(pager.backward().unwrap());
     assert_eq!(pager.window().start(), original);

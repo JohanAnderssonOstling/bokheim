@@ -1,12 +1,16 @@
 //! Filesystem durability mechanisms independent of book layout.
+#[cfg(any(target_os = "android", test))]
+mod android;
+#[cfg(target_os = "android")]
+pub use android::persist_noclobber;
 #[cfg(not(target_arch = "wasm32"))]
-use client_platform_runtime::filesystem as fs;
+use client_platform_runtime_core::filesystem as fs;
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
-use client_platform_runtime::filesystem::temporary;
+use client_platform_runtime_core::filesystem::temporary;
 #[derive(Default)]
 struct Retry {
     attempts: usize,
@@ -87,10 +91,12 @@ pub fn start_file_writeback(file: &fs::File) -> io::Result<()> {
         }
     })
 }
+#[cfg(not(target_os = "android"))]
 pub fn persist_noclobber(temporary: temporary::TempPath, destination: &Path) -> Result<(), temporary::PathPersistError> {
     persist_with_retry(temporary, |temporary| temporary.persist_noclobber(destination))
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn persist_with_retry(mut temporary: temporary::TempPath, mut persist: impl FnMut(temporary::TempPath) -> Result<(), temporary::PathPersistError>) -> Result<(), temporary::PathPersistError> {
     let mut retry = Retry::default();
     loop {

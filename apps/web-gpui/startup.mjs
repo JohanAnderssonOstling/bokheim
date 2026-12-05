@@ -32,7 +32,7 @@ export async function startApplication(panel, initialize, {reload = () => locati
     }
     let fail;
     const ready = new Promise((resolve, reject) => {
-        fail = error => reject(error instanceof Error ? error : Object.assign(new Error(error?.message || String(error)), {failure: error?.failure}));
+        fail = error => reject(error instanceof Error ? error : Object.assign(new Error(error?.message || String(error)), {failure: error?.failure, storageBusy: error?.storageBusy}));
         globalThis.__BOKHEIM_STARTUP_READY__ = () => {
             started = true;
             if (progress) progress.value = 100;
@@ -67,7 +67,7 @@ export async function startApplication(panel, initialize, {reload = () => locati
     } catch (error) {
         onFailure();
         console.error('Bokheim startup failed', error);
-        const busy = error?.failure === 'StorageBusy';
+        const busy = error?.storageBusy === true;
         const message = document.createElement('p');
         message.textContent = error?.failure === 'StorageFull' ? text('dictionary.disk_full') : busy ? text('web.close_other_app_tabs_then_reload') : text('web.couldn_t_start_the_app_reload_to_retry');
         const button = document.createElement('button');

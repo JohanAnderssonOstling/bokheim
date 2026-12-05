@@ -3,6 +3,10 @@
 //! record. The client keeps no enrichment state beyond the last answer.
 use serde::{Deserialize, Serialize};
 
+pub use protobuf_wire::typed as transport;
+mod generated;
+
+pub const BOOKS_ROUTE: &str = "/v4/books";
 pub const MAX_BOOKS_PER_REQUEST: usize = 8;
 pub const MAX_BOOKS_REQUEST_BYTES: usize = 1024 * 1024;
 
@@ -17,25 +21,17 @@ pub struct BookEnrichmentRequest {
 pub struct BookFacts {
     /// Opaque correlation key, echoed back. Not a library identifier.
     pub key: String,
-    /// `description` is sent empty: the file's own description always wins,
-    /// so the server only needs to report what it found.
-    #[serde(with = "book_model::record_transport")]
-    pub record: book_model::BookRecord,
+    /// Bibliographic file facts; the file's own description stays local.
+    pub record: book_model::BookDetails,
+    /// Resolve a description only when requested.
+    pub needs_description: bool,
     pub audiobook: bool,
-    /// Resolve artwork only when the caller still needs a cover. Older clients
-    /// omit this flag and retain the original cover-enrichment behavior.
-    #[serde(default = "needs_cover_by_default")]
+    /// Resolve artwork only when the caller still needs a cover.
     pub needs_cover: bool,
     /// Other ways to read the book's title and local filenames, parsed on the
     /// device and unconfirmed. The server tries each as an alternative lookup.
-    #[serde(default)]
     pub readings: Vec<TitleReading>,
-    #[serde(default)]
     pub recording: Option<crate::audible::LookupRequest>,
-}
-
-fn needs_cover_by_default() -> bool {
-    true
 }
 
 /// One reading of a title or filename. `surname` is set instead of
@@ -61,20 +57,14 @@ pub struct BookEnrichment {
     pub status: BookEnrichmentStatus,
     /// The file facts with everything the server resolved merged in. Present
     /// when `status` is `Found`. `description` is the server's description,
-    /// empty when none was found.
-    #[serde(default, with = "book_model::record_transport::optional")]
+    /// empty when none was requested or found.
     pub record: Option<book_model::BookRecord>,
     /// An audiobook's chapters from its matched recording.
-    #[serde(default, with = "book_model::toc_transport::optional")]
     pub toc: Option<Vec<book_model::BookTocEntry>>,
-    #[serde(default)]
     pub cover: Option<CoverSource>,
     /// A failed pipeline stage, including when other stages produced a usable
-    /// `Found` result. Omitted by servers predating this field.
-    /// Missing or unrecognized stages must not trigger optional-cover recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `Found` result. Unknown stages must not trigger optional-cover recovery.
     pub failure: Option<BookEnrichmentFailure>,
-    #[serde(default)]
     pub detail: String,
 }
 
@@ -94,7 +84,6 @@ pub enum BookEnrichmentStatus {
 pub enum BookEnrichmentFailure {
     Lookup,
     Cover,
-    #[serde(other)]
     Unknown,
 }
 

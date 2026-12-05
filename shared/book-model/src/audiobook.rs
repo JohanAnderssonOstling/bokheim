@@ -26,3 +26,25 @@ pub enum ChapterOrigin {
     Audnexus,
     FullAudiobookFallback,
 }
+
+/// Display cleanup for an audiobook entry, using its one-based position.
+/// Keep the original stored heading as matching evidence.
+pub fn audiobook_chapter_display_title(title: &str, position: usize) -> String {
+    let spaced = title.replace('_', " ");
+    let clean = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let digits = clean.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && clean[..digits].parse::<usize>().ok() == Some(position) {
+        let remainder = &clean[digits..];
+        if remainder.is_empty() {
+            return format!("Chapter {position}");
+        }
+        let separator = |c: char| c.is_whitespace() || matches!(c, '.' | '-' | ':' | ')');
+        if remainder.starts_with(separator) {
+            let name = remainder.trim_start_matches(separator);
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+    }
+    clean
+}

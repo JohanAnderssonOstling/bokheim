@@ -1,4 +1,4 @@
-//! Playback keys take precedence over document and library navigation.
+//! Playback shortcuts preserve text editing, overlays and graph navigation.
 
 use gpui::{Context, Modifiers, Window};
 use gpui_component::WindowExt;
@@ -15,6 +15,7 @@ impl ApplicationPane {
                 if window.window_handle() != handle
                     || key.modifiers != Modifiers::default()
                     || !matches!(key.key.as_str(), "space" | "left" | "right")
+                    || matches!(key.key.as_str(), "left" | "right") && event.context_stack.iter().any(|context| context.contains("BrowseGraph"))
                     || window.is_text_input_active()
                     || window.has_active_dialog(cx)
                     || window.has_active_sheet(cx)
@@ -24,16 +25,16 @@ impl ApplicationPane {
                 }
                 let Some(target) = target.upgrade() else { return };
                 let handled = target.update(cx, |pane, cx| {
-                    if pane.opening || !pane.opening_focus.contains_focused(window, cx) {
+                    if pane.opening.is_some() || !pane.opening_focus.contains_focused(window, cx) {
                         return false;
                     }
                     if key.key == "space" {
-                        if let Some(reader) = &pane.reader
-                            && reader.view.update(cx, |reader, cx| reader.toggle_narration(cx))
+                        if let Some(reader) = pane.reader_view()
+                            && reader.update(cx, |reader, cx| reader.toggle_narration(cx))
                         {
                             return true;
                         }
-                    } else if pane.reader.is_some() {
+                    } else if pane.reader_view().is_some() {
                         return false;
                     }
                     let Some(audio) = &pane.audiobook else { return false };

@@ -3,12 +3,13 @@
 pub use operation_failure::{Classified, Failure, OperationError as UpdateError};
 use semver::Version;
 use std::collections::BTreeMap;
-pub use update_protocol::{ApplicationRelease, Artifact, CatalogRelease, MAX_MANIFEST_BYTES, Manifest, SIGNATURE_CONTEXT, SignedManifest, TaxonomyRelease, VerifiedManifest, decode_hex, validate_https_url};
+pub use update_protocol::{decode_hex, validate_https_url, ApplicationRelease, Artifact, CatalogRelease, Manifest, SignedManifest, TaxonomyRelease, VerifiedManifest, MAX_MANIFEST_BYTES, SIGNATURE_CONTEXT};
 
 #[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
 pub mod blocking;
 
 pub mod coordinator;
+pub mod worker;
 
 pub mod fetch;
 pub mod taxonomy;

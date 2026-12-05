@@ -1,7 +1,7 @@
 use operation_failure::OperationError;
 use ui_text::text;
 
-use app::{AppDataLocation, host::BackendLaunch};
+use app::{AppDataLocation, StartupError, host::BackendLaunch};
 use gpui_android::{AndroidApp, AndroidPlatform, AndroidPlatformOptions};
 use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject, JString};
@@ -42,7 +42,7 @@ fn android_main(app: AndroidApp) {
     }
 }
 
-fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
+fn run_android(app: AndroidApp) -> Result<(), StartupError> {
     let data_dir = app.internal_data_path().ok_or("Android did not provide a private application data directory")?;
     // Retain the application context and class, never an Activity: media
     // commands remain valid after the activity is destroyed or recreated.
@@ -71,12 +71,10 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
             log::error!("could_not_initialize_android_audiobook_bridge: {error}");
             text!(startup::could_not_initialize_android_audiobook_bridge).to_owned()
         })?;
-    let library_root = audio_vm
-        .attach_current_thread(|env| {
-            let root = env.call_static_method(&audio_class, jni::jni_str!("defaultLibraryLocation"), jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"), &[jni::objects::JValue::Object(audio_context.as_ref())])?.l()?;
-            env.cast_local::<JString>(root)?.try_to_string(env)
-        })
-        .map_err(app::BackendError::operation)?;
+    let library_root = audio_vm.attach_current_thread(|env| {
+        let root = env.call_static_method(&audio_class, jni::jni_str!("defaultLibraryLocation"), jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"), &[jni::objects::JValue::Object(audio_context.as_ref())])?.l()?;
+        env.cast_local::<JString>(root)?.try_to_string(env)
+    })?;
     let (back_sender, back_receiver) = async_channel::unbounded();
     *NATIVE_BACK.lock().unwrap_or_else(PoisonError::into_inner) = Some(back_sender);
     let (incoming_sender, incoming_files) = async_channel::bounded(8);
@@ -86,7 +84,7 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
     }
     client_platform_runtime::filesystem::temporary::configure_root(data_dir.join("temporary"))?;
     let storage_vm = audio_vm.clone();
-    let storage_refs = audio_vm.attach_current_thread(|env| Ok::<_, jni::errors::Error>((env.new_global_ref(&audio_class)?, env.new_global_ref(&audio_context)?))).map_err(app::BackendError::operation)?;
+    let storage_refs = audio_vm.attach_current_thread(|env| Ok::<_, jni::errors::Error>((env.new_global_ref(&audio_class)?, env.new_global_ref(&audio_context)?)))?;
     client_platform_runtime::filesystem::configure_documents(move |command| {
         storage_vm
             .attach_current_thread(|env| {
@@ -103,13 +101,11 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
             })
             .map_err(io::Error::other)
     });
-    let taxonomy = audio_vm
-        .attach_current_thread(|env| {
-            let path = env.call_static_method(&audio_class, jni::jni_str!("taxonomyFile"), jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"), &[jni::objects::JValue::Object(audio_context.as_ref())])?.l()?;
-            env.cast_local::<JString>(path)?.try_to_string(env)
-        })
-        .map_err(|error| app::BackendError::operation(error).context("could not extract bundled taxonomy"))?;
-    subject_projection::bundled::set_path(Path::new(&taxonomy)).map_err(|error| app::BackendError::operation(error).context("could not configure bundled taxonomy"))?;
+    let taxonomy = audio_vm.attach_current_thread(|env| {
+        let path = env.call_static_method(&audio_class, jni::jni_str!("taxonomyFile"), jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"), &[jni::objects::JValue::Object(audio_context.as_ref())])?.l()?;
+        env.cast_local::<JString>(path)?.try_to_string(env)
+    })?;
+    subject_projection::bundled::set_path(Path::new(&taxonomy))?;
     let speech_vm = audio_vm.clone();
     let (speech_class, speech_context) = audio_vm.attach_current_thread(|env| Ok::<_, jni::errors::Error>((env.new_global_ref(&audio_class)?, env.new_global_ref(&audio_context)?))).map_err(|error| {
         log::error!("could_not_retain_android_speech_context: {error}");
@@ -153,43 +149,30 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
             })
             .map_err(OperationError::operation)
     });
-    reader_speech::android::initialize(move |command| {
-        speech_vm
-            .attach_current_thread(|env| {
-                let command = JString::from_str(env, command)?;
-                env.call_static_method(
-                    &speech_refs.0,
-                    jni::jni_str!("speechCommand"),
-                    jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
-                    &[jni::objects::JValue::Object(speech_refs.1.as_ref()), jni::objects::JValue::Object(command.as_ref())],
-                )?;
-                Ok::<_, jni::errors::Error>(())
-            })
-            .map_err(OperationError::operation)
-    });
-    audiobook_player::android::initialize(data_dir.join("audio-playback"), move |command| {
+    let playback_command = Arc::new(move |command: &str, speech: bool| {
         audio_vm
             .attach_current_thread(|env| {
                 let command = JString::from_str(env, command)?;
                 env.call_static_method(
                     &audio_class,
-                    jni::jni_str!("audiobookCommand"),
-                    jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
-                    &[jni::objects::JValue::Object(audio_context.as_ref()), jni::objects::JValue::Object(command.as_ref())],
+                    jni::jni_str!("playbackCommand"),
+                    jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Z)V"),
+                    &[jni::objects::JValue::Object(audio_context.as_ref()), jni::objects::JValue::Object(command.as_ref()), jni::objects::JValue::Bool(speech)],
                 )?;
                 Ok::<_, jni::errors::Error>(())
             })
             .map_err(OperationError::operation)
     });
+    let speech_command = playback_command.clone();
+    reader_speech::android::initialize(move |command| speech_command(command, true));
+    audiobook_player::android::initialize(data_dir.join("audio-playback"), move |command| playback_command(command, false));
     let auth_vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
-    let auth_class = auth_vm
-        .attach_current_thread(|env| {
-            let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
-            let activity = unsafe { env.as_cast_raw::<jni::refs::Global<JObject>>(&raw_activity)? };
-            let class = env.get_object_class(activity.as_ref())?;
-            env.new_global_ref(class)
-        })
-        .map_err(|error| app::BackendError::operation(error).context("could not initialize Android account bridge"))?;
+    let auth_class = auth_vm.attach_current_thread(|env| {
+        let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
+        let activity = unsafe { env.as_cast_raw::<jni::refs::Global<JObject>>(&raw_activity)? };
+        let class = env.get_object_class(activity.as_ref())?;
+        env.new_global_ref(class)
+    })?;
     browser_ui::android_authentication::initialize(move |command| {
         auth_vm
             .attach_current_thread(|env| {
@@ -200,16 +183,14 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
             .map_err(OperationError::operation)
     });
     let browser_vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
-    let browser_class = browser_vm
-        .attach_current_thread(|env| {
-            let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
-            let activity = unsafe { env.as_cast_raw::<jni::refs::Global<JObject>>(&raw_activity)? };
-            let context = env.call_method(activity.as_ref(), jni::jni_str!("getApplicationContext"), jni::jni_sig!("()Landroid/content/Context;"), &[])?.l()?;
-            let class = env.get_object_class(activity.as_ref())?;
-            rustls_platform_verifier::android::init_with_env(env, context)?;
-            env.new_global_ref(class)
-        })
-        .map_err(|error| app::BackendError::operation(error).context("could not initialize Android book browser bridge"))?;
+    let browser_class = browser_vm.attach_current_thread(|env| {
+        let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
+        let activity = unsafe { env.as_cast_raw::<jni::refs::Global<JObject>>(&raw_activity)? };
+        let context = env.call_method(activity.as_ref(), jni::jni_str!("getApplicationContext"), jni::jni_sig!("()Landroid/content/Context;"), &[])?.l()?;
+        let class = env.get_object_class(activity.as_ref())?;
+        rustls_platform_verifier::android::init_with_env(env, context)?;
+        env.new_global_ref(class)
+    })?;
     embedded_browser_ui::android::initialize(
         move |command| {
             browser_vm
@@ -250,10 +231,7 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
             log::error!("could_not_initialize_android_update_bridge: {error}");
             text!(startup::could_not_initialize_android_update_bridge).to_owned()
         })?;
-    let update_trial = if !self_updates_enabled {
-        // No update host means no feed requests, APK staging or update controls.
-        false
-    } else {
+    if self_updates_enabled {
         crate::android_updates::initialize(&data_dir, move |command| {
             update_vm
                 .attach_current_thread(|env| {
@@ -272,30 +250,25 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
                     env.cast_local::<JString>(value)?.try_to_string(env)
                 })
                 .map_err(OperationError::operation)
-        })
-        .map_err(|error| app::BackendError::operation(error).context("failed to recover Android update"))?
-    };
-    let startup_permit = update_trial.then(app::host::defer_background_work);
+        })?;
+    }
     let incoming_directory = data_dir.join("incoming");
-    std::fs::create_dir_all(&incoming_directory).map_err(|error| app::BackendError::operation(error).context("failed to create Android incoming book directory"))?;
+    std::fs::create_dir_all(&incoming_directory)?;
     let (staging_sender, staging_receiver) = std::sync::mpsc::sync_channel::<StagingRequest>(2);
     STAGING_QUEUE.set(staging_sender).ok();
-    std::thread::Builder::new()
-        .name("incoming-book".to_owned())
-        .spawn(move || {
-            cleanup_abandoned_incoming_files(&incoming_directory);
-            for request in staging_receiver {
-                let path = incoming_directory.join(format!("{}.part", uuid::Uuid::new_v4()));
-                match crate::stage_incoming_book(request.file, &path) {
-                    Ok(()) => deliver_incoming_file(Ok(IncomingBook { name: request.name, path })),
-                    Err(error) => {
-                        let _ = std::fs::remove_file(path);
-                        deliver_incoming_file(Err(app::BackendError::from(error).context(request.name)));
-                    }
+    std::thread::Builder::new().name("incoming-book".to_owned()).spawn(move || {
+        cleanup_abandoned_incoming_files(&incoming_directory);
+        for request in staging_receiver {
+            let path = incoming_directory.join(format!("{}.part", uuid::Uuid::new_v4()));
+            match crate::stage_incoming_book(request.file, &path) {
+                Ok(()) => deliver_incoming_file(Ok(IncomingBook { name: request.name, path })),
+                Err(error) => {
+                    let _ = std::fs::remove_file(path);
+                    deliver_incoming_file(Err(error));
                 }
             }
-        })
-        .map_err(|error| app::BackendError::operation(error).context("failed to start incoming book worker"))?;
+        }
+    })?;
     log::info!("initializing backend in {}", data_dir.display());
     let backend_context = BackendLaunch::initialize(AppDataLocation::native_path(data_dir)).map_err(|error| {
         log::error!("failed_to_initialize_android_app_data_directory: {error}");
@@ -333,7 +306,7 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
         cx.set_global(browser_ui::AndroidStoragePolicy { all_files_access_available: false, all_files_access_granted: false });
         log::info!("opening shared Bokheim UI");
         let opened = open_ui(backend_context, UiLaunchOptions::MOBILE, Some(incoming_files), cx);
-        if let Some(root) = opened.clone() {
+        if let Some((root, _)) = opened.clone() {
             crate::forward_reader_links(READER_LINKS.1.clone(), root, cx);
         }
         if opened.is_none() {
@@ -342,7 +315,7 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
             cx.quit();
             return;
         }
-        if let Some(root) = opened.clone() {
+        if let Some((root, _)) = opened.clone() {
             let back_app = app.clone();
             cx.spawn(async move |cx| {
                 while back_receiver.recv().await.is_ok() {
@@ -361,8 +334,8 @@ fn run_android(app: AndroidApp) -> Result<(), app::BackendError> {
                 cx.quit();
                 return;
             }
-            if let Some(permit) = startup_permit {
-                permit.release();
+            if let Some((_, backend)) = opened {
+                backend.start_background();
             }
         }
         log::info!("shared Bokheim UI opened");
@@ -420,7 +393,7 @@ extern "system" fn Java_se_bokheim_reader_gpui_UpdateMigrationService_nativePrep
                 log::error!("Android bundled taxonomy failed: {error}");
                 return Ok(());
             }
-            if let Err(error) = linux_update_host::prepare_candidate(Path::new(&path), env!("CARGO_PKG_VERSION")) {
+            if let Err(error) = native_update_host::prepare_candidate(Path::new(&path), env!("CARGO_PKG_VERSION")) {
                 // No result file is produced on failure. The parent waits for helper
                 // process death before reading it or touching a live database.
                 log::error!("Android update candidate failed: {error}");
@@ -483,9 +456,9 @@ extern "system" fn Java_se_bokheim_reader_gpui_MainActivity_nativeOpenBook<'call
                     let request = match error {
                         TrySendError::Full(request) | TrySendError::Disconnected(request) => request,
                     };
-                    deliver_incoming_file(Err(app::BackendError::message(format!(text!(startup::could_not_queue_incoming_book_queue_is_full_or_stopped), request.name))));
+                    deliver_incoming_file(Err(std::io::Error::other(format!(text!(startup::could_not_queue_incoming_book_queue_is_full_or_stopped), request.name))));
                 }
-                None => deliver_incoming_file(Err(app::BackendError::message(text!(startup::incoming_book_worker_is_not_initialized)))),
+                None => deliver_incoming_file(Err(std::io::Error::other(text!(startup::incoming_book_worker_is_not_initialized)))),
             }
             Ok(())
         })
@@ -625,7 +598,7 @@ extern "system" fn Java_se_bokheim_reader_gpui_DeviceSpeech_nativeComplete<'call
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_se_bokheim_reader_gpui_SpeechService_nativeState<'caller>(mut unowned_env: EnvUnowned<'caller>, _class: JClass<'caller>, id: jlong) -> jstring {
+extern "system" fn Java_se_bokheim_reader_gpui_SpeechPlayer_nativeState<'caller>(mut unowned_env: EnvUnowned<'caller>, _class: JClass<'caller>, id: jlong) -> jstring {
     unowned_env
         .with_env(|env| -> jni::errors::Result<_> {
             let state = reader_speech::android::snapshot(id as u64).unwrap_or_default();
@@ -635,7 +608,7 @@ extern "system" fn Java_se_bokheim_reader_gpui_SpeechService_nativeState<'caller
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_se_bokheim_reader_gpui_SpeechService_nativeControl<'caller>(mut unowned_env: EnvUnowned<'caller>, _class: JClass<'caller>, id: jlong, command: JString<'caller>) -> jboolean {
+extern "system" fn Java_se_bokheim_reader_gpui_SpeechPlayer_nativeControl<'caller>(mut unowned_env: EnvUnowned<'caller>, _class: JClass<'caller>, id: jlong, command: JString<'caller>) -> jboolean {
     unowned_env
         .with_env(|env| -> jni::errors::Result<_> {
             let command = command.try_to_string(env)?;
@@ -645,7 +618,7 @@ extern "system" fn Java_se_bokheim_reader_gpui_SpeechService_nativeControl<'call
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_se_bokheim_reader_gpui_AudiobookService_nativePlaybackState<'caller>(mut unowned_env: EnvUnowned<'caller>, _class: jni::objects::JClass<'caller>, state: JString<'caller>) {
+extern "system" fn Java_se_bokheim_reader_gpui_PlaybackService_nativePlaybackState<'caller>(mut unowned_env: EnvUnowned<'caller>, _class: jni::objects::JClass<'caller>, state: JString<'caller>) {
     unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
             audiobook_player::android::playback_state(&state.try_to_string(env)?);
@@ -655,14 +628,14 @@ extern "system" fn Java_se_bokheim_reader_gpui_AudiobookService_nativePlaybackSt
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_se_bokheim_reader_gpui_AudiobookService_nativeInterruptAudio(_env: EnvUnowned<'_>, _class: jni::objects::JClass<'_>, id: jni::sys::jlong) {
+extern "system" fn Java_se_bokheim_reader_gpui_PlaybackService_nativeInterruptAudio(_env: EnvUnowned<'_>, _class: jni::objects::JClass<'_>, id: jni::sys::jlong) {
     if id > 0 {
         audiobook_player::android::interrupt_source(id as u64);
     }
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_se_bokheim_reader_gpui_AudiobookService_nativeReadAudio<'caller>(
+extern "system" fn Java_se_bokheim_reader_gpui_PlaybackService_nativeReadAudio<'caller>(
     mut unowned_env: EnvUnowned<'caller>, _class: JClass<'caller>, id: jlong, offset: jlong, buffer: JByteArray<'caller>, buffer_offset: jint, length: jint,
 ) -> jint {
     unowned_env

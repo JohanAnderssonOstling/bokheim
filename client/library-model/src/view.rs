@@ -1,13 +1,10 @@
-use ui_text::text;
-
 use crate::BookTocEntry;
-use book_model::AuthorId;
+use book_model::{AuthorId, BookLocation};
 use content_address::BookId;
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
+use std::{cmp::Reverse, sync::Arc};
 
-type DirId = uuid::Uuid;
-type LibraryId = uuid::Uuid;
+use crate::{DirId, LibraryId};
 
 /// Percentage at which a reading position is presented as finished.
 pub const FINISHED_PROGRESS_THRESHOLD: f32 = 98.0;
@@ -16,7 +13,6 @@ pub const FINISHED_PROGRESS_THRESHOLD: f32 = 98.0;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BookLocator {
     library_id: LibraryId,
-    #[serde(rename = "content_hash")]
     book_id: BookId,
 }
 
@@ -58,7 +54,6 @@ impl LibraryBusyReason {
 pub enum BookFileActivity {
     #[default]
     Idle,
-    Downloading,
     Busy {
         reason: LibraryBusyReason,
         /// Includes imports hidden by the displayed reason.
@@ -69,7 +64,7 @@ pub enum BookFileActivity {
 }
 
 impl BookFileActivity {
-    pub fn from_reasons(active: &[LibraryBusyReason], downloading: bool) -> Self {
+    pub fn from_reasons(active: &[LibraryBusyReason]) -> Self {
         let reason = active.iter().copied().find(|reason| reason.blocks_ui()).or_else(|| active.first().copied());
         match reason {
             Some(reason) => Self::Busy {
@@ -77,7 +72,6 @@ impl BookFileActivity {
                 importing: active.contains(&LibraryBusyReason::Importing),
                 downloads_blocked: active.iter().any(|reason| reason.blocks_ui() || matches!(reason, LibraryBusyReason::DownloadingBooks | LibraryBusyReason::SavingBooks)),
             },
-            None if downloading => Self::Downloading,
             None => Self::Idle,
         }
     }
@@ -112,6 +106,16 @@ impl BookFileActivity {
     }
 }
 
+/// Progress of one accepted import, before its terminal report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportProgress {
+    Queued { ahead: usize },
+    Preparing,
+    Downloading { downloaded_bytes: u64, total_bytes: Option<u64> },
+    Copying { name: String, copied_bytes: u64, total_bytes: u64 },
+    Importing { name: String },
+}
+
 /// A change relevant to a currently displayed library page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LibraryUpdate {
@@ -119,22 +123,18 @@ pub enum LibraryUpdate {
     Covers(Vec<BookId>),
     /// Independent cover work failed; pending work will be retried.
     ThumbnailFailed {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         failure: Option<operation_failure::Failure>,
     },
     Download(crate::BookDownloadStatus),
     /// A queued user action failed after its initial command was accepted.
     DownloadFailed {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         /// Why it failed, when known; the diagnostic stays in the backend log.
         failure: Option<operation_failure::Failure>,
     },
-    CatalogImport {
-        entry: CardKey,
-        progress: crate::CatalogImportProgress,
-    },
+    /// A catalog import started or finished in this library.
+    CatalogImportsChanged,
     Scanning(bool),
     /// Foreground restrictions or background download activity changed.
     BookFileActivity(BookFileActivity),
@@ -142,7 +142,6 @@ pub enum LibraryUpdate {
     SyncStatusChanged,
     /// Annotation text, anchors or deletion state changed locally.
     Annotations,
-    TextSearchRemoved(crate::TextSearchRemoval),
 }
 
 /// Limits hierarchical library browsing to one broad book family.
@@ -161,15 +160,6 @@ pub enum LibraryFileTypeFilter {
 impl LibraryFileTypeFilter {
     pub const ALL: [Self; 4] = [Self::All, Self::Book, Self::Pdf, Self::Audiobook];
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => text!(browse::all),
-            Self::Book => text!(browse::books),
-            Self::Pdf => text!(browse::pdf),
-            Self::Audiobook => text!(browse::audiobooks),
-        }
-    }
-
     pub fn matches_extension(self, extension: &str) -> bool {
         match self {
             Self::All => true,
@@ -181,10 +171,9 @@ impl LibraryFileTypeFilter {
 }
 
 /// Independent ordering for hierarchy chips on the shared browse page.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseChipSort {
-    #[serde(alias = "popularity")]
     #[default]
     Alphabetical,
     BookCount,
@@ -211,26 +200,12 @@ impl BrowseChipSort {
             _ => return None,
         })
     }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Alphabetical => text!(browse::alphabetical),
-            Self::BookCount => text!(browse::book_count_sort),
-            Self::TitleDescending => BrowseBookSort::TitleDescending.label(),
-            Self::Size => BrowseBookSort::Size.label(),
-            Self::SizeDescending => BrowseBookSort::SizeDescending.label(),
-            Self::Availability => BrowseBookSort::Availability.label(),
-            Self::AvailabilityDescending => BrowseBookSort::AvailabilityDescending.label(),
-            Self::DefaultOrder => text!(browse::default_order),
-        }
-    }
 }
 
 /// Independent ordering for book cards on the shared browse page.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseBookSort {
-    #[serde(alias = "popularity")]
     #[default]
     Alphabetical,
     RecentlyRead,
@@ -265,26 +240,6 @@ impl BrowseBookSort {
         Self::AvailabilityDescending,
         Self::RecentlyRead,
     ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Alphabetical => text!(browse::alphabetical),
-            Self::RecentlyRead => text!(browse::recently_read),
-            Self::TitleDescending => text!(browse::title_z_a),
-            Self::Author => text!(browse::author_a_z),
-            Self::AuthorDescending => text!(browse::author_z_a),
-            Self::Format => text!(browse::format_a_z),
-            Self::FormatDescending => text!(browse::format_z_a),
-            Self::Size => text!(browse::smallest_first),
-            Self::SizeDescending => text!(browse::largest_first),
-            Self::Progress => text!(browse::least_read_first),
-            Self::ProgressDescending => text!(browse::most_read_first),
-            Self::Availability => text!(browse::cloud_first),
-            Self::AvailabilityDescending => text!(browse::on_device_first),
-
-            Self::DefaultOrder => text!(browse::default_order),
-        }
-    }
 }
 
 /// A browsable node: all books, a folder, a route in the subject hierarchy, an author,
@@ -325,14 +280,6 @@ pub enum HomeShelf {
 }
 
 impl HomeShelf {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::RecentlyRead => text!(browse::recently_read),
-            Self::Finished => text!(reader::finished),
-            Self::RecentlyAdded => text!(browse::recently_added),
-        }
-    }
-
     fn slug(self) -> &'static str {
         match self {
             Self::RecentlyRead => "recently-read",
@@ -369,6 +316,8 @@ pub struct BrowseRow {
     pub name: String,
     /// Parent hierarchy for scoped search results; absent for direct children.
     pub path: Option<String>,
+    /// Matching books here plus each child's total. A book assigned to
+    /// multiple containers contributes once in each container.
     pub book_count: usize,
     pub downloaded_book_count: usize,
     /// Combined size of the matching folder contents, including subfolders.
@@ -391,74 +340,37 @@ pub struct BrowseContents {
     pub books: Vec<BookCardRow>,
 }
 
-/// One panel in the shared folder and subject browse presentation.
-///
-/// `parent` is the folder or subject represented by the panel; its immediate
-/// children and directly assigned books are rendered inside it.
+/// A complete nested container or book shelf.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseSection {
     pub parent: BrowseRow,
-    pub children: Vec<BrowseRow>,
-    pub books: Vec<BookCardRow>,
-    /// Total directly displayed books when only the first page is included.
-    /// Absent for complete sections, including older browse responses.
-    #[serde(default)]
-    pub book_count: Option<usize>,
+    pub entries: Arc<[BrowseEntry]>,
 }
 
-/// A bounded range of a section's books, in the active browse order.
+/// Query order is display order; nested entries use the same representation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BrowseBookPage {
-    pub books: Vec<BookCardRow>,
-    pub offset: usize,
-    pub total: usize,
+pub enum BrowseEntry {
+    Link(BrowseRow),
+    Container(BrowseSection),
+    Shelf(BrowseSection),
+    Book(BookCardRow),
 }
 
-/// Initial section covers include a small buffer for responsive layouts.
-pub const BROWSE_SECTION_BOOK_LIMIT: usize = 8;
-pub const MAX_BROWSE_SECTION_BOOK_LIMIT: usize = 128;
-
-/// Independent windows for the outer section list and the direct book grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrowsePageRequest {
-    pub section_offset: usize,
-    pub section_limit: usize,
-    pub book_offset: usize,
-    pub book_limit: usize,
-}
-
-impl Default for BrowsePageRequest {
-    fn default() -> Self {
-        Self { section_offset: 0, section_limit: 24, book_offset: 0, book_limit: 48 }
+impl BrowseEntry {
+    pub fn row(&self) -> Option<&BrowseRow> {
+        match self {
+            Self::Link(row) => Some(row),
+            Self::Container(section) | Self::Shelf(section) => Some(&section.parent),
+            Self::Book(_) => None,
+        }
     }
-}
 
-/// Tree navigation stays complete; flat author headings use a bounded window.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct BrowsePageState {
-    pub section_ids: Vec<BrowseLocation>,
-    pub section_offset: usize,
-    pub book_offset: usize,
-    pub book_total: usize,
-    #[serde(default)]
-    pub headings: Option<BrowseHeadingState>,
-    /// Selection, ordering and state revision shared by every continuation.
-    #[serde(default)]
-    pub result_revision: Option<String>,
-}
-
-impl BrowsePageState {
-    pub fn heading_count(&self) -> usize {
-        self.headings.as_ref().map_or(self.section_ids.len(), |headings| headings.total)
+    pub fn book(&self) -> Option<&BookCardRow> {
+        match self {
+            Self::Book(book) => Some(book),
+            _ => None,
+        }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrowseHeadingState {
-    pub total: usize,
-    /// Detect reordered or changed headings before merging another window.
-    pub revision: String,
-    pub cards: bool,
 }
 
 /// Number of visible library books tagged with a base language.
@@ -510,20 +422,21 @@ pub struct Dir {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BookSource {
     Library {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
     },
     /// A catalog book the library does not hold; catalog browsing leaves out
     /// the ones it does.
     Catalog {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
     },
     /// A catalog entry whose book stays on the source's website.
     /// Its opaque entry key identifies metadata, never a downloaded file.
     /// `downloadable` when the source offers the audiobook as an archive,
     /// which adding the entry downloads into the library.
-    ExternalCatalog { entry: CardKey, downloadable: bool },
+    ExternalCatalog {
+        entry: CardKey,
+        downloadable: bool,
+    },
 }
 
 /// One book in a browse result, including catalog details when available.
@@ -537,7 +450,6 @@ pub struct BookCardRow {
     pub author: String,
     pub progress: f32,
     pub downloaded: bool,
-    pub download_requested: bool,
     /// Canonical broad format used by filters, facets, and cover chips.
     pub format_category: LibraryFileTypeFilter,
     pub audiobook_duration_ms: Option<u64>,
@@ -555,16 +467,15 @@ pub struct BookCardRow {
     pub source_directory: Option<DirId>,
 }
 
-/// What identifies a card in a listing. A book with a file is keyed by its
-/// content hash; an external catalog book is keyed by an id
-/// derived from that entry. Never a file's identity: code that reaches the
-/// book's stable identity uses `book_id()`.
+/// Identifies a card in a listing. Hosted and library cards use their stable
+/// book identity; external catalog cards use a source entry key.
+/// Use `book_id()` when an operation requires a book identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CardKey(pub [u8; 32]);
 
 impl From<BookId> for CardKey {
     fn from(id: BookId) -> Self {
-        if id.is_local() { Self(*blake3::hash(id.as_bytes()).as_bytes()) } else { Self(*id.identity_digest()) }
+        Self(id.as_bytes().try_into().expect("fixed book identity length"))
     }
 }
 
@@ -580,9 +491,9 @@ impl std::fmt::Display for CardKey {
     }
 }
 
-impl BookCardRow {
+impl BookSource {
     pub fn key(&self) -> CardKey {
-        match self.source {
+        match *self {
             BookSource::Library { book_id } | BookSource::Catalog { book_id, .. } => CardKey::from(book_id),
             BookSource::ExternalCatalog { entry, .. } => entry,
         }
@@ -591,10 +502,20 @@ impl BookCardRow {
     /// The file of a book in the library; none for catalog books,
     /// which are added rather than read or downloaded.
     pub fn library_file(&self) -> Option<BookId> {
-        match self.source {
+        match *self {
             BookSource::Library { book_id } => Some(book_id),
             BookSource::Catalog { .. } | BookSource::ExternalCatalog { .. } => None,
         }
+    }
+}
+
+impl BookCardRow {
+    pub fn key(&self) -> CardKey {
+        self.source.key()
+    }
+
+    pub fn library_file(&self) -> Option<BookId> {
+        self.source.library_file()
     }
 
     /// The stable book identity, when known. An external entry gains one on import.
@@ -608,7 +529,6 @@ impl BookCardRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrashedBook {
-    #[serde(rename = "content_hash")]
     pub book_id: BookId,
     pub title: String,
     pub author: String,
@@ -703,7 +623,7 @@ pub struct BookDetail {
     /// wants to know *which row* — and two entries can share a title while a
     /// target identifies one of them. Returning only the title made a contents
     /// list that could never mark anything.
-    pub current_target: Option<String>,
+    pub current_target: Option<BookLocation>,
     pub toc: Vec<BookTocEntry>,
     #[serde(default)]
     pub chapter_read_status: book_model::ChapterReadStatus,
@@ -749,12 +669,6 @@ impl FolderSort {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn local_and_legacy_books_with_the_same_initial_digest_have_distinct_card_keys() {
-        let digest = content_address::ContentHash::from_bytes([9; 32]);
-        assert_ne!(CardKey::from(BookId::from(digest)), CardKey::from(BookId::for_local_content(digest)));
-    }
 
     #[test]
     fn folder_book_count_sort_uses_name_as_a_deterministic_tie_breaker() {

@@ -82,10 +82,7 @@ async fn put(state: &AppState, user_id: &str, library_id: &LibraryId, kind: Asse
     });
     let reader = StreamReader::new(stream.boxed());
     if kind == AssetKind::Book {
-        let checksum = match headers.get("x-bokheim-content-hash") {
-            Some(value) => value.to_str().ok().and_then(|value| value.parse().ok()).ok_or(StatusCode::BAD_REQUEST)?,
-            None => hash.content_hash().ok_or(StatusCode::BAD_REQUEST)?,
-        };
+        let checksum = headers.get("x-bokheim-content-hash").and_then(|value| value.to_str().ok()).and_then(|value| value.parse().ok()).ok_or(StatusCode::BAD_REQUEST)?;
         state.assets.put_book_with_checksum(user_id, library_id, hash, checksum, content_length, Box::new(reader)).await.map_err(asset_error)?;
     } else {
         state.assets.put(user_id, library_id, kind, hash, Some(content_length), Box::new(reader)).await.map_err(asset_error)?;
@@ -237,9 +234,8 @@ pub(super) async fn post_thumbnail_presence(State(state): State<AppState>, user:
     if request.book_ids.iter().any(|hash| !seen.insert(*hash)) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let revisions = state.assets.thumbnail_presence(&user.user_id, &library_id, &request.book_ids).await.map_err(asset_error)?;
-    let present = revisions.iter().map(|entry| entry.book_id).collect();
-    server_wire_http::response(&headers, sync_common::api::assets::ThumbnailPresenceResponse { present, revisions })
+    let present = state.assets.thumbnail_presence(&user.user_id, &library_id, &request.book_ids).await.map_err(asset_error)?;
+    server_wire_http::response(&headers, sync_common::api::assets::ThumbnailPresenceResponse { present })
 }
 
 #[cfg(test)]
@@ -254,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn audio_track_ranges_are_relative_to_the_mp3_entry() {
-        let book_id = BookId::new(&"c".repeat(64));
+        let book_id = BookId::from_bytes([0xcc; 32]);
         let asset = server_asset_store::StoredAsset { reader: Box::new(Cursor::new(b"zip!TRACKaudio!tail".to_vec())), total_len: 19, offset: 0, book_id };
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(header::RANGE, "bytes=2-5".parse().unwrap());
@@ -267,7 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_responses_are_bound_to_the_content_hash() {
-        let book_id = BookId::new(&"b".repeat(64));
+        let book_id = BookId::from_bytes([0xbb; 32]);
         let payload = b"0123456789abcdef";
         for (range, validator, expected) in [("bytes=4-7", format!("\"{book_id}\""), StatusCode::PARTIAL_CONTENT), ("bytes=4-7", "\"old-revision\"".into(), StatusCode::OK)] {
             let asset = server_asset_store::StoredAsset { reader: Box::new(Cursor::new(payload.to_vec())), total_len: payload.len() as u64, offset: 0, book_id };

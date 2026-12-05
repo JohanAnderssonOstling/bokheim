@@ -2,20 +2,18 @@
 //! the books with them.
 
 use library_backend::LibraryBrowseData;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::{rc::Rc, sync::Arc};
 
-use gpui::{App, Entity, SharedString};
-use library_model::{BrowseBookSort, BrowseChipSort, BrowseLocation, BrowsePageRequest, BrowsePageState, BrowsePathSegment, BrowseRow, CardKey};
-use sync_common::{DirId, ROOT_DIR_ID};
+use gpui::SharedString;
+use library_model::{BookCardRow, BrowseBookSort, BrowseChipSort, BrowseEntry, BrowseLocation, BrowsePathSegment, BrowseRow, CardKey, DirId, LibraryBrowseQuery, NotebookContents, NotebookSort, ROOT_DIR_ID};
 use ui_components as components;
 
-use super::super::pagination::{compatible_pages, merge_page, page_request_for_slots};
 use super::controls::BrowseControls;
+use crate::Route;
+use crate::library::operations::BookCommands;
 use crate::library::services::LibraryContext;
-use crate::library::widgets::{BookCardEvents, BookCardView};
-use crate::{LibraryRoute, Route};
+use crate::library::widgets::BookCardEvents;
 
 /// What a browse page lists. Folders are real directories, with the
 /// commands that go with them; subjects and authors are queries over the
@@ -29,18 +27,22 @@ pub(crate) enum BrowseKind {
     Subject,
     Author,
     Catalog,
+    Notebook,
+    TextSearch,
 }
 
 impl BrowseKind {
-    pub(super) fn route(self) -> LibraryRoute {
-        match self {
-            Self::Home => LibraryRoute::Home,
-            Self::Books => LibraryRoute::Books,
-            Self::Folder => LibraryRoute::Folders,
-            Self::Subject => LibraryRoute::Subjects,
-            Self::Author => LibraryRoute::Authors,
-            Self::Catalog => LibraryRoute::Catalog,
-        }
+    pub(super) fn folder_commands(self) -> bool {
+        self == Self::Folder
+    }
+    pub(super) fn copy_from_library(self) -> bool {
+        self == Self::Books
+    }
+    pub(super) fn folder_actions(self) -> bool {
+        self.folder_commands() || self.copy_from_library()
+    }
+    pub(super) fn catalog_import(self) -> bool {
+        self == Self::Catalog && cfg!(not(target_arch = "wasm32"))
     }
 
     pub(super) fn root_location(self) -> BrowseLocation {
@@ -53,6 +55,8 @@ impl BrowseKind {
             Self::Subject => BrowseLocation::Subject(library_model::ROOT_SUBJECT_ROUTE_ID),
             Self::Author => BrowseLocation::Author(None),
             Self::Catalog => BrowseLocation::Catalog(library_model::ROOT_SUBJECT_ROUTE_ID),
+            Self::Notebook => BrowseLocation::Notebook(NotebookSort::Recent),
+            Self::TextSearch => BrowseLocation::TextSearch(NotebookSort::Recent),
         }
     }
 
@@ -69,18 +73,15 @@ impl BrowseKind {
             Self::Subject => "subject",
             Self::Author => "author",
             Self::Catalog => "catalog",
+            Self::Notebook => "notebook",
+            Self::TextSearch => "book-text-search",
         }
     }
 
-    /// The graph a kind can be shown as, and the layout it opens in: only the
-    /// trees have one. Books, Home's shelves and the author index are flat.
+    /// Only hierarchical collections can be shown as a graph.
     #[cfg(all(feature = "graph", not(feature = "kobo")))]
-    pub(super) fn graph_layout(self) -> Option<components::GraphLayoutKind> {
-        match self {
-            Self::Folder => Some(components::GraphLayoutKind::Columns),
-            Self::Subject | Self::Catalog => Some(components::GraphLayoutKind::AdaptiveRadial),
-            Self::Home | Self::Author | Self::Books => None,
-        }
+    pub(super) fn supports_graph(self) -> bool {
+        matches!(self, Self::Folder | Self::Subject | Self::Catalog)
     }
 
     pub(super) fn child_icon(self) -> components::NavigationIcon {
@@ -88,60 +89,126 @@ impl BrowseKind {
     }
 }
 
-/// A browsable panel with the immediate children and directly assigned books
-/// of its parent location.
-#[derive(Clone)]
-pub(crate) struct BrowseSection {
-    pub(crate) parent: BrowseRow,
-    pub(crate) children: Vec<BrowseRow>,
-    pub(crate) books: Vec<Entity<BookCardView>>,
-    pub(crate) book_count: Option<usize>,
-}
+pub(super) use library_model::BrowseSection;
 
 /// Resolved display items carry their placement and card, not layout indices.
 #[derive(Clone)]
 pub(super) enum BrowseItem {
     Child { row: BrowseRow, parent: Option<DirId> },
-    Book(Entity<BookCardView>),
+    Book(BookCardRow),
 }
 
 impl BrowseItem {
+    pub(super) fn from_entry(entry: &BrowseEntry, parent: Option<DirId>) -> Self {
+        match entry {
+            BrowseEntry::Book(book) => Self::Book(book.clone()),
+            BrowseEntry::Link(row) => Self::Child { row: row.clone(), parent },
+            BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => Self::Child { row: section.parent.clone(), parent },
+        }
+    }
+
     pub(super) fn child(&self) -> Option<&BrowseRow> {
         match self {
             Self::Child { row, .. } => Some(row),
             Self::Book(_) => None,
         }
     }
-    pub(super) fn book(&self) -> Option<&Entity<BookCardView>> {
+    pub(super) fn book(&self) -> Option<&BookCardRow> {
         match self {
             Self::Book(book) => Some(book),
             Self::Child { .. } => None,
         }
     }
 
-    pub(super) fn id(&self, cx: &App) -> SharedString {
+    pub(super) fn key(&self) -> BrowseItemKey {
         match self {
-            Self::Child { row, .. } => chip_id(row.id),
-            Self::Book(book) => book_id(book.read(cx).key(), book.read(cx).source_directory()),
+            Self::Child { row, .. } => BrowseItemKey::Child(row.id),
+            Self::Book(book) => BrowseItemKey::Book(book.key(), book.source_directory),
         }
     }
 }
 
-pub(super) fn chip_id(id: BrowseLocation) -> SharedString {
-    format!("chip:{id}").into()
+/// Internal identity keeps placements distinct; strings belong to UI element IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum BrowseItemKey {
+    Child(BrowseLocation),
+    Book(CardKey, Option<DirId>),
 }
-
-pub(super) fn book_id(key: CardKey, directory: Option<DirId>) -> SharedString {
-    match directory {
-        Some(directory) => format!("book:{key}:placement:{directory}").into(),
-        None => format!("book:{key}").into(),
+impl std::fmt::Display for BrowseItemKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Child(id) => write!(f, "chip:{id}"),
+            Self::Book(key, Some(directory)) => write!(f, "book:{key}:placement:{directory}"),
+            Self::Book(key, None) => write!(f, "book:{key}"),
+        }
     }
 }
-pub(super) type BrowseItems = Rc<HashMap<SharedString, BrowseItem>>;
+pub(super) fn chip_id(id: BrowseLocation) -> SharedString {
+    BrowseItemKey::Child(id).to_string().into()
+}
+pub(super) fn book_id(key: CardKey, directory: Option<DirId>) -> SharedString {
+    BrowseItemKey::Book(key, directory).to_string().into()
+}
+/// One immutable result, shared by rendering and command targets. The index stores
+/// positions only; row data stays in the query's entry array.
+pub(in crate::library::pages) struct BrowseItems {
+    pub(in crate::library::pages) entries: Arc<[BrowseEntry]>,
+    pub(super) scope: BrowseLocation,
+    indices: HashMap<SharedString, usize>,
+}
 
-/// The listed items among `ids`, in their order.
-pub(super) fn resolve_items(ids: &[SharedString], items: &HashMap<SharedString, BrowseItem>) -> Vec<BrowseItem> {
-    ids.iter().filter_map(|id| items.get(id).cloned()).collect()
+impl BrowseItems {
+    pub(super) fn new(entries: Arc<[BrowseEntry]>, scope: BrowseLocation) -> Rc<Self> {
+        let indices = entries.iter().enumerate().map(|(index, entry)| (entry_key(entry).to_string().into(), index)).collect();
+        Rc::new(Self { entries, scope, indices })
+    }
+
+    pub(super) fn at(&self, index: usize) -> Option<BrowseItem> {
+        self.entries.get(index).map(|entry| BrowseItem::from_entry(entry, self.source()))
+    }
+
+    pub(super) fn get(&self, id: &SharedString) -> Option<BrowseItem> {
+        if let Some(&index) = self.indices.get(id) {
+            return self.at(index);
+        }
+        self.entries.iter().find_map(|entry| match entry {
+            BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => section.entries.iter().find(|entry| entry_key(entry).to_string() == id.as_ref()).map(|entry| BrowseItem::from_entry(entry, section.parent.id.folder())),
+            _ => None,
+        })
+    }
+
+    pub(super) fn source(&self) -> Option<DirId> {
+        self.scope.folder()
+    }
+
+    pub(super) fn entries_in(&self, scope: Option<BrowseLocation>) -> &[BrowseEntry] {
+        if scope.is_none_or(|scope| scope == self.scope) {
+            return &self.entries;
+        }
+        self.entries
+            .iter()
+            .find_map(|entry| match entry {
+                BrowseEntry::Container(section) | BrowseEntry::Shelf(section) if Some(section.parent.id) == scope => Some(&*section.entries),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn contains_key(&self, id: &SharedString) -> bool {
+        self.get(id).is_some()
+    }
+}
+
+pub(super) fn entry_key(entry: &BrowseEntry) -> BrowseItemKey {
+    match entry {
+        BrowseEntry::Book(book) => BrowseItemKey::Book(book.key(), book.source_directory),
+        BrowseEntry::Link(row) => BrowseItemKey::Child(row.id),
+        BrowseEntry::Container(section) | BrowseEntry::Shelf(section) => BrowseItemKey::Child(section.parent.id),
+    }
+}
+
+pub(super) fn resolve_items(ids: &[SharedString], items: &BrowseItems) -> Vec<BrowseItem> {
+    ids.iter().filter_map(|id| items.get(id)).collect()
 }
 
 /// Route and displayed ancestry travel together, including missing routes
@@ -164,9 +231,7 @@ impl BrowseDestination {
 /// Whether a chip still has books to bring onto this device. The browser
 /// streams books it does not hold instead of downloading them, and catalog
 /// books are added to the library, not downloaded.
-pub(super) fn can_download(child: &BrowseRow) -> bool {
-    cfg!(not(target_arch = "wasm32")) && !matches!(child.id, BrowseLocation::Catalog(_) | BrowseLocation::CatalogAuthor(_)) && child.downloaded_book_count < child.book_count
-}
+pub(super) use crate::library::operations::can_download;
 
 /// Whether a chip carries the download mark: only when it is partly on this
 /// device. Which state is the common one differs from device to device, and on
@@ -177,49 +242,29 @@ pub(super) fn shows_download_mark(child: &BrowseRow) -> bool {
     child.downloaded_book_count > 0 && can_download(child)
 }
 
-/// The listing a page has installed: one location's children, sections and
-/// books, and the controls its facets allow. Book cards outlive a reload, so a
-/// book still in the listing keeps its entity and can reuse a decoded cover
-/// while it remains in the shared cover cache.
-pub(super) struct BrowseListing {
-    ui: LibraryContext,
+/// The installed query and its complete ordered result.
+pub(in crate::library::pages) struct BrowseListing {
     kind: BrowseKind,
     pub(super) controls: BrowseControls,
-    pub(super) children: Rc<Vec<BrowseRow>>,
-    pub(super) sections: Vec<BrowseSection>,
-    pub(super) books: Rc<Vec<Entity<BookCardView>>>,
-    /// The children of the locations above this one, for the graph.
-    pub(super) ancestors: Vec<(BrowseLocation, Vec<BrowseRow>)>,
-    /// Every child and book, by the id its paginator child carries.
-    pub(super) items: BrowseItems,
-    /// How the book cards reach the page.
-    book_events: BookCardEvents,
-    folder_commands: bool,
-    pub(super) revision: u64,
-    pub(super) page: Option<BrowsePageState>,
-    pub(super) heading_rows: BTreeMap<usize, BrowseRow>,
-    pub(super) book_indices: BTreeMap<usize, Entity<BookCardView>>,
+    pub(in crate::library::pages) installed_query: Option<LibraryBrowseQuery>,
+    pub(in crate::library::pages) items: Rc<BrowseItems>,
+    pub(super) book_start: usize,
+    pub(in crate::library::pages) result_revision: String,
+    pub(in crate::library::pages) notebook: HashMap<content_address::BookId, NotebookContents>,
+    commands: BookCommands,
 }
 
 impl BrowseListing {
-    /// `folder_commands` offers copying, moving and removing books on their
-    /// cards, for a listing of real folders.
-    pub(super) fn new(ui: LibraryContext, kind: BrowseKind, book_events: BookCardEvents, folder_commands: bool) -> Self {
+    pub(super) fn new(ui: LibraryContext, kind: BrowseKind, book_events: BookCardEvents) -> Self {
         Self {
-            ui,
             kind,
             controls: Self::controls_for(kind, BrowseControls::library()),
-            children: Rc::new(Vec::new()),
-            sections: Vec::new(),
-            books: Rc::new(Vec::new()),
-            ancestors: Vec::new(),
-            items: Rc::new(HashMap::new()),
-            book_events,
-            folder_commands,
-            revision: 0,
-            page: None,
-            heading_rows: BTreeMap::new(),
-            book_indices: BTreeMap::new(),
+            installed_query: None,
+            items: BrowseItems::new(Arc::default(), kind.root_location()),
+            book_start: 0,
+            result_revision: String::new(),
+            notebook: HashMap::new(),
+            commands: BookCommands { ui, events: book_events, folder_commands: kind.folder_commands(), copy_from_library: kind.copy_from_library() },
         }
     }
 
@@ -251,140 +296,55 @@ impl BrowseListing {
         // Home keeps activity order by default; sorting changes presentation,
         // while its shelves still select books by their original activity rules.
         if kind == BrowseKind::Home {
-            controls.collection_sorts = vec![BrowseChipSort::DefaultOrder, BrowseChipSort::Alphabetical, BrowseChipSort::TitleDescending, BrowseChipSort::BookCount];
-            controls.book_sorts.insert(0, BrowseBookSort::DefaultOrder);
+            controls.collection_sorts = vec![BrowseChipSort::DefaultOrder, BrowseChipSort::Alphabetical, BrowseChipSort::BookCount];
+            controls.book_sorts = vec![BrowseBookSort::DefaultOrder, BrowseBookSort::Alphabetical];
         }
         controls
     }
 
-    /// Installs a response, and hands back the trail the library says leads to
-    /// it, where it knows one.
-    /// `searched` says whether `data` answers a search.
-    pub(super) fn install(&mut self, data: LibraryBrowseData, searched: bool, cx: &mut App) -> Vec<BrowsePathSegment> {
-        self.revision = self.revision.wrapping_add(1);
-        let LibraryBrowseData { contents, sections, path, ancestors, language_counts, format_counts, page } = data;
-        self.ancestors = ancestors;
-        // A search lists its matches flat; the sections are the unsearched
-        // listing's, and the page lays its children out as cards only if any.
-        let sections = if searched { Vec::new() } else { sections };
-        self.page = page;
-        self.heading_rows = self.page.as_ref().filter(|page| page.headings.is_some()).map(|page| (page.section_offset..).zip(contents.children.iter().filter(|row| is_author_heading(row.id)).cloned()).collect()).unwrap_or_default();
-        let children = if searched || self.page.as_ref().is_some_and(|page| page.headings.is_some()) {
-            contents.children
-        } else if let Some(page) = &self.page {
-            let section_ids: HashSet<_> = page.section_ids.iter().copied().collect();
-            contents.children.into_iter().filter(|child| section_ids.contains(&child.id)).collect()
-        } else {
-            sections.iter().map(|section| section.parent.clone()).collect()
-        };
-        let books = contents.books;
+    pub(super) fn install(&mut self, data: LibraryBrowseData, query: LibraryBrowseQuery) -> Vec<BrowsePathSegment> {
+        let LibraryBrowseData { entries, path, language_counts, format_counts, revision, notebook } = data;
+        self.items = BrowseItems::new(entries, query.location);
+        self.book_start = self.items.entries.iter().position(|entry| matches!(entry, BrowseEntry::Book(_))).unwrap_or(self.items.entries.len());
+        self.result_revision = revision;
+        self.notebook = notebook;
         self.controls = Self::controls_for(self.kind, BrowseControls::library_with_facets(&language_counts, &format_counts));
-        self.children = Rc::new(children);
-        // A card outlives a reload wherever its book is still listed — in the
-        // grid or in a section card — so a refresh keeps every decoded cover
-        // rather than drawing each book blank until its cover loads again. A
-        // library change reloads the listing, and during a scan that is often.
-        // Pixel ownership stays in the bounded shared cache, not these cards.
-        let mut previous: HashMap<(CardKey, Option<DirId>), Vec<Entity<BookCardView>>> = HashMap::new();
-        for card in self.books.iter().chain(self.sections.iter().flat_map(|section| section.books.iter())) {
-            previous.entry((card.read(cx).key(), card.read(cx).source_directory())).or_default().push(card.clone());
-        }
-        let mut card_for = |book: library_model::BookCardRow, cx: &mut App| match previous.get_mut(&(book.key(), book.source_directory)).and_then(Vec::pop) {
-            Some(card) => {
-                card.update(cx, |card, cx| card.replace_row(book, cx));
-                card
-            }
-            None => BookCardView::create_in_grid(book, self.ui.clone(), self.book_events.clone(), self.folder_commands, self.kind == BrowseKind::Books, cx),
-        };
-        let sections = sections
-            .into_iter()
-            .map(|section| {
-                let books = section.books.into_iter().map(|book| card_for(book, cx)).collect();
-                BrowseSection { parent: section.parent, children: section.children, books, book_count: section.book_count }
-            })
-            .collect();
-        let books: Rc<Vec<_>> = Rc::new(books.into_iter().map(|book| card_for(book, cx)).collect());
-        self.book_indices = self.page.as_ref().map(|page| (page.book_offset..).zip(books.iter().cloned()).collect()).unwrap_or_default();
-        self.sections = sections;
-        self.books = books;
-        let direct = self.children.iter().cloned().map(|row| BrowseItem::Child { row, parent: None });
-        let nested = self.sections.iter().flat_map(|section| section.children.iter().cloned().map(move |row| BrowseItem::Child { row, parent: section.parent.id.folder() }));
-        let books = self.books.iter().cloned().map(BrowseItem::Book);
-        self.items = Rc::new(direct.chain(nested).chain(books).map(|item| (item.id(cx), item)).collect());
+        self.installed_query = Some(query);
         path
     }
 
-    pub(super) fn append_page(&mut self, data: LibraryBrowseData, cx: &mut App) -> bool {
-        let Some(page) = data.page else { return false };
-        let Some(current) = &self.page else { return false };
-        if !compatible_pages(current, &page) {
-            return false;
-        }
-        if page.headings.is_some() {
-            self.heading_rows.extend((page.section_offset..).zip(data.contents.children.into_iter().filter(|row| is_author_heading(row.id))));
-            let extras = self.children.iter().filter(|row| !is_author_heading(row.id)).cloned();
-            self.children = Rc::new(self.heading_rows.values().cloned().chain(extras).collect());
-            for row in self.heading_rows.values() {
-                let item = BrowseItem::Child { row: row.clone(), parent: None };
-                Rc::make_mut(&mut self.items).insert(item.id(cx), item);
-            }
-        }
-        for section in data.sections {
-            if self.sections.iter().any(|found| found.parent.id == section.parent.id) {
-                continue;
-            }
-            let books = self.section_book_cards(section.books, cx);
-            for child in &section.children {
-                let item = BrowseItem::Child { row: child.clone(), parent: section.parent.id.folder() };
-                Rc::make_mut(&mut self.items).insert(item.id(cx), item);
-            }
-            self.sections.push(BrowseSection { parent: section.parent, children: section.children, books, book_count: section.book_count });
-        }
-        merge_page(&mut self.book_indices, page.book_offset, data.contents.books, |row| {
-            let book = BookCardView::create_in_grid(row, self.ui.clone(), self.book_events.clone(), self.folder_commands, self.kind == BrowseKind::Books, cx);
-            let item = BrowseItem::Book(book.clone());
-            Rc::make_mut(&mut self.items).insert(item.id(cx), item);
-            book
-        });
-        self.books = Rc::new(self.book_indices.values().cloned().collect());
-        true
+    pub(in crate::library::pages) fn book_count(&self) -> usize {
+        self.items.entries.len() - self.book_start
     }
 
-    pub(super) fn missing_page(&self, slots: Range<usize>, compact: usize) -> Option<BrowsePageRequest> {
-        let page = self.page.as_ref()?;
-        page_request_for_slots(
-            slots,
-            compact,
-            page.heading_count(),
-            page.book_total,
-            |index| if page.headings.is_some() { self.heading_rows.contains_key(&index) } else { self.sections.iter().any(|section| section.parent.id == page.section_ids[index]) },
-            |index| self.book_indices.contains_key(&index),
-        )
+    pub(super) fn child_count(&self) -> usize {
+        self.book_start
     }
 
-    pub(super) fn compact_slot_count(&self) -> usize {
-        match &self.page {
-            Some(page) if page.headings.is_some() => self.children.iter().filter(|row| !is_author_heading(row.id)).count(),
-            Some(page) => self.children.len().saturating_sub(page.section_ids.len()),
-            None => self.children.len(),
-        }
+    pub(super) fn keys(&self, books_only: bool) -> impl Iterator<Item = BrowseItemKey> + '_ {
+        self.items.entries[if books_only { self.book_start } else { 0 }..].iter().map(entry_key)
     }
 
-    pub(super) fn item(&self, id: &SharedString) -> Option<&BrowseItem> {
+    pub(super) fn item(&self, id: &SharedString) -> Option<BrowseItem> {
         self.items.get(id)
     }
 
-    pub(super) fn section_book_cards(&self, books: Vec<library_model::BookCardRow>, cx: &mut App) -> Vec<Entity<BookCardView>> {
-        books.into_iter().map(|book| BookCardView::create_in_grid(book, self.ui.clone(), self.book_events.clone(), self.folder_commands, false, cx)).collect()
+    pub(super) fn commands(&self) -> BookCommands {
+        self.commands.clone()
     }
 
-    pub(super) fn child(&self, id: BrowseLocation) -> Option<&BrowseRow> {
-        self.items.get(&chip_id(id))?.child()
+    pub(super) fn child(&self, id: BrowseLocation) -> Option<BrowseRow> {
+        self.item(&chip_id(id))?.child().cloned()
     }
 }
 
 pub(super) fn is_author_heading(location: BrowseLocation) -> bool {
     matches!(location, BrowseLocation::Author(Some(_)) | BrowseLocation::CatalogAuthor(Some(_)))
+}
+
+/// Home and author shelves show books; container previews show only nested entries.
+pub(super) fn is_book_shelf(location: BrowseLocation) -> bool {
+    matches!(location, BrowseLocation::Home(_) | BrowseLocation::Author(_) | BrowseLocation::CatalogAuthor(_))
 }
 
 #[cfg(test)]
@@ -400,63 +360,6 @@ mod tests {
         assert_ne!(second, unplaced);
     }
 
-    use super::{book_id, compatible_pages, page_request_for_slots};
-    use library_model::{BrowseHeadingState, BrowseLocation, BrowsePageState, CardKey};
-    use sync_common::DirId;
-
-    #[test]
-    fn matching_counts_do_not_allow_pages_from_a_different_result_revision() {
-        let first = BrowsePageState { section_ids: Vec::new(), section_offset: 0, book_offset: 0, book_total: 50, headings: None, result_revision: Some("old".into()) };
-        let mut next = first.clone();
-        next.book_offset = 24;
-        assert!(compatible_pages(&first, &next));
-        next.result_revision = Some("new".into());
-        assert!(!compatible_pages(&first, &next));
-    }
-
-    #[test]
-    fn heading_windows_share_a_revision_and_reject_reordered_or_changed_indexes() {
-        let mut first = BrowsePageState {
-            section_ids: vec![BrowseLocation::Author(Some(uuid::Uuid::from_u128(1)))],
-            section_offset: 0,
-            book_offset: 0,
-            book_total: 0,
-            result_revision: None,
-            headings: Some(BrowseHeadingState { total: 37, revision: "one".into(), cards: true }),
-        };
-        let mut next = first.clone();
-        next.section_offset = 24;
-        next.section_ids = vec![BrowseLocation::Author(Some(uuid::Uuid::from_u128(25)))];
-        assert!(compatible_pages(&first, &next));
-        next.headings.as_mut().unwrap().revision = "two".into();
-        assert!(!compatible_pages(&first, &next));
-        next.headings.as_mut().unwrap().revision = "one".into();
-        next.headings.as_mut().unwrap().total = 38;
-        assert!(!compatible_pages(&first, &next));
-        first.headings = None;
-        assert!(!compatible_pages(&first, &next));
-    }
-
-    #[test]
-    fn outer_pages_skip_compact_chips_and_keep_section_and_book_ranges_independent() {
-        assert!(page_request_for_slots(0..2, 2, 25, 100, |_| false, |_| false).is_none());
-        let panels = page_request_for_slots(24..27, 2, 25, 100, |index| index < 24, |_| false).unwrap();
-        assert_eq!((panels.section_offset, panels.section_limit, panels.book_limit), (24, 24, 0));
-        let mixed = page_request_for_slots(26..30, 2, 25, 100, |index| index < 24, |_| false).unwrap();
-        assert_eq!((mixed.section_offset, mixed.book_offset), (24, 0));
-        assert_eq!((mixed.section_limit, mixed.book_limit), (24, 48));
-        let covers = page_request_for_slots(77..81, 2, 25, 100, |_| true, |index| index < 48).unwrap();
-        assert_eq!((covers.book_offset, covers.book_limit, covers.section_limit), (50, 48, 0));
-    }
-
-    #[test]
-    fn cached_backward_pages_and_empty_or_past_end_ranges_need_no_request() {
-        assert!(page_request_for_slots(2..8, 2, 25, 100, |_| true, |_| false).is_none());
-        assert!(page_request_for_slots(27..31, 2, 25, 100, |_| true, |index| index < 48).is_none());
-        assert!(page_request_for_slots(0..50, 0, 0, 0, |_| false, |_| false).is_none());
-        assert!(page_request_for_slots(200..220, 2, 25, 100, |_| false, |_| false).is_none());
-        let distant = page_request_for_slots(4020..4024, 0, 4707, 0, |index| index < 24, |_| false).unwrap();
-        assert_eq!(distant.section_offset, 4020);
-        assert_eq!(distant.book_limit, 0);
-    }
+    use super::book_id;
+    use library_model::{CardKey, DirId};
 }

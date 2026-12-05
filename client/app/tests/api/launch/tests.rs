@@ -1,5 +1,5 @@
 use super::*;
-use sync_common::LibraryId;
+use library_model::LibraryId;
 
 #[test]
 fn first_launch_prepares_app_data_for_startup_locks_before_opening_the_backend() {
@@ -38,7 +38,7 @@ fn private_storage_replaces_a_shared_default_without_moving_registered_libraries
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("private");
     let location = AppDataLocation::native_path(&data);
-    let original = BackendContext::initialize(location.clone()).unwrap();
+    let original = BackendLaunch::initialize(location.clone()).unwrap().into_context().unwrap();
     let shared = root.path().join("Documents");
     app_preferences::library_folder::set_library_save_location(original.preferences.storage_root(), shared.to_str().unwrap()).unwrap();
     let existing = original.registry.create("Existing", None).unwrap();
@@ -46,7 +46,7 @@ fn private_storage_replaces_a_shared_default_without_moving_registered_libraries
     fs::write(existing_path.join("keep.txt"), "original library").unwrap();
     drop(original);
 
-    let context = BackendLaunch::initialize(location).unwrap().with_private_library_storage().into_context().unwrap();
+    let context = BackendLaunch::initialize(location).unwrap().with_library_storage(data.join("libraries")).into_context().unwrap();
     assert_eq!(context.registry.entries().unwrap()[0].storage_locator(), existing.storage_locator());
     assert_eq!(fs::read_to_string(existing_path.join("keep.txt")).unwrap(), "original library");
     let created = context.registry.create("Imported", None).unwrap();
@@ -63,7 +63,7 @@ async fn desktop_startup_preserves_documents_default_and_saved_override() {
     // Exercise desktop startup without opening the user's registry or
     // creating libraries in their Documents directory.
     launch.data_dir = root.path().join("app");
-    let expected = client_platform_desktop::default_library_root().unwrap();
+    let expected = client_platform_runtime::locations::default_library_root().unwrap();
     let context = launch.clone().into_context().unwrap();
     assert_eq!(context.registry.default_library_root(), expected.to_string_lossy());
     let chosen = fs::canonicalize(root.path()).unwrap().join("Chosen");
@@ -71,6 +71,8 @@ async fn desktop_startup_preserves_documents_default_and_saved_override() {
     let restarted = launch.into_context().unwrap();
     let registry = restarted.registry.clone();
     let backend = crate::app::AppBackend::new(restarted).await.unwrap();
+    backend.open_startup_libraries().await.unwrap();
+    backend.start_background();
     let created = backend.library_service.register_with_asset_storage("Created", None, true).await.unwrap();
     let remote = registry.attach_remote(&LibraryId::new_v4(), "Remote", chosen.to_str().unwrap()).unwrap();
     assert_eq!(Path::new(created.storage_locator()), chosen.join("Created"));
@@ -81,7 +83,7 @@ async fn desktop_startup_preserves_documents_default_and_saved_override() {
 async fn discovery_root_places_new_and_remote_libraries_visibly_without_moving_existing_libraries() {
     let root = tempfile::tempdir().unwrap();
     let location = AppDataLocation::native_path(root.path().join("private"));
-    let original = BackendContext::initialize(location.clone()).unwrap();
+    let original = BackendLaunch::initialize(location.clone()).unwrap().into_context().unwrap();
     let existing = original.registry.create("Existing", None).unwrap();
     drop(original);
     let visible = fs::canonicalize(root.path()).unwrap().join("Bokheim/Libraries");
@@ -100,6 +102,8 @@ async fn discovery_root_places_new_and_remote_libraries_visibly_without_moving_e
     app_preferences::library_folder::set_library_save_location(context.preferences.storage_root(), chosen.to_str().unwrap()).unwrap();
     let restarted = launch.into_context().unwrap();
     let backend = crate::app::AppBackend::new(restarted).await.unwrap();
+    backend.open_startup_libraries().await.unwrap();
+    backend.start_background();
     let next = backend.library_service.register_with_asset_storage("Next", None, true).await.unwrap();
     assert_eq!(Path::new(next.storage_locator()), chosen.join("Next"));
 }
@@ -120,21 +124,4 @@ fn discovery_registers_a_fallback_once_and_preserves_it_on_restart() {
     let restarted = launch.into_context().unwrap().registry.entries().unwrap();
     assert_eq!(restarted.len(), 1);
     assert_eq!(restarted[0].library_id(), entries[0].library_id());
-}
-
-#[test]
-fn discovery_does_not_recreate_a_library_awaiting_local_purge() {
-    let root = tempfile::tempdir().unwrap();
-    let location = AppDataLocation::native_path(root.path().join("app"));
-    let libraries = root.path().join("libraries");
-    let fallback = libraries.join("default");
-    let launch = BackendLaunch::initialize(location).unwrap().with_library_discovery(libraries, "Device library".into(), fallback);
-    let context = launch.clone().into_context().unwrap();
-    let id = *context.registry.entries().unwrap()[0].library_id();
-    context.registry.begin_local_removal(&id).unwrap();
-    drop(context);
-
-    let restarted = launch.into_context().unwrap();
-    assert!(restarted.registry.entries().unwrap().is_empty());
-    assert_eq!(restarted.registry.pending_local_purges().unwrap(), [id]);
 }

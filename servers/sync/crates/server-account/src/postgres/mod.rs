@@ -8,7 +8,7 @@ mod outbox;
 mod public_registration;
 mod rate_limit;
 
-use crate::core::{AccountSession, AuthAttempt, AuthError, AuthenticatedUser, IssuedSession, SessionRevocation};
+use crate::core::{AccountSession, AuthAttempt, AuthError, AccountIdentity, IssuedSession, SessionRevocation};
 use account_contract::{EMAIL_MAX_BYTES, EMAIL_VERIFICATION_PIN_DIGITS, PASSWORD_MAX_BYTES};
 use chrono::{DateTime, Duration, Utc};
 use server_postgres::PostgresDatabase;
@@ -41,7 +41,7 @@ pub struct PostgresAccountService {
 
 #[derive(Clone)]
 struct CachedIdentity {
-    user: AuthenticatedUser,
+    user: AccountIdentity,
     session_id: Option<String>,
     token_expires_at: DateTime<Utc>,
     cache_expires_at: Instant,
@@ -67,7 +67,7 @@ impl IdentityCache {
     /// Returns the cache revision observed with the miss. An invalidation that
     /// races the following database query changes this revision and prevents
     /// the stale query result from being inserted afterward.
-    fn lookup(&self, token_hash: &str) -> (Option<AuthenticatedUser>, u64) {
+    fn lookup(&self, token_hash: &str) -> (Option<AccountIdentity>, u64) {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let wall_now = Utc::now();
@@ -75,7 +75,7 @@ impl IdentityCache {
         (user, state.revision)
     }
 
-    fn insert_if_revision(&self, revision: u64, token_hash: String, user: AuthenticatedUser, session_id: Option<String>, token_expires_at: DateTime<Utc>) {
+    fn insert_if_revision(&self, revision: u64, token_hash: String, user: AccountIdentity, session_id: Option<String>, token_expires_at: DateTime<Utc>) {
         if self.max_entries == 0 || self.ttl.is_zero() {
             return;
         }
@@ -191,7 +191,7 @@ async fn issue_token_pair(transaction: &mut Transaction<'_, Postgres>, user_id: 
     Ok(IssuedTokens { access_token, access_expires_at, refresh_token, refresh_expires_at })
 }
 
-fn issued_session(tokens: IssuedTokens, user: AuthenticatedUser) -> IssuedSession {
+fn issued_session(tokens: IssuedTokens, user: AccountIdentity) -> IssuedSession {
     IssuedSession { token: tokens.access_token, expires_at: tokens.access_expires_at, refresh_token: tokens.refresh_token, refresh_expires_at: tokens.refresh_expires_at, user }
 }
 
@@ -249,7 +249,7 @@ fn email_taken(error: &sqlx::Error) -> bool {
 }
 
 impl PostgresAccountService {
-    pub async fn resolve_token(&self, token: &str) -> Result<AuthenticatedUser, AuthError> {
+    pub async fn resolve_token(&self, token: &str) -> Result<AccountIdentity, AuthError> {
         if !valid_urlsafe_secret(token, TOKEN_LEN) {
             return Err(AuthError::InvalidCredentials);
         }
@@ -273,7 +273,7 @@ impl PostgresAccountService {
         let Some((user_id, email, token_expires_at, session_id)) = row else {
             return Err(AuthError::InvalidCredentials);
         };
-        let user = AuthenticatedUser { user_id, email };
+        let user = AccountIdentity { user_id, email };
         self.identity_cache.insert_if_revision(cache_revision, token_hash, user.clone(), session_id, token_expires_at);
         Ok(user)
     }
@@ -309,7 +309,7 @@ impl PostgresAccountService {
         let mut transaction = self.pool.begin().await.map_err(internal)?;
         let tokens = issue_token_pair(&mut transaction, &user_id).await?;
         transaction.commit().await.map_err(internal)?;
-        Ok(issued_session(tokens, AuthenticatedUser { user_id, email: stored_email }))
+        Ok(issued_session(tokens, AccountIdentity { user_id, email: stored_email }))
     }
 
     pub async fn refresh_session(&self, refresh_token: &str) -> Result<IssuedSession, AuthError> {
@@ -378,7 +378,7 @@ impl PostgresAccountService {
             .map_err(internal)?;
         transaction.commit().await.map_err(internal)?;
         self.identity_cache.invalidate_session(&session_id);
-        Ok(issued_session(IssuedTokens { access_token: new_access_token, access_expires_at, refresh_token: new_refresh_token, refresh_expires_at }, AuthenticatedUser { user_id, email }))
+        Ok(issued_session(IssuedTokens { access_token: new_access_token, access_expires_at, refresh_token: new_refresh_token, refresh_expires_at }, AccountIdentity { user_id, email }))
     }
 
     pub async fn logout(&self, token: &str) -> Result<(), AuthError> {
@@ -492,7 +492,7 @@ impl PostgresAccountService {
         Ok(revoked)
     }
 
-    pub async fn ensure_configured_user(&self, email: &str, password: &str) -> Result<AuthenticatedUser, AuthError> {
+    pub async fn ensure_configured_user(&self, email: &str, password: &str) -> Result<AccountIdentity, AuthError> {
         self.ensure_configured_user_impl(email, password).await
     }
 

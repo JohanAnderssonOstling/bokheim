@@ -2,19 +2,18 @@
 pub(crate) use book_model::BookFormat;
 pub(crate) use library_model::{BrowseBookSort, BrowseChipSort, LibraryBrowseQuery, LibraryFileTypeFilter};
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BrowseOptions {
     pub search: String,
     pub file_types: i32,
     pub languages: String,
     pub chip_sort: BrowseChipSort,
     pub book_sort: BrowseBookSort,
-    pub downloaded_only: bool,
     pub hide_finished: bool,
 }
 
 impl BrowseOptions {
-    pub fn from_query(query: &LibraryBrowseQuery, downloaded_only: bool) -> Self {
+    pub fn from_query(query: &LibraryBrowseQuery) -> Self {
         Self {
             // FTS normalizes both sides with its own tokenizer. NFKD here
             // would change scripts such as Hangul without changing the index.
@@ -28,7 +27,6 @@ impl BrowseOptions {
             },
             chip_sort: query.chip_sort,
             book_sort: query.book_sort,
-            downloaded_only,
             hide_finished: query.hide_finished,
         }
     }

@@ -52,7 +52,7 @@ pub(crate) fn quiet_overlays(annotations: &[PdfAnnotationOverlay], active: Optio
                 rects.extend(parts);
             }
             if !rects.is_empty() {
-                result.push(PdfAnnotationOverlay { rects, style: appearance.style, color: appearance.color, ..annotation.clone() });
+                result.push(PdfAnnotationOverlay { rects, style: appearance.style.clone(), color: appearance.color, ..annotation.clone() });
             }
         }
     }
@@ -71,6 +71,6 @@ fn subtract(rect: NormalizedRect, cut: NormalizedRect) -> Vec<NormalizedRect> {
     [(rect.left(), rect.top(), rect.width(), top - rect.top()), (rect.left(), bottom, rect.width(), rect.bottom() - bottom), (rect.left(), top, left - rect.left(), bottom - top), (right, top, rect.right() - right, bottom - top)]
         .into_iter()
         .filter(|(_, _, width, height)| *width > 0.0 && *height > 0.0)
-        .map(|(left, top, width, height)| NormalizedRect::new(left, top, width, height))
+        .map(|(left, top, width, height)| NormalizedRect::clamped(left, top, width, height))
         .collect()
 }

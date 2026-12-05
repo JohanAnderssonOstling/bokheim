@@ -3,53 +3,14 @@ use serde::{Deserialize, Serialize};
 
 /// The most recent optional enrichment applied to the book record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "StoredEnrichment", into = "StoredEnrichment")]
+#[serde(rename_all = "snake_case")]
 pub enum EnrichmentResult {
     Found {
-        #[serde(with = "book_model::toc_transport::optional")]
         toc: Option<Vec<BookTocEntry>>,
         cover_id: Option<String>,
     },
     /// The provider completed lookup without matching external metadata.
     NoMatch,
-}
-
-// Keep the existing binary slot readable without exposing or using retired scores.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct RetiredScore {
-    open_library_work_id: String,
-    rating_count: u64,
-    snapshot_date: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StoredEnrichment {
-    Found {
-        #[serde(with = "book_model::toc_transport::optional")]
-        toc: Option<Vec<BookTocEntry>>,
-        cover_id: Option<String>,
-        popularity: Option<RetiredScore>,
-    },
-    NoMatch,
-}
-
-impl From<StoredEnrichment> for EnrichmentResult {
-    fn from(value: StoredEnrichment) -> Self {
-        match value {
-            StoredEnrichment::Found { toc, cover_id, .. } => Self::Found { toc, cover_id },
-            StoredEnrichment::NoMatch => Self::NoMatch,
-        }
-    }
-}
-
-impl From<EnrichmentResult> for StoredEnrichment {
-    fn from(value: EnrichmentResult) -> Self {
-        match value {
-            EnrichmentResult::Found { toc, cover_id } => Self::Found { toc, cover_id, popularity: None },
-            EnrichmentResult::NoMatch => Self::NoMatch,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -66,7 +27,7 @@ mod tests {
     }
 
     fn provider() -> BookRecord {
-        use book_model::{BookSubject, Contributor, ContributorId, AUTHOR_MARC_RELATOR_CODE};
+        use book_model::{AUTHOR_MARC_RELATOR_CODE, BookSubject, Contributor, ContributorId};
         let mut record = BookRecord { metadata: Default::default(), description: "Provider description".into() };
         record.title = "Provider title".into();
         record.subtitle = Some("Provider subtitle".into());
@@ -100,11 +61,8 @@ mod tests {
             let json = serde_json::to_value(&addition).unwrap();
             assert!(json["enrichment"]["found"].get("record").is_none());
             assert_eq!(serde_json::from_value::<crate::BookAddition>(json).unwrap(), addition);
-            let persisted = sync_common::wire::encode(&addition).unwrap();
-            assert_eq!(sync_common::wire::decode::<crate::BookAddition>(&persisted, 100_000).unwrap(), addition);
-            let transport = sync_common::transport::encode(&addition).unwrap();
-            assert_eq!(sync_common::transport::decode::<crate::BookAddition>(&transport, 100_000).unwrap(), addition);
-            assert_eq!(sync_common::transport::representation::<_, crate::BookAddition>(&addition).unwrap(), addition);
+            let persisted = serde_json::to_vec(&addition).unwrap();
+            assert_eq!(serde_json::from_slice::<crate::BookAddition>(&persisted).unwrap(), addition);
         }
     }
 
@@ -113,8 +71,8 @@ mod tests {
         let mut addition = draft();
         for result in [None, Some(EnrichmentResult::NoMatch)] {
             addition.enrichment = result;
-            let bytes = sync_common::wire::encode(&addition).unwrap();
-            assert_eq!(sync_common::wire::decode::<crate::BookAddition>(&bytes, 100_000).unwrap(), addition);
+            let bytes = serde_json::to_vec(&addition).unwrap();
+            assert_eq!(serde_json::from_slice::<crate::BookAddition>(&bytes).unwrap(), addition);
         }
     }
 }

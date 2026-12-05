@@ -2,12 +2,12 @@
 pub use operation_failure::OperationError as LookupError;
 use language_tags::LanguageTag;
 use reqwest::Client as HttpClient;
-use std::sync::{Arc, Mutex};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::OnceCell;
 
 pub mod translation;
 mod wikipedia;
-pub use wikipedia::{WikipediaArticle, WikipediaChoice, WikipediaLookup, can_lookup_wikipedia};
+pub use wikipedia::{WikipediaArticle, WikipediaLookup, can_lookup_wikipedia};
 
 /// Parse book metadata or an operating-system locale into a BCP 47 tag.
 pub fn parse_language_tag(input: &str) -> Option<LanguageTag> {
@@ -22,7 +22,7 @@ pub fn parse_language_tag(input: &str) -> Option<LanguageTag> {
     Some(tag)
 }
 
-/// Cloneable lookup client with shared HTTP connections and Wikipedia stylesheets.
+/// Cloneable lookup client with shared HTTP connections.
 #[derive(Clone, Default)]
 pub struct Client {
     services: Arc<Services>,
@@ -31,7 +31,6 @@ pub struct Client {
 #[derive(Default)]
 struct Services {
     wikipedia_client: OnceCell<HttpClient>,
-    wikipedia_stylesheets: Mutex<wikipedia::StylesheetCache>,
     translation_client: OnceCell<HttpClient>,
 }
 
@@ -45,8 +44,12 @@ impl Client {
     }
 
     /// One attempt, distinguishing missing pages from unavailable service.
-    pub async fn lookup_wikipedia(&self, query: String, languages: Vec<LanguageTag>) -> Option<WikipediaLookup> {
-        self.services.lookup_wikipedia(&query, &languages).await
+    pub async fn lookup_wikipedia(&self, query: String, languages: Vec<LanguageTag>) -> Result<Option<WikipediaLookup>, LookupError> {
+        self.services.lookup_wikipedia(&query, &languages, true).await
+    }
+
+    pub async fn search_wikipedia_titles(&self, query: String, languages: Vec<LanguageTag>) -> Result<Option<WikipediaLookup>, LookupError> {
+        self.services.lookup_wikipedia(&query, &languages, false).await
     }
 
     pub async fn wikipedia_html(&self, title: String, language: LanguageTag) -> Result<String, LookupError> {
@@ -57,11 +60,7 @@ impl Client {
         self.services.wikipedia_resource(&uri, 8 * 1024 * 1024).await
     }
 
-    pub async fn wikipedia_stylesheet(&self, uri: String) -> Result<Arc<[u8]>, LookupError> {
-        self.services.wikipedia_stylesheet(&uri).await
-    }
-
-    pub async fn wikipedia_equivalents(&self, article: WikipediaArticle, targets: Vec<LanguageTag>) -> Result<Vec<WikipediaChoice>, LookupError> {
-        self.services.wikipedia_equivalents(&article, &targets).await
+    pub async fn wikipedia_equivalents(&self, titles: Vec<String>, language: LanguageTag, target: LanguageTag) -> Result<BTreeMap<String, WikipediaArticle>, LookupError> {
+        self.services.wikipedia_equivalents(&titles, &language, &target).await
     }
 }

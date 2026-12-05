@@ -10,10 +10,10 @@ sqlite = ["dep:rusqlite"]
 prost = "0.14.4"
 rusqlite = { version = "0.40", optional = true }
 content-address = { path = "../content-address" }
+thumbnail-contract = { path = "../thumbnail-contract" }
 protobuf-wire = { path = "../protobuf-wire" }
 wire = { path = "../wire" }
 serde = { version = "1", features = ["derive"] }
-serde_bytes = "0.11"
 uuid = { version = "1", features = ["v5", "serde"] }
 url = { version = "2", features = ["serde"] }
 

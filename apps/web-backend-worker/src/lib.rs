@@ -3,9 +3,9 @@
 
 mod import_hasher;
 
-use app::BackendError;
 use app::host::cpu::{self, BookTask, CpuRequest};
 use book_model::BookFormat;
+use cpu_contract::CpuError;
 use library_backend::library::web_reader::{Reader, connect};
 use operation_failure::OperationError;
 use wasm_bindgen::prelude::*;
@@ -19,17 +19,18 @@ extern "C" {
 
 #[wasm_bindgen]
 pub fn execute(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    execute_request(rmp_serde::from_slice(bytes).map_err(BackendError::operation), JsValue::UNDEFINED)
+    execute_request(rmp_serde::from_slice(bytes).map_err(CpuError::from), JsValue::UNDEFINED)
 }
 
-fn execute_request(request: Result<CpuRequest, BackendError>, source: JsValue) -> Result<Vec<u8>, JsValue> {
+fn execute_request(request: Result<CpuRequest, CpuError>, source: JsValue) -> Result<Vec<u8>, JsValue> {
     let response = request.and_then(|request| match request {
         CpuRequest::Book { task, .. } => {
-            let reader = Reader::new(source).map_err(BackendError::operation)?;
+            let reader = Reader::new(source)?;
             cpu::execute_book_with_mobi(task, Box::new(reader), |_, _| Err("subject page inspection is not supported for this format".into()))
         }
         request => cpu::execute(request),
     });
+    let response = response.map_err(|error| OperationError::from_classified(&error));
     // Application failures travel as typed results inside the byte payload.
     // The outer transport failure is reserved for a broken worker/connection.
     rmp_serde::to_vec_named(&response).map_err(|error| OperationError::operation(error).into_js())
@@ -62,7 +63,7 @@ async fn initialize() -> Result<(), JsValue> {
             };
             let TransportRequest { id, bytes, source } = request;
             let response = async {
-                let request = rmp_serde::from_slice(&bytes).map_err(BackendError::operation);
+                let request = rmp_serde::from_slice(&bytes).map_err(CpuError::from);
                 if !source.is_undefined() {
                     connect(&source).await?;
                 }

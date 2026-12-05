@@ -32,7 +32,7 @@ impl AssetStore {
             let root = self.lock_root_shared().await;
             run_blocking(move || {
                 let _root = root;
-                if !store.root_available() {
+                if store.is_retired() {
                     return Ok(None);
                 }
                 let mut reader = match fs::open(store.0.assets_root.join(name)) {
@@ -43,17 +43,17 @@ impl AssetStore {
                 read(&mut reader).map(Some).map_err(Into::into)
             })
             .await
-            .map_err(AssetStoreError::operation)?
+            .map_err(AssetStoreError::other)?
         }
         #[cfg(target_arch = "wasm32")]
         {
             let name = super::imp::name(&self.0, name);
             storage_call(move || async move {
-                let Some(mut reader) = client_platform_web::web_storage::open_reader(&name).await.map_err(AssetStoreError::operation)? else { return Ok(None) };
+                let Some(mut reader) = client_platform_web::web_storage::open_reader(&name).await.map_err(AssetStoreError::other)? else { return Ok(None) };
                 read(&mut reader).map(Some).map_err(AssetStoreError::from)
             })
             .await
-            .map_err(AssetStoreError::operation)?
+            .map_err(AssetStoreError::other)?
         }
     }
 
@@ -70,8 +70,8 @@ impl AssetStore {
             let root = self.lock_root_shared().await;
             run_blocking(move || {
                 let _root = root;
-                if !store.root_available() {
-                    return Err(AssetStoreError::operation("library folder is unavailable"));
+                if store.is_retired() {
+                    return Err(AssetStoreError::other("library folder is unavailable"));
                 }
                 let destination = store.0.assets_root.join(name);
                 let directory = destination.parent().expect("text cache directory");
@@ -101,21 +101,21 @@ impl AssetStore {
                     return Ok(());
                 }
                 staged.as_file().sync_all()?;
-                if !store.root_available() {
-                    return Err(AssetStoreError::operation("library folder changed while caching text"));
+                if store.is_retired() {
+                    return Err(AssetStoreError::other("library folder changed while caching text"));
                 }
                 staged.persist(&destination).map_err(|error| error.error)?;
                 super::imp::sync_parent(&destination)
             })
             .await
-            .map_err(AssetStoreError::operation)?
+            .map_err(AssetStoreError::other)?
         }
         #[cfg(target_arch = "wasm32")]
         {
             // OPFS stages a fresh physical file, flushes it, then atomically
             // publishes its name in the durable asset index.
             let name = super::imp::name(&self.0, name);
-            client_platform_web::web_storage::write_file_with(&name, move |writer| write(writer)).await.map_err(AssetStoreError::operation)
+            client_platform_web::web_storage::write_file_with(&name, move |writer| write(writer)).await.map_err(AssetStoreError::other)
         }
     }
 }

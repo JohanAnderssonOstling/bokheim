@@ -542,8 +542,8 @@ synthesis engine when read-aloud starts. Alba uses two inference threads;
 Android schedules those threads across the available cores. Later loads reuse the
 extracted files and avoid RAM-backed model staging.
 Playback uses Android's AAudio output through the shared narration player.
-`SpeechService` registers this player with Android's media session and shows
-notification/lock-screen controls with the book title. Play/pause, Previous passage,
+`SpeechPlayer` exposes this queue to the shared Media3 `PlaybackService`, which
+shows notification/lock-screen controls with the book title. Play/pause, Previous passage,
 Next passage, headset controls, and Stop act on the same Rust speech queue
 and update the reader dock. Previous/next selects a paragraph or reading block;
 pause/resume retains the exact PCM position and queued audio. EPUB narration
@@ -556,7 +556,7 @@ speed or pause-length changes discard queued work; setting changes restart
 the current passage and preserve pause state. A foreground media service holds a CPU wake lock
 during playback/preparation; pause, stop, focus loss, and headphone disconnection
 release or pause the appropriate resources. Closing narration or the reader
-removes the media session and notification. Notification intents cannot start
+removes narration from the session and notification. Notification intents cannot start
 a new book or supply file paths.
 The TTS navigation button opens narration when closed; tapping it again stops
 playback, releases the session and voice model, and closes the dock. The dock's
@@ -579,7 +579,7 @@ The current voice supports English books; other declared languages remain unavai
 Validate the service lifecycle with:
 
 ```sh
-gradle testReleaseUnitTest --tests se.bokheim.reader.gpui.SpeechServiceTest -x buildRustRelease
+gradle testReleaseUnitTest --tests se.bokheim.reader.gpui.SpeechPlaybackTest -x buildRustRelease
 cargo test --release -p reader-speech --lib
 ```
 
@@ -595,10 +595,19 @@ decoding and playback; desktop builds retain Rodio and WSOLA. Audio codec suppor
 on Android follows the device's Media3/platform decoders (AAC M4B is the primary
 format).
 
-`AudiobookService` owns the player and media session. Playback continues when the
-screen turns off or another app opens. The notification/lock screen and headset
-buttons control this same session. Audio focus and headphone disconnection are
-handled by Media3. The reader's close button explicitly stops playback.
+`PlaybackService` owns one media session for audiobooks and narration. Playback
+continues when the screen turns off or another app opens. The notification/lock screen and headset
+buttons control this same session. The service applies the same audio-focus,
+headphone-disconnection and wake-lock policy to both sources. An interruption
+pauses playback; resuming requires an explicit play command. Switching sources
+pauses the previous player and retains its position for resumption. The reader's
+close button explicitly stops playback.
+
+One sleep timer follows the active audiobook or narration. Timed sleep keeps its
+original deadline across source and file handoffs, including pauses. “End of
+chapter” targets the newly active source's current chapter when switching sources.
+Closing active playback clears the timer. Both docks display the same service-owned
+state; narration supplies chapter boundaries without owning deadline expiry.
 
 The media session publishes library cover artwork, the book title, author and
 current chapter. `ChapterPlayer` exposes the current chapter's duration and
@@ -611,8 +620,8 @@ updates the existing session.
 TTS publishes the same book artwork and credits with the reader's current
 chapter, plus previous passage, play/pause and next passage. It has no invented
 seek timeline or Stop notification action; stopping/closing narration removes
-its media session and notification. Native card size, artwork presentation,
-action placement and button dimensions are controlled by Android/OEM SystemUI.
+its item from the shared session and notification. Native card size, artwork
+presentation, action placement and button dimensions are controlled by Android/OEM SystemUI.
 The larger HTML card remains a design reference, not a custom lock-screen view.
 
 The service sends position updates to Rust independently of the UI. Positions

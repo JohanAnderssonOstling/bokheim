@@ -3,10 +3,10 @@
 //! public catalog tree. No copy fallback is permitted across filesystems.
 
 use crate::{remove_if_present, storage_error, AssetError, AssetKind, FsAssetStore, TemporaryFile, MAX_BOOK_UPLOAD_DURATION};
+use content_address::{BookId, ContentHash};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use sync_common::BookId;
 use tokio::io::AsyncReadExt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub struct PreparedCatalogBook {
     pin: PathBuf,
     duplicate: PathBuf,
     size: u64,
-    hash: BookId,
+    hash: ContentHash,
     published: bool,
 }
 
@@ -42,7 +42,9 @@ impl PreparedCatalogBook {
     /// The caller holds the publication lock through linking and database commit.
     /// Returns whether this call installed the retained catalog pin.
     pub async fn publish_and_link(&mut self, store: &FsAssetStore, destination: &BookId, length: u64) -> Result<bool, AssetError> {
-        if self.size != length { return Err(AssetError::HashMismatch); }
+        if self.size != length {
+            return Err(AssetError::HashMismatch);
+        }
         let installed = !self.published;
         if installed {
             // Keep our unique verified source name alive: another publisher may
@@ -62,7 +64,9 @@ impl PreparedCatalogBook {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let mut existing = tokio::fs::File::open(&target).await.map_err(storage_error)?;
                 let metadata = existing.metadata().await.map_err(storage_error)?;
-                if metadata.len() != self.size { return Err(AssetError::HashMismatch); }
+                if metadata.len() != self.size {
+                    return Err(AssetError::HashMismatch);
+                }
                 #[cfg(unix)]
                 let same_inode = {
                     use std::os::unix::fs::MetadataExt;
@@ -76,10 +80,14 @@ impl PreparedCatalogBook {
                     let mut buffer = vec![0; 64 * 1024];
                     loop {
                         let count = existing.read(&mut buffer).await.map_err(storage_error)?;
-                        if count == 0 { break; }
+                        if count == 0 {
+                            break;
+                        }
                         digest.update(&buffer[..count]);
                     }
-                    if digest.finalize().as_bytes() != self.hash.as_bytes() { return Err(AssetError::HashMismatch); }
+                    if digest.finalize().as_bytes() != self.hash.as_bytes() {
+                        return Err(AssetError::HashMismatch);
+                    }
                 }
             }
             // Reads resolve the committed checksum to the retained pin when
@@ -123,12 +131,12 @@ impl FsAssetStore {
 
     /// Only a currently public catalog path can authorize a new account. A
     /// retained link alone is storage for existing owners, not public evidence.
-    pub async fn prepare_catalog_book(&self, hash: &BookId) -> Result<Option<PreparedCatalogBook>, AssetError> {
+    pub async fn prepare_catalog_book(&self, hash: &ContentHash) -> Result<Option<PreparedCatalogBook>, AssetError> {
         let Some(catalog) = &self.catalog else { return Ok(None) };
 
         let source = catalog.books.join(format!("{hash}.epub"));
         let pin = catalog.pins.join(hash.to_hex().as_str());
-        let duplicate = self.path("", AssetKind::Book, hash)?;
+        let duplicate = self.path("", AssetKind::Book, &BookId::from_initial_content(*hash))?;
         let temporary = temporary_pin(&catalog.pins);
         let hash = *hash;
         tokio::task::spawn_blocking(move || {
@@ -163,37 +171,27 @@ impl FsAssetStore {
 
     /// Background consolidation of uploads that predate catalog reuse. Avoid
     /// rehashing books whose retained and public paths already share an inode.
-    pub async fn prepare_catalog_duplicate(&self, hash: &BookId) -> Result<Option<PreparedCatalogBook>, AssetError> {
-        let Some(catalog) = &self.catalog else { return Ok(None) };
-        match tokio::fs::symlink_metadata(self.path("", AssetKind::Book, hash)?).await {
-            Ok(metadata) if metadata.is_file() => return self.prepare_catalog_book(hash).await,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(storage_error(error)),
+    pub async fn prepare_catalog_duplicate(&self, book: &BookId, checksum: ContentHash) -> Result<Option<PreparedCatalogBook>, AssetError> {
+        if !self.private_book_exists(book).await? {
+            return Ok(None);
         }
-        let pin = catalog.pins.join(hash.to_hex());
-        let retained = match tokio::fs::symlink_metadata(pin).await {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(storage_error(error)),
-        };
-        let public = match tokio::fs::symlink_metadata(catalog.books.join(format!("{hash}.epub"))).await {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(storage_error(error)),
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if retained.dev() == public.dev() && retained.ino() == public.ino() {
-                return Ok(None);
+        let Some(mut prepared) = self.prepare_catalog_book(&checksum).await? else { return Ok(None) };
+        let duplicate = self.path("", AssetKind::Book, book)?;
+        let mut file = tokio::fs::File::open(&duplicate).await.map_err(storage_error)?;
+        let mut digest = blake3::Hasher::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).await.map_err(storage_error)?;
+            if count == 0 {
+                break;
             }
+            digest.update(&buffer[..count]);
         }
-        #[cfg(not(unix))]
-        let _ = (retained, public);
-        self.prepare_catalog_book(hash).await
+        if digest.finalize().as_bytes() != checksum.as_bytes() {
+            return Err(AssetError::HashMismatch);
+        }
+        prepared.duplicate = duplicate;
+        Ok(Some(prepared))
     }
 
     /// Recover temporary links left by process crashes. Link mtimes belong to
@@ -269,18 +267,21 @@ impl FsAssetStore {
         Ok(())
     }
 
-    pub(super) async fn resolved_path(&self, user: &str, kind: AssetKind, hash: &BookId) -> Result<PathBuf, AssetError> {
-        if kind == AssetKind::Book {
-            if let Some(pin) = self.catalog_pin(hash) {
-                match tokio::fs::symlink_metadata(&pin).await {
-                    Ok(metadata) if metadata.is_file() => return Ok(pin),
-                    Ok(_) => return Err(AssetError::Storage("retained catalog book is not a regular file".into())),
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => return Err(storage_error(error)),
-                }
-            }
+    /// The caller authorizes this checksum through the book's stored revision.
+    pub async fn open_catalog_from(&self, book: &BookId, checksum: ContentHash, offset: u64) -> Result<Option<crate::StoredAsset>, AssetError> {
+        use tokio::io::AsyncSeekExt;
+        let Some(pin) = self.catalog_pin(&BookId::from_initial_content(checksum)) else { return Ok(None) };
+        let mut file = match tokio::fs::File::open(pin).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(storage_error(error)),
+        };
+        let len = file.metadata().await.map_err(storage_error)?.len();
+        if offset > len || (offset > 0 && offset == len) {
+            return Err(AssetError::RangeNotSatisfiable { offset, len });
         }
-        self.path(user, kind, hash)
+        file.seek(std::io::SeekFrom::Start(offset)).await.map_err(storage_error)?;
+        Ok(Some(crate::StoredAsset { reader: Box::new(file), total_len: len, offset, book_id: *book }))
     }
 }
 

@@ -9,9 +9,9 @@
 //! Use --probe-whitespace instead of a book path to exercise native shaping
 //! of spaces, tabs, line breaks, nonbreaking spaces, and mixed scripts.
 
+use html_engine_model::shaping;
 use html_engine_model::shaping_contracts;
 use html_style_model::open_type;
-use html_engine_model::shaping;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,19 +20,17 @@ use std::time::{Duration, Instant};
 use book_access::AsyncBookSource;
 use book_content::{Book, BookFormat};
 use gpui::{App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px, size};
+use html::text::FontSlant;
+use html_engine_model::GlyphResourceStore;
+use html_gpui::backend::GpuiTextCache;
+use html_pipeline::engine::GlyphId;
 #[cfg(test)]
 use html_style_model::OpenTypeFeature;
 use html_style_model::OpenTypeFeatureKind;
-use html::text::FontSlant;
-use html_pipeline::engine::GlyphId;
-use html_engine_model::GlyphResourceStore;
-use html_gpui::backend::GpuiTextCache;
 use html_view_gpui::HtmlView;
 use skrift_column_paginator::{RendererCommand, RendererInitialConfig, RendererPreparation};
 
-#[path = "../crates/html/src/book.rs"]
-mod book;
-use book::BookSource;
+use html_pipeline_tools::BookSource;
 
 struct Sample {
     started: Instant,
@@ -89,7 +87,7 @@ async fn prepare(path: PathBuf, repetition: usize, middle: bool, runtime: tokio:
         0,
         Some(&nav_state),
         None,
-        RendererInitialConfig { publication_cfi_bases: book.publication_cfi_bases.clone(), font_size: 19.0, column_width: 600.0, max_column_count: Some(1), ..Default::default() },
+        RendererInitialConfig { publication_cfi_bases: book.publication_cfi_bases(), font_size: 19.0, column_width: 600.0, max_column_count: Some(1), ..Default::default() },
     )?;
     let sample = Sample { started, open_ms, text_ms, style_ms: milliseconds(stage), create_ms: 0.0, plan_ms: 0.0, chapters, text_bytes, chapter, chapter_bytes, repetition, middle };
     Ok((book, preparation, sample))

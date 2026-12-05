@@ -1,7 +1,7 @@
 //! Classification recovery for bibliographically equivalent editions with year differences.
 use crate::{
     matching::{bibliographic_match_key, matching_author_count_with_title, NormalizedTitle},
-    Classification, ClassificationMethod, EditionIdentityQuery, EditionIdentityResult, EditionIdentityStatus,
+    Classification, ClassificationMethod, EditionIdentityQuery, EditionIdentityResult, IdentityStatus,
 };
 use std::collections::BTreeSet;
 
@@ -13,7 +13,7 @@ fn publishers(values: &[String]) -> BTreeSet<String> {
 }
 
 pub fn classifications(query: &EditionIdentityQuery, result: &EditionIdentityResult) -> Vec<Classification> {
-    if result.status != EditionIdentityStatus::Ambiguous || result.query_id != query.query_id || result.candidates_truncated || result.candidates.len() < 2 {
+    if result.status != IdentityStatus::Ambiguous || result.query_id != query.query_id || result.candidates_truncated || result.candidates.len() < 2 {
         return Vec::new();
     }
     let title = NormalizedTitle::new(&query.title);

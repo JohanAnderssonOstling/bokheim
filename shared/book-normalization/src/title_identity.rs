@@ -1,9 +1,10 @@
 //! Normalize ingested bibliographic fields and preserve their original title evidence.
 
+use crate::identity_evidence::edition_identity_evidence;
+use book_model::BookDetails;
+use metadata_contract::books::TitleReading;
 use std::collections::BTreeSet;
 use std::path::Path;
-use crate::identity_evidence::edition_identity_evidence;
-use metadata_contract::books::TitleReading;
 
 pub fn full_title(title: &str, subtitle: Option<&str>) -> String {
     match subtitle {
@@ -105,7 +106,7 @@ fn without_author_credits<'a>(filename: &'a str, contributors: &[book_model::Con
     }
 }
 
-fn filename_evidence(metadata: &book_model::BookRecord, stem: &str) -> crate::identity_evidence::EditionIdentityEvidence {
+fn filename_evidence(metadata: &BookDetails, stem: &str) -> crate::identity_evidence::EditionIdentityEvidence {
     if metadata.subtitle().is_none() && !unusable_title(&metadata.title, &metadata.contributors) {
         crate::identity_evidence::filename_identity_evidence_with_title(stem, &metadata.title)
     } else {
@@ -117,7 +118,7 @@ fn filename_evidence(metadata: &book_model::BookRecord, stem: &str) -> crate::id
 /// Author fields from file metadata may hold several names separated by
 /// semicolons, a bracketed role or a tool credit such as "calibre". Keeps
 /// one credit per name.
-fn clean_author_credits(metadata: &mut book_model::BookRecord) -> Result<(), String> {
+fn clean_author_credits(metadata: &mut BookDetails) -> Result<(), String> {
     use book_model::{Contributor, AUTHOR_MARC_RELATOR_CODE};
     let mut credits = Vec::<Contributor>::new();
     for credit in &metadata.contributors {
@@ -144,7 +145,7 @@ fn clean_author_credits(metadata: &mut book_model::BookRecord) -> Result<(), Str
 
 /// An author field written `Family, Given, Family, Given` names several
 /// people. Split it only when the filename's author prefix names each of them.
-fn split_paired_credits(metadata: &mut book_model::BookRecord, filename: &str) -> Result<(), String> {
+fn split_paired_credits(metadata: &mut BookDetails, filename: &str) -> Result<(), String> {
     use book_model::{Contributor, AUTHOR_MARC_RELATOR_CODE};
     let stem = Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
     let stem = crate::identity_evidence::without_leading_bracket_segments(stem);
@@ -180,7 +181,7 @@ fn split_paired_credits(metadata: &mut book_model::BookRecord, filename: &str) -
 }
 
 /// Whether the title the filename gives should replace the book's own.
-fn filename_title_wins(metadata: &book_model::BookRecord, filename: &str) -> bool {
+fn filename_title_wins(metadata: &BookDetails, filename: &str) -> bool {
     let stem = filename_title_stem(filename, &metadata.contributors);
     // Structured archive parsing can discard the identifier-bearing suffix.
     // Validate that resulting candidate below before allowing it to compete.
@@ -225,7 +226,7 @@ fn edition_rank(title: &str) -> (bool, bool) {
 /// A subtitle ending in "A <author> Omnibus", optionally followed by
 /// "- <publisher>", for one of the book's own authors is a collection label.
 /// Returns the subtitle without it.
-fn without_author_omnibus<'a>(subtitle: &'a str, metadata: &book_model::BookRecord) -> Option<&'a str> {
+fn without_author_omnibus<'a>(subtitle: &'a str, metadata: &BookDetails) -> Option<&'a str> {
     let (remaining, mut segment) = subtitle.rsplit_once(": ")?;
     if remaining.trim().is_empty() {
         return None;
@@ -265,12 +266,12 @@ fn without_author_omnibus<'a>(subtitle: &'a str, metadata: &book_model::BookReco
 }
 
 /// Prefer usable filename evidence when its parsed title is more descriptive.
-pub fn normalize_with_filename(metadata: &mut book_model::BookRecord, filename: &str) -> Result<(), String> {
+pub fn normalize_with_filename(metadata: &mut BookDetails, filename: &str) -> Result<(), String> {
     let mut next = metadata.clone();
     clean_author_credits(&mut next)?;
     split_paired_credits(&mut next, filename)?;
     let original_stem = Path::new(filename).file_stem().and_then(|stem| stem.to_str()).unwrap_or(filename);
-    super::filename_isbn::record(&next.metadata.title, &mut next.metadata.book).map_err(|e| e.to_string())?;
+    super::filename_isbn::record(&next.title, &mut next.book).map_err(|e| e.to_string())?;
     super::filename_identifiers::record(original_stem, &mut next.book)?;
     if filename_title_wins(&next, filename) {
         let stem = filename_title_stem(filename, &next.contributors);
@@ -295,7 +296,7 @@ pub fn normalize_with_filename(metadata: &mut book_model::BookRecord, filename: 
 
 /// Populate the ordinary metadata fields before persistence. Explicit subtitles,
 /// usable author credits and an existing year take precedence over inference.
-pub fn normalize(metadata: &mut book_model::BookRecord) -> Result<(), String> {
+pub fn normalize(metadata: &mut BookDetails) -> Result<(), String> {
     use book_model::{Contributor, AUTHOR_MARC_RELATOR_CODE};
     clean_author_credits(metadata)?;
     super::filename_isbn::record(&full_title(&metadata.title, metadata.subtitle()), &mut metadata.book).map_err(|e| e.to_string())?;
@@ -351,7 +352,7 @@ pub fn normalize(metadata: &mut book_model::BookRecord) -> Result<(), String> {
 /// Unconfirmed readings of a book's title and filenames for the metadata
 /// server to try: what each filename says on its own, and authors written
 /// into a title when the book has no usable credits.
-pub fn title_readings(record: &book_model::BookRecord, filenames: &[String]) -> Vec<TitleReading> {
+pub fn title_readings(record: &BookDetails, filenames: &[String]) -> Vec<TitleReading> {
     let uncredited = record.authors().all(|credit| super::filename_identity::unusable_identity(credit.name()));
     let mut readings = Vec::new();
     if uncredited {
@@ -360,7 +361,7 @@ pub fn title_readings(record: &book_model::BookRecord, filenames: &[String]) -> 
         readings.extend(surname_reading(&title));
     }
     for filename in filenames {
-        let mut parsed = book_model::BookRecord { metadata: book_model::BookDetails { title: String::new(), subtitle: None, contributors: vec![], book: Default::default() }, description: String::new() };
+        let mut parsed = BookDetails::default();
         if normalize_with_filename(&mut parsed, filename).is_ok() {
             let title = full_title(&parsed.title, parsed.subtitle());
             if !super::filename_identity::unusable_title(&title) {

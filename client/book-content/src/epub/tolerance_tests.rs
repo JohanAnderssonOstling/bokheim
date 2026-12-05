@@ -78,23 +78,23 @@ fn optional_missing_resources_and_stale_spine_items_do_not_block_reading() {
     let bytes = archive(&[("META-INF/container.xml", CONTAINER), ("OPS/book.opf", package), ("OPS/Text/chapter 1.xhtml", CHAPTER)]);
     let reading = prepare(bytes);
     assert_eq!(reading.document_uris(), ["OPS/Text/chapter 1.xhtml"]);
-    assert_eq!(reading.resources.read_bytes("OPS/text/CHAPTER%201.XHTML").unwrap(), CHAPTER);
-    assert_eq!(reading.resources.media_type("OPS/Text/chapter 1.xhtml").unwrap().as_deref(), Some("text/html"));
+    assert_eq!(reading.text.resources.read_bytes("OPS/text/CHAPTER%201.XHTML").unwrap(), CHAPTER);
+    assert_eq!(reading.text.resources.media_type("OPS/Text/chapter 1.xhtml").unwrap().as_deref(), Some("text/html"));
 }
 
 #[test]
 fn recovered_html_can_still_load_stylesheets_without_a_manifest() {
     let reading = prepare(archive(&[("one.xhtml", CHAPTER), ("styles.css", b"body { color: blue }")]));
-    assert_eq!(reading.resources.read_bytes("styles.css").unwrap(), b"body { color: blue }");
-    assert_eq!(reading.resources.media_type("styles.css").unwrap().as_deref(), Some("text/css"));
+    assert_eq!(reading.text.resources.read_bytes("styles.css").unwrap(), b"body { color: blue }");
+    assert_eq!(reading.text.resources.media_type("styles.css").unwrap().as_deref(), Some("text/css"));
 }
 
 #[test]
 fn swapped_html_and_css_media_types_are_recovered_from_filenames() {
     let package = br#"<package><manifest><item id="one" href="one.xhtml" media-type="text/css"/><item id="css" href="style.css" media-type="text/html"/></manifest><spine><itemref idref="one"/></spine></package>"#;
     let reading = prepare(archive(&[("book.opf", package), ("one.xhtml", CHAPTER), ("style.css", b"body { color: blue }")]));
-    assert_eq!(reading.resources.media_type("one.xhtml").unwrap().as_deref(), Some("text/html"));
-    assert_eq!(reading.resources.media_type("style.css").unwrap().as_deref(), Some("text/css"));
+    assert_eq!(reading.text.resources.media_type("one.xhtml").unwrap().as_deref(), Some("text/html"));
+    assert_eq!(reading.text.resources.media_type("style.css").unwrap().as_deref(), Some("text/css"));
 }
 
 #[test]
@@ -102,8 +102,8 @@ fn valid_media_types_with_unusual_extensions_still_work() {
     let package = br#"<package><manifest><item id="one" href="chapter.css" media-type="application/xhtml+xml"/><item id="css" href="style.xhtml" media-type="text/css"/></manifest><spine><itemref idref="one"/></spine></package>"#;
     let reading = prepare(archive(&[("book.opf", package), ("chapter.css", CHAPTER), ("style.xhtml", b"<!-- body { color: blue } -->")]));
     assert_eq!(reading.document_uris(), ["chapter.css"]);
-    assert_eq!(reading.resources.media_type("chapter.css").unwrap().as_deref(), Some("application/xhtml+xml"));
-    assert_eq!(reading.resources.media_type("style.xhtml").unwrap().as_deref(), Some("text/css"));
+    assert_eq!(reading.text.resources.media_type("chapter.css").unwrap().as_deref(), Some("application/xhtml+xml"));
+    assert_eq!(reading.text.resources.media_type("style.xhtml").unwrap().as_deref(), Some("text/css"));
 }
 
 #[test]
@@ -180,8 +180,8 @@ fn stale_local_sizes_compression_and_crc_use_the_central_directory() {
     bytes[central + 16..central + 20].fill(0); // Stale directory checksum.
     bytes[central + 24..central + 28].copy_from_slice(&1_u32.to_le_bytes()); // Wrong decoded size.
     let reading = prepare(bytes);
-    assert_eq!(reading.resources.read_bytes("one.xhtml").unwrap(), CHAPTER);
-    assert_eq!(reading.document_weights, [CHAPTER.len() as u64]);
+    assert_eq!(reading.text.resources.read_bytes("one.xhtml").unwrap(), CHAPTER);
+    assert_eq!(reading.text.document_weights, [CHAPTER.len() as u64]);
 }
 
 #[test]
@@ -210,17 +210,17 @@ fn legacy_cp437_names_and_windows_path_separators_are_readable() {
     bytes[central + 46] = 0x86;
     let reading = prepare(bytes);
     assert_eq!(reading.document_uris(), ["å.xhtml"]);
-    assert_eq!(reading.resources.read_bytes("å.xhtml").unwrap(), CHAPTER);
+    assert_eq!(reading.text.resources.read_bytes("å.xhtml").unwrap(), CHAPTER);
 
     let reading = prepare(archive(&[("OPS\\chapter.xhtml", CHAPTER)]));
-    assert_eq!(reading.resources.read_bytes("OPS/chapter.xhtml").unwrap(), CHAPTER);
+    assert_eq!(reading.text.resources.read_bytes("OPS/chapter.xhtml").unwrap(), CHAPTER);
 }
 
 #[test]
 fn case_fallback_does_not_guess_between_ambiguous_resources() {
     let reading = prepare(archive(&[("One.xhtml", CHAPTER), ("one.xhtml", b"different chapter")]));
-    assert_eq!(reading.resources.read_bytes("One.xhtml").unwrap(), CHAPTER);
-    assert!(reading.resources.read_bytes("ONE.XHTML").is_err());
+    assert_eq!(reading.text.resources.read_bytes("One.xhtml").unwrap(), CHAPTER);
+    assert!(reading.text.resources.read_bytes("ONE.XHTML").is_err());
 }
 
 #[test]

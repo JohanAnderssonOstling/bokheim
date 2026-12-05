@@ -10,34 +10,37 @@ default = ["desktop"]
 desktop = ["watcher"]
 scanner = ["library-database/scanner"]
 watcher = ["scanner", "dep:notify"]
-kobo = ["client-platform-kobo/device"]
 
 [dependencies]
+account-contract = { path = "../../shared/account-contract" }
+rusqlite = { version = "0.40.0", features = ["bundled", "functions"] }
+blake3 = "1"
 audiobook-archive = { path = "../../shared/audiobook-archive" }
+book-normalization = { path = "../../shared/book-normalization" }
+metadata-contract = { path = "../../shared/metadata-contract" }
+reader-interop = { path = "../reader-interop" }
+thiserror = "2"
+url = "2"
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
 content-address = { path = "../../shared/content-address" }
-client-protocol = { path = "../client-protocol", features = ["http"] }
+operation-failure = { path = "../operation-failure", features = ["http", "sqlite"] }
 book-model = { path = "../../shared/book-model" }
 book-inspection = { path = "crates/book-inspection" }
 library-files = { path = "crates/library-files" }
 client-platform-runtime = { path = "../platforms/runtime" }
 book-access = { path = "crates/book-access", features = ["pdf"] }
 remote-book-access = { path = "crates/remote-book-access" }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
 http-response = { workspace = true }
 book-content = { path = "../book-content" }
-pdf-view-common = { path = "../../shared/pdf-view-common" }
 cpu-contract = { path = "../cpu-contract" }
-asset-transfer = { path = "crates/asset-transfer" }
-library-import = { path = "crates/library-import" }
 library-annotation-export = { path = "crates/library-annotation-export" }
 library-catalog = { path = "crates/library-catalog" }
-library-enrichment = { path = "crates/library-enrichment" }
-library-placement = { path = "crates/library-placement" }
 library-model = { path = "../library-model" }
 library-services = { path = "crates/library-services" }
 library-database = { path = "crates/library-database" }
+library-replica = { path = "crates/library-replica" }
 account-client = { path = "../account-client" }
-library-sync = { path = "crates/library-sync" }
 sync-transport = { path = "crates/sync-transport" }
 thumbnail-contract = { path = "../../shared/thumbnail-contract" }
 log = "0.4"
@@ -46,10 +49,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1.0", features = ["v4", "v5"] }
 tokio = { version = "1.0", features = ["macros", "rt", "sync", "time"] }
-futures-util = { version = "0.3", features = ["io"] }
+futures-util = { version = "0.3", features = ["io", "sink"] }
 async-channel = "2"
 sync-common = { path = "../../shared/sync-common" }
-serde_bytes = "0.11"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 client-platform-web = { path = "../platforms/web" }
@@ -58,18 +60,23 @@ js-sys = "0.3"
 wasm-bindgen = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pdf-reader-core = { path = "../../shared/pdf-reader-core" }
+futures-lite = "2"
+dirs = "6"
+md-5 = "0.10.6"
 filesystem-scanner = { path = "crates/filesystem-scanner" }
 client-platform-native = { path = "../platforms/native" }
-client-platform-kobo = { path = "../platforms/kobo" }
 tempfile = "3"
 tokio = { version = "1.0", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 notify = { version = "6.1", optional = true }
 
 [dev-dependencies]
+axum = "0.7"
+zip.workspace = true
+thumbnail = { path = "crates/thumbnail" }
+library-registry = { path = "../library-management/crates/registry" }
 cpu-host = { path = "crates/cpu-host" }
-blake3 = "1"
 rusqlite = { version = "0.40.0", features = ["bundled", "functions"] }
-rmp-serde = "1.3"
 wasm-bindgen-futures = "0.4"
 audiobook-folder = { path = "crates/audiobook-folder" }
 image = { workspace = true, features = ["png"] }

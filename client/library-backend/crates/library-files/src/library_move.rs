@@ -1,67 +1,45 @@
-//! Recursive library-folder merges with verified, resumable cleanup.
+//! Recursive library-folder merges with verified cleanup.
 //! Originals remain until the registry commits the prepared destination.
 
-use audiobook_folder::{PATH_MAPPING_FILE, discover, discover_cover, discover_cue, discover_nfo, folder_hash};
+use audiobook_folder::folder_hash;
 use client_platform_native::filesystem::sync_directory;
 #[cfg(not(target_arch = "wasm32"))]
 use client_platform_runtime::filesystem::temporary;
 use client_platform_runtime::filesystem::{self as fs};
 use content_address::{ContentHash, HashingReader, hash_file};
-use library_model::RelativeBookPath;
-use library_replica::{file_name_candidates, folder_name_candidates, portable_name_key, project_folder_name};
-use serde::{Deserialize, Serialize};
+use library_model::{DirId, LibraryId, ROOT_DIR_ID, RelativeBookPath, file_name_candidates, folder_name_candidates, portable_name_key, project_folder_name};
+use serde::Deserialize;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Error, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
-use sync_common::{DirId, LibraryId, ROOT_DIR_ID};
 
-#[derive(Clone, Serialize, Deserialize)]
 pub struct MovePlan {
     pub source: PathBuf,
     pub destination: PathBuf,
     files: Vec<FileMove>,
-    #[serde(default)]
     directories: Vec<DirectoryMove>,
-    #[serde(default)]
-    whole_tree: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
 struct DirectoryMove {
     source: PathBuf,
     destination: PathBuf,
     id: Option<DirId>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 struct FileMove {
     source: PathBuf,
     destination: PathBuf,
     checksum: Option<ContentHash>,
-    #[serde(default)]
     size: Option<u64>,
-    #[serde(default)]
     modified: Option<SystemTime>,
-    // Historical plans treated an audiobook folder as one file snapshot.
-    #[serde(default)]
-    folder: bool,
-    #[serde(default)]
-    members: Vec<Member>,
-    #[serde(default)]
-    cleanup_started: bool,
 }
 impl FileMove {
     fn checksum(&self) -> io::Result<ContentHash> {
         self.checksum.ok_or_else(|| failure("library file has not been transferred"))
     }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Member {
-    path: PathBuf,
-    checksum: ContentHash,
 }
 
 struct CreatedMarker {
@@ -81,7 +59,7 @@ impl MoveTransfer {
 }
 impl Drop for MoveTransfer {
     fn drop(&mut self) {
-        let Some((mut plan, library, identity)) = self.rollback.take() else { return };
+        let Some((plan, library, identity)) = self.rollback.take() else { return };
         let root = plan.source.clone();
         let check = || {
             if cleanup_root_matches(&root, &identity, library)? { Ok(()) } else { Err(failure("destination storage changed; preparation files were retained")) }
@@ -96,7 +74,7 @@ impl Drop for MoveTransfer {
                 fs::remove_file(&path)?;
                 sync_directory(path.parent().ok_or_else(|| failure("folder marker has no parent"))?)?;
             }
-            plan.cleanup_originals(&check, |_| Ok(()))
+            plan.cleanup_originals(&check)
         })();
         if let Err(error) = rollback {
             log::warn!("could not remove all uncommitted library preparation files: {error}");
@@ -115,7 +93,7 @@ pub fn stored_relative_path(path: &Path) -> io::Result<String> {
     RelativeBookPath::parse(&components.join("/")).map(|path| path.to_string()).map_err(|error| failure(error.to_string()))
 }
 
-/// Historical cleanup is valid only for the original store. A retired root
+/// Cleanup is valid only for the original store. A retired root
 /// may have no library manifests, but a different library may never be touched.
 pub fn cleanup_root_matches(root: &Path, identity: &str, library: LibraryId) -> io::Result<bool> {
     let marker = checked_path(root, Path::new(".bokheim/storage-identity"))?;
@@ -144,22 +122,6 @@ pub fn cleanup_root_matches(root: &Path, identity: &str, library: LibraryId) -> 
         }
     }
     Ok(true)
-}
-
-fn original_members_present(root: &Path, book: &FileMove) -> io::Result<bool> {
-    let source = checked_path(root, &book.source)?;
-    if !fs::try_exists(&source)? {
-        return Ok(false);
-    }
-    if !book.folder {
-        return Ok(true);
-    }
-    for member in &book.members {
-        if fs::try_exists(checked_path(&source, &member.path)?)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn failure(message: impl Into<String>) -> Error {
@@ -206,26 +168,12 @@ pub fn book_checksum(path: &Path) -> io::Result<ContentHash> {
     }
 }
 
-fn members(path: &Path, folder: bool) -> io::Result<Vec<Member>> {
-    if !folder {
-        return Ok(Vec::new());
-    }
-    let mut paths = discover(path)?.into_iter().map(|track| track.path).collect::<Vec<_>>();
-    paths.extend(discover_cover(path)?.map(|member| member.path));
-    paths.extend(discover_cue(path)?.map(|member| member.path));
-    paths.extend(discover_nfo(path)?.map(|member| member.path));
-    if fs::try_exists(&path.join(PATH_MAPPING_FILE))? {
-        paths.push(path.join(PATH_MAPPING_FILE));
-    }
-    paths.into_iter().map(|file| Ok(Member { path: file.strip_prefix(path).map_err(|_| failure("audiobook member is outside its folder"))?.to_owned(), checksum: hash_file(&mut fs::open(file)?)? })).collect()
-}
-
 impl MovePlan {
     /// Plan every ordinary file and folder using portable folder names and stable identities.
     pub fn prepare(source: PathBuf, destination: PathBuf) -> io::Result<Self> {
         let entries = incoming_entries(&source)?;
         let mut context = MergeContext::new(&destination)?;
-        let mut plan = Self { source, destination, files: Vec::new(), directories: Vec::new(), whole_tree: true };
+        let mut plan = Self { source, destination, files: Vec::new(), directories: Vec::new() };
         let mut parents = HashMap::from([(PathBuf::new(), PathBuf::new())]);
         let mut reserved: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         for entry in &entries {
@@ -255,7 +203,7 @@ impl MovePlan {
                 parents.insert(entry.relative.clone(), destination.clone());
                 plan.directories.push(DirectoryMove { source: entry.relative, destination, id: entry.id });
             } else {
-                plan.files.push(FileMove { source: entry.relative, destination, checksum, size: Some(entry.size), modified: entry.modified, folder: false, members: Vec::new(), cleanup_started: false });
+                plan.files.push(FileMove { source: entry.relative, destination, checksum, size: Some(entry.size), modified: entry.modified });
             }
         }
         Ok(plan)
@@ -275,10 +223,7 @@ impl MovePlan {
     }
 
     pub fn transfer(&mut self, library: LibraryId, destination_identity: String) -> io::Result<MoveTransfer> {
-        let mut transfer = MoveTransfer {
-            rollback: Some((Self { source: self.destination.clone(), destination: self.destination.clone(), files: Vec::new(), directories: Vec::new(), whole_tree: true }, library, destination_identity)),
-            markers: Vec::new(),
-        };
+        let mut transfer = MoveTransfer { rollback: Some((Self { source: self.destination.clone(), destination: self.destination.clone(), files: Vec::new(), directories: Vec::new() }, library, destination_identity)), markers: Vec::new() };
         for directory in &self.directories {
             let target = checked_path(&self.destination, &directory.destination)?;
             match fs::create_dir(&target) {
@@ -385,82 +330,33 @@ impl MovePlan {
         Ok(())
     }
 
-    /// Remove only unchanged byte snapshots. Committed cleanup never depends
-    /// on later changes at the new root. Checkpoints contain only pending files.
-    pub fn cleanup_originals(&mut self, check_source: impl Fn() -> io::Result<()>, mut checkpoint: impl FnMut(&Self) -> io::Result<()>) -> io::Result<()> {
-        // The durable per-audiobook phase distinguishes a changed revision
-        // from our own partial cleanup after interruption.
+    /// Remove only unchanged source files, checking storage identity at each step.
+    pub fn cleanup_originals(&self, check_source: impl Fn() -> io::Result<()>) -> io::Result<()> {
         check_source()?;
-        while !self.files.is_empty() {
-            let index = self.files.len() - 1;
+        for file in self.files.iter().rev() {
+            let source = checked_path(&self.source, &file.source)?;
+            remove_verified(&source, file.checksum()?, &check_source)?;
+        }
+        for directory in self.directories.iter().rev() {
             check_source()?;
-            if !original_members_present(&self.source, &self.files[index])? {
-                self.files.pop();
-                checkpoint(self)?;
+            let path = checked_path(&self.source, &directory.source)?;
+            if !fs::try_exists(&path)? {
                 continue;
             }
-            if self.files[index].folder && !self.files[index].cleanup_started {
-                let source = checked_path(&self.source, &self.files[index].source)?;
-                if fs::try_exists(&source)? && book_checksum(&source)? != self.files[index].checksum()? {
-                    return Err(failure("source audiobook changed; original files were retained"));
-                }
-                self.files[index].cleanup_started = true;
-                checkpoint(self)?;
-            }
-            let book = &self.files[index];
-            let source = checked_path(&self.source, &book.source)?;
-            if book.folder {
-                validate_remaining_members(&source, &book.members)?;
-                for member in &book.members {
-                    remove_verified(&checked_path(&source, &member.path)?, member.checksum, &check_source)?;
-                }
-                // Remove empty track directories only; unrelated files keep their folders.
-                let mut directories = HashSet::new();
-                for member in &book.members {
-                    let path = checked_path(&source, &member.path)?;
-                    let mut parent = path.parent();
-                    while let Some(directory) = parent.filter(|directory| *directory != source) {
-                        directories.insert(directory.to_owned());
-                        parent = directory.parent();
+            if let Some(id) = directory.id {
+                let marker = checked_path(&self.source, &directory.source.join(".biblos_uuid"))?;
+                match read_directory_id(&marker)? {
+                    Some(found) if found == id => {
+                        check_source()?;
+                        fs::remove_file(&marker)?;
+                        sync_directory(&path)?;
                     }
+                    Some(_) => return Err(failure("source folder identity changed; folder was retained")),
+                    None => {}
                 }
-                let mut directories = directories.into_iter().collect::<Vec<_>>();
-                directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-                for directory in directories {
-                    check_source()?;
-                    remove_empty(&directory)?;
-                }
-                check_source()?;
-                remove_empty(&source)?;
-            } else {
-                remove_verified(&source, book.checksum()?, &check_source)?;
             }
-            self.files.pop();
-            checkpoint(self)?;
-        }
-        if self.whole_tree {
-            while let Some(directory) = self.directories.last() {
-                check_source()?;
-                let path = checked_path(&self.source, &directory.source)?;
-                if fs::try_exists(&path)? {
-                    if let Some(id) = directory.id {
-                        let marker = checked_path(&self.source, &directory.source.join(".biblos_uuid"))?;
-                        match read_directory_id(&marker)? {
-                            Some(found) if found == id => {
-                                check_source()?;
-                                fs::remove_file(&marker)?;
-                                sync_directory(&path)?;
-                            }
-                            Some(_) => return Err(failure("source folder identity changed; folder was retained")),
-                            None => {}
-                        }
-                    }
-                    check_source()?;
-                    remove_empty(&path)?;
-                }
-                self.directories.pop();
-                checkpoint(self)?;
-            }
+            check_source()?;
+            remove_empty(&path)?;
         }
         Ok(())
     }
@@ -477,19 +373,10 @@ fn read_directory_id(marker: &Path) -> io::Result<Option<DirId>> {
     DirId::parse_str(text.trim()).map(Some).map_err(|_| failure("invalid folder identity"))
 }
 
-fn validate_remaining_members(source: &Path, expected: &[Member]) -> io::Result<()> {
-    let expected = expected.iter().map(|member| (&member.path, member.checksum)).collect::<HashMap<_, _>>();
-    for member in members(source, true)? {
-        if expected.get(&member.path).copied() != Some(member.checksum) {
-            return Err(failure("source audiobook changed during cleanup; remaining original files were retained"));
-        }
-    }
-    Ok(())
-}
-
-/// Store identities, manifests and live OS locks are managed by the root commit.
+/// Root identities are managed by the commit. Legacy app assets stay behind;
+/// opening the library already migrated the durable assets to private storage.
 fn managed_identity(relative: &Path) -> bool {
-    matches!(relative.to_str(), Some(".bokheim/storage-identity" | ".bokheim/library.json" | ".bokheim-library.json")) || relative.starts_with(".bokheim/assets/leases")
+    matches!(relative.to_str(), Some(".bokheim/storage-identity" | ".bokheim/library.json" | ".bokheim-library.json")) || relative.starts_with(".bokheim/assets")
 }
 
 fn validate_snapshot(path: &Path, file: &FileMove) -> io::Result<()> {

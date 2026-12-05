@@ -54,8 +54,8 @@ matches = list(pattern.finditer(source))
 if len(matches) != 1:
     raise SystemExit('Expected exactly one @metadata_api path matcher; no changes made.')
 match = matches[0]
-if '/v3/books' not in match.group(2).split():
-    source = source[:match.end()] + ' /v3/books' + source[match.end():]
+if '/v4/books' not in match.group(2).split():
+    source = source[:match.end()] + ' /v4/books' + source[match.end():]
 Path(sys.argv[2]).write_text(source)
 PY
 

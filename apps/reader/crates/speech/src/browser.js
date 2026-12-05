@@ -72,6 +72,7 @@ export class BrowserSpeech {
         this.event = event;
         this.generation = 0;
         this.rate = 1;
+        this.gain = 1;
         this.gap = 0;
         this.sentenceScale = 1;
         this.languages = [];
@@ -79,6 +80,11 @@ export class BrowserSpeech {
         this.end = Infinity;
         this.running = false;
         this.paused = false;
+    }
+
+    setGain(gain) {
+        this.gain = gain;
+        if (this.utterance) this.utterance.volume = gain;
     }
 
     emit(kind, extra = {}) {
@@ -99,16 +105,16 @@ export class BrowserSpeech {
         return this.generation;
     }
 
-    start(count, index, glyph) {
+    readItems(count, index, cursor) {
         if (activeSpeech && activeSpeech !== this) {
+            activeSpeech.cancel();
             activeSpeech.emit("stopped");
-            activeSpeech.stop();
         }
         activeSpeech = this;
         this.invalidate();
         this.count = count;
         this.index = index;
-        this.glyph = glyph;
+        this.cursor = cursor;
         this.end = Infinity;
         this.running = true;
         this.paused = false;
@@ -118,38 +124,20 @@ export class BrowserSpeech {
         return this.generation;
     }
 
-    readItems(count, index, glyph) {
-        this.passages = null;
-        return this.start(count, index, glyph);
-    }
-
-    replacePassages(passages, count, index) {
-        this.passages = JSON.parse(passages);
-        this.part = this.passages.findIndex(chunk => chunk.index >= index);
-        return this.start(count, index, 0);
-    }
-
     pump() {
         if (!this.isCurrent() || !this.running || this.paused || this.utterance || this.waiting || this.timer !== null) return;
         if (this.index >= Math.min(this.count, this.end)) return this.finish();
-        if (this.passages) {
-            const chunk = this.passages[this.part];
-            if (!chunk || chunk.index >= this.end) return this.finish();
-            this.index = chunk.index;
-            this.speak(chunk);
-        } else {
-            this.waiting = { index: this.index, glyph: this.glyph };
-            this.emit("requested", { index: this.index, glyph_start: this.glyph, max_chars: this.opening ? 120 : 400 });
-        }
+        this.waiting = { index: this.index, cursor: this.cursor };
+        this.emit("requested", { index: this.index, cursor: this.cursor, max_chars: this.opening ? 120 : 400 });
     }
 
-    provideChunk(generation, index, glyph, chunk) {
-        if (!this.isCurrent() || generation !== this.generation || this.waiting?.index !== index || this.waiting.glyph !== glyph) return;
+    provideChunk(generation, index, cursor, chunk) {
+        if (!this.isCurrent() || generation !== this.generation || this.waiting?.index !== index || this.waiting.cursor !== cursor) return;
         this.waiting = null;
         const parsed = JSON.parse(chunk);
         if (!parsed) {
             this.index += 1;
-            this.glyph = 0;
+            this.cursor = 0;
             this.pump();
             return;
         }
@@ -169,9 +157,10 @@ export class BrowserSpeech {
         utterance.voice = voice;
         utterance.lang = voice.lang;
         utterance.rate = this.rate;
+        utterance.volume = this.gain;
         const current = () => this.isCurrent() && this.generation === generation && this.utterance === utterance;
         utterance.onstart = () => {
-            if (current()) this.emit("started", { index: this.index, glyph_ranges: chunk.glyph_ranges ?? [] });
+            if (current()) this.emit("started", { index: this.index, marker: chunk.marker ?? 0 });
         };
         utterance.onend = () => {
             if (!current()) return;
@@ -187,16 +176,13 @@ export class BrowserSpeech {
 
     advance(chunk) {
         this.opening = false;
-        if (this.passages) {
-            this.part += 1;
-            this.index = this.passages[this.part]?.index ?? this.count;
-        } else if (chunk.next_glyph == null) {
+        if (chunk.next_cursor == null) {
             this.index += 1;
-            this.glyph = 0;
+            this.cursor = 0;
         } else {
-            this.glyph = chunk.next_glyph;
+            this.cursor = chunk.next_cursor;
         }
-        const delay = ((chunk.ends_block ? this.gap : 0) + Math.max(0, this.sentenceScale - 1) * 0.2) * 1000 / this.rate;
+        const delay = ((chunk.next_cursor == null ? this.gap : 0) + Math.max(0, this.sentenceScale - 1) * 0.2) * 1000 / this.rate;
         if (delay > 0 && !this.paused) {
             this.timer = setTimeout(() => { this.timer = null; this.pump(); }, delay);
         } else this.pump();
@@ -225,8 +211,7 @@ export class BrowserSpeech {
         if (!this.isCurrent()) return this.generation;
         this.invalidate();
         this.index = index;
-        this.glyph = 0;
-        if (this.passages) this.part = this.passages.findIndex(chunk => chunk.index >= index);
+        this.cursor = 0;
         this.running = true;
         this.opening = true;
         this.pump();
@@ -236,25 +221,19 @@ export class BrowserSpeech {
         this.end = end ?? Infinity;
         return this.generation;
     }
-    setRate(rate) {
-        const next = Math.max(0.5, Math.min(3, rate));
-        if (this.rate === next) return this.generation;
-        this.rate = next;
-        if (this.isCurrent() && this.running) this.restart();
-        return this.generation;
-    }
-    setPauses(scale, gap) {
-        this.sentenceScale = scale;
-        this.gap = gap;
-        return this.generation;
-    }
-    setLanguages(languages) { this.languages = JSON.parse(languages); }
-    setDeviceVoice(id) {
-        if (id !== null && !selectVoice(this.languages, id)) throw new Error("The selected local voice is unavailable for this book’s language.");
-        if (id === this.selectedVoice) return this.generation;
-        this.selectedVoice = id;
-        if (this.running) this.restart();
-        return this.generation;
+    configure(settings) {
+        const { rate, pauses, languages, voice } = JSON.parse(settings);
+        const device_voice = voice.device_voice;
+        if (voice.voice !== "Device" || !selectVoice(languages, device_voice)) throw new Error("The selected local voice is unavailable for this book’s language.");
+        const nextRate = Math.max(0.5, Math.min(3, rate));
+        const changed = this.rate !== nextRate || this.sentenceScale !== pauses.sentence_scale || this.gap !== pauses.passage_gap
+            || this.selectedVoice !== device_voice || JSON.stringify(this.languages) !== JSON.stringify(languages);
+        this.rate = nextRate;
+        this.sentenceScale = pauses.sentence_scale;
+        this.gap = pauses.passage_gap;
+        this.languages = languages;
+        this.selectedVoice = device_voice;
+        if (changed && this.isCurrent() && this.running) this.restart();
     }
     restart() {
         this.invalidate();

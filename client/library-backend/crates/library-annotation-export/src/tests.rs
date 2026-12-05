@@ -1,7 +1,7 @@
 use super::*;
 use book_model::{Annotation, AnnotationAnchor, AnnotationStyle, BookDetails, BookFormat, BookTocEntry};
 use content_address::BookId;
-use sync_common::{LibraryId, ROOT_DIR_ID};
+use library_model::{LibraryId, ROOT_DIR_ID};
 
 fn book() -> AnnotationExportBook {
     let id = BookId::from_bytes([5; 32]);
@@ -11,6 +11,9 @@ fn book() -> AnnotationExportBook {
         metadata: BookDetails { title: "Title: \"quoted\"\n---".into(), ..Default::default() },
         toc: vec![BookTocEntry { title: "Part".into(), target: "a.xhtml".into(), children: vec![BookTocEntry { title: "Child".into(), target: "a.xhtml#child".into(), children: vec![] }] }],
         annotations: vec![Annotation {
+            kind: book_model::AnnotationKind::Passage,
+            source: book_model::AnnotationSource::User,
+            recurrence: None,
             id: "one".into(),
             book_id: id,
             anchor: AnnotationAnchor::epub_publication_cfi("epubcfi(/8/12!/4/2,/1:0,/1:7)"),
@@ -21,7 +24,7 @@ fn book() -> AnnotationExportBook {
             created_at: 1,
             modified_at: 1234,
             toc_ordinal: Some(1),
-            progress: Some(1.0),
+            progress: Some(book_model::ReadProgress::new(1.0).unwrap()),
             deleted: false,
         }],
         canonical_hash: Some([4; 32].into()),
@@ -121,7 +124,7 @@ fn readest_plans_title_based_files_for_epubs_in_their_library_folders() {
     let mut pdf = epub.clone();
     pdf.book_id = BookId::from_bytes([6; 32]);
     pdf.format = BookFormat::Pdf;
-    let options = AnnotationExportOptions { destination: PathBuf::from("/outside/Library"), formats: vec![AnnotationExportFormat::Readest], install_readers: false, conflict: AnnotationExportConflict::Replace, overrides: vec![] };
+    let options = AnnotationExportOptions { destination: PathBuf::from("/outside/Library"), formats: vec![AnnotationExportFormat::Readest], install_readers: false };
     let plan = plan(LibraryId::new_v4(), &[epub, pdf], &options).unwrap();
     assert_eq!(plan.items.len(), 1);
     assert_eq!(plan.items[0].format, AnnotationExportFormat::Readest);
@@ -133,13 +136,7 @@ fn plans_mirror_library_folders_and_preserve_distinct_books_with_the_same_title(
     book.metadata.title = "Same Title".into();
     let mut other = book.clone();
     other.book_id = BookId::from_bytes([6; 32]);
-    let options = AnnotationExportOptions {
-        destination: PathBuf::from("/outside/Library"),
-        formats: vec![AnnotationExportFormat::Markdown, AnnotationExportFormat::Foliate, AnnotationExportFormat::Pdf],
-        install_readers: false,
-        conflict: AnnotationExportConflict::KeepBoth,
-        overrides: vec![],
-    };
+    let options = AnnotationExportOptions { destination: PathBuf::from("/outside/Library"), formats: vec![AnnotationExportFormat::Markdown, AnnotationExportFormat::Foliate, AnnotationExportFormat::Pdf], install_readers: false };
     let plan = plan(LibraryId::new_v4(), &[book.clone(), other], &options).unwrap();
     assert_eq!(plan.items.len(), 4);
     assert_eq!(plan.items[0].path, Path::new("/outside/Library/Folder/Same Title.md"));
@@ -157,7 +154,7 @@ fn every_recurring_scope_exports_once_at_the_original_passage() {
     for scope in [RecurringScope::Chapter, RecurringScope::Book, RecurringScope::Library] {
         let mut book = book();
         let original = book.annotations[0].anchor.clone();
-        book.annotations[0].anchor = original.with_recurring_scope(Some(scope));
+        book.annotations[0].set_recurring_scope(Some(scope));
         book.annotations[0].note = "Latest shared note".into();
         let markdown = markdown(LibraryId::new_v4(), &book, &book.placements[0], 0).unwrap();
         assert_eq!(markdown.matches("Latest shared note").count(), 1);
@@ -171,8 +168,8 @@ fn every_recurring_scope_exports_once_at_the_original_passage() {
             assert_eq!(note.get("cfi").or_else(|| note.get("value")).unwrap(), original.epub_cfi_value().unwrap());
             assert!(note.get("_bokheim").is_none(), "merge history must stay out of reader exports");
             assert_eq!(note.get("id").unwrap_or(&document["_bokheim_annotation_ids"][original.epub_cfi_value().unwrap()]), &book.annotations[0].id);
-            assert_eq!(book.annotations[0].anchor.recurring_scope(), Some(scope));
-            assert_eq!(book.annotations[0].anchor.origin(), &original);
+            assert_eq!(book.annotations[0].recurring_scope(), Some(scope));
+            assert_eq!(&book.annotations[0].anchor, &original);
         }
     }
 }

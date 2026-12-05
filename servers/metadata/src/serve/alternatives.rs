@@ -18,9 +18,7 @@ pub fn queries(base: &EditionIdentityQuery, readings: &[TitleReading]) -> Vec<Ed
             query.author_surname = reading.surname.clone().filter(|_| query.authors.is_empty());
             query.book_year = query.book_year.or(reading.year);
             let equivalent = |other: &EditionIdentityQuery| {
-                metadata_contract::matching::NormalizedTitle::new(&query.title).full == metadata_contract::matching::NormalizedTitle::new(&other.title).full
-                    && query.authors == other.authors
-                    && query.author_surname == other.author_surname
+                metadata_contract::matching::NormalizedTitle::new(&query.title).full == metadata_contract::matching::NormalizedTitle::new(&other.title).full && query.authors == other.authors && query.author_surname == other.author_surname
             };
             if equivalent(base) || queries.iter().any(equivalent) {
                 continue;
@@ -50,9 +48,9 @@ pub fn classifications(query: &EditionIdentityQuery, resource_isbns: &[String], 
     if let Some(record) = result.authority_subjects.as_ref().and_then(|m| metadata_contract::authority_subjects::classification_record(query, m)) {
         return record.classifications;
     }
-    if result.status == metadata_contract::EditionIdentityStatus::Matched {
+    if result.status == metadata_contract::IdentityStatus::Matched {
         if let Some(mut matched) = result.matched.clone().filter(|matched| matched.matched_publisher && matched.matched_book_year) {
-            matched.classifications.retain(|code| code.source == metadata_contract::ClassificationSource::ExactEdition);
+            matched.classifications.retain(|code| code.source == metadata_contract::EvidenceScope::ExactEdition);
             if let Some(record) = crate::serve::resolution::classification_only_fallback(query, matched) {
                 return record.classifications;
             }
@@ -70,7 +68,7 @@ pub fn classifications(query: &EditionIdentityQuery, resource_isbns: &[String], 
     if !codes.is_empty() {
         return codes;
     }
-    if result.status == metadata_contract::EditionIdentityStatus::Matched {
+    if result.status == metadata_contract::IdentityStatus::Matched {
         if let Some(record) = result.matched.clone().and_then(|m| crate::serve::resolution::classification_only_fallback(query, m)) {
             return record.classifications;
         }

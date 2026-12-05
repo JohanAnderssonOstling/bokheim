@@ -1,13 +1,13 @@
 use crate::http::{authenticated_request, decode_response, with_body};
 use crate::session::{AuthError, Session, validate_email, validate_identity};
-use account_contract::{AccountEntitlementsResponse, AccountSnapshotResponse, BookStorageUsage, MAX_ACCOUNT_STORAGE_BOOKS, MeResponse, OtherSessionsRevocationResponse, SessionRevocationResponse, SessionSummary};
+use account_contract::{
+    AccountEntitlementsResponse, AccountSnapshotResponse, BookStorageUsage, CloudStorageChange, DeleteLibraryResponse, LibraryCloudStorage, LibraryDefinition, LibraryId, LibraryStorage, MAX_ACCOUNT_STORAGE_BOOKS,
+    AccountIdentity, OtherSessionsRevocationResponse, SessionRevocation, SessionSummary,
+};
 use reqwest::Method;
-use sync_common::LibraryId;
-use sync_common::api::libraries::{CloudStorageChange, DeleteLibraryResponse, LibraryCloudStorage, LibraryNameRequest, LibrarySummary};
-use sync_common::storage::LibraryStorage;
 
-pub async fn current_account(session: &Session) -> Result<MeResponse, AuthError> {
-    let account: MeResponse = decode_response(authenticated_request(session, Method::GET, "api/auth/me")?).await?;
+pub async fn current_account(session: &Session) -> Result<AccountIdentity, AuthError> {
+    let account: AccountIdentity = decode_response(authenticated_request(session, Method::GET, "api/auth/me")?).await?;
     validate_identity(&account.user_id, "user id")?;
     validate_email(&account.email)?;
     if account.user_id != session.user_id() || account.email != session.email() {
@@ -43,7 +43,7 @@ pub async fn list_account_sessions(session: &Session) -> Result<Vec<SessionSumma
     decode_response(authenticated_request(session, Method::GET, "api/auth/sessions")?).await
 }
 
-pub async fn revoke_account_session(session: &Session, session_id: &str) -> Result<SessionRevocationResponse, AuthError> {
+pub async fn revoke_account_session(session: &Session, session_id: &str) -> Result<SessionRevocation, AuthError> {
     validate_identity(session_id, "session id")?;
     let endpoint = format!("api/auth/sessions/{}", urlencoding::encode(session_id));
     decode_response(authenticated_request(session, Method::DELETE, &endpoint)?).await
@@ -53,17 +53,17 @@ pub async fn revoke_other_account_sessions(session: &Session) -> Result<OtherSes
     decode_response(authenticated_request(session, Method::DELETE, "api/auth/sessions")?).await
 }
 
-pub async fn create_library(session: &Session, library_id: LibraryId, library_name: String) -> Result<LibrarySummary, AuthError> {
+pub async fn create_library(session: &Session, library_id: LibraryId, library_name: String) -> Result<LibraryDefinition, AuthError> {
     create_library_with_storage(session, library_id, library_name, Default::default()).await
 }
 
-pub async fn create_library_with_storage(session: &Session, library_id: LibraryId, library_name: String, storage: LibraryStorage) -> Result<LibrarySummary, AuthError> {
-    let request = LibraryNameRequest { library_id, library_name, storage };
+pub async fn create_library_with_storage(session: &Session, library_id: LibraryId, library_name: String, storage: LibraryStorage) -> Result<LibraryDefinition, AuthError> {
+    let request = LibraryDefinition { library_id, library_name, storage };
     decode_response(with_body(authenticated_request(session, Method::POST, "api/libraries")?, &request)?).await
 }
 
-pub async fn rename_library(session: &Session, library_id: LibraryId, library_name: String) -> Result<LibrarySummary, AuthError> {
-    let request = LibraryNameRequest { library_id, library_name, storage: Default::default() };
+pub async fn rename_library(session: &Session, library_id: LibraryId, library_name: String) -> Result<LibraryDefinition, AuthError> {
+    let request = LibraryDefinition { library_id, library_name, storage: Default::default() };
     decode_response(with_body(authenticated_request(session, Method::PUT, "api/libraries")?, &request)?).await
 }
 
@@ -83,13 +83,13 @@ pub async fn set_cloud_storage(session: &Session, id: LibraryId, change: CloudSt
 mod tests {
     use super::*;
     use crate::Url;
+    use account_contract::http as wire;
     use axum::Router;
     use axum::body::Bytes;
     use axum::extract::Path;
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::IntoResponse;
     use axum::routing::{delete, get, post};
-    use sync_common::http as wire;
 
     const TEST_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const LIBRARY_ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -102,11 +102,11 @@ mod tests {
     #[tokio::test]
     async fn account_book_storage_preserves_auth_and_server_prefix_and_rejects_duplicate_books() {
         use account_contract::BookStorageUsage;
+        use content_address::BookId;
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        use sync_common::BookId;
 
         let duplicate = Arc::new(AtomicBool::new(false));
         let mode = duplicate.clone();
@@ -136,10 +136,10 @@ mod tests {
     async fn write_library(method: Method, headers: HeaderMap, body: Bytes) -> Vec<u8> {
         check_auth(&headers);
         assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), wire::MEDIA_TYPE);
-        let request: LibraryNameRequest = wire::decode(&body, wire::MAX_DECODED_REQUEST_BYTES).unwrap();
+        let request: LibraryDefinition = wire::decode(&body, wire::MAX_DECODED_REQUEST_BYTES).unwrap();
         assert_eq!(request.library_id.to_string(), LIBRARY_ID);
         assert_eq!(request.library_name, if method == Method::POST { "Classics" } else { "Renamed" });
-        wire::encode(&LibrarySummary { library_id: request.library_id, library_name: request.library_name, storage: Default::default() }).unwrap()
+        wire::encode(&LibraryDefinition { library_id: request.library_id, library_name: request.library_name, storage: Default::default() }).unwrap()
     }
 
     #[tokio::test]
@@ -162,8 +162,8 @@ mod tests {
         let session = Session::try_new(origin, "user-1".into(), "reader@example.com".into(), TEST_TOKEN.into(), i64::MAX - 1, "r".repeat(43), i64::MAX).unwrap();
         let id = LIBRARY_ID.parse().unwrap();
 
-        assert_eq!(create_library(&session, id, "Classics".into()).await.unwrap(), LibrarySummary { library_id: id, library_name: "Classics".into(), storage: Default::default() });
-        assert_eq!(rename_library(&session, id, "Renamed".into()).await.unwrap(), LibrarySummary { library_id: id, library_name: "Renamed".into(), storage: Default::default() });
+        assert_eq!(create_library(&session, id, "Classics".into()).await.unwrap(), LibraryDefinition { library_id: id, library_name: "Classics".into(), storage: Default::default() });
+        assert_eq!(rename_library(&session, id, "Renamed".into()).await.unwrap(), LibraryDefinition { library_id: id, library_name: "Renamed".into(), storage: Default::default() });
         assert_eq!(delete_library(&session, &id).await.unwrap().library_id, id);
         assert!(delete_library(&session, &LibraryId::nil()).await.unwrap_err().is_unauthorized());
         server.abort();

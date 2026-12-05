@@ -1,36 +1,14 @@
 //! Borrowed field encoding: payload buffers copy directly into the final body.
-use super::{Contract, Field, Kind, Schema, WireError, invalid, limit_exceeded};
-use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
+use super::{invalid, limit_exceeded, Field, Kind, WireError};
+use prost::encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType};
 
 pub fn varint_len(tag: u32, value: u64) -> usize {
     key_len(tag) + encoded_len_varint(value)
-}
-pub fn bytes_len(tag: u32, value: &[u8]) -> usize {
-    delimited_len(tag, value.len())
 }
 /// Size of a length-delimited field without constructing its contents.
 pub fn delimited_len(tag: u32, length: usize) -> usize {
     key_len(tag) + encoded_len_varint(length as u64) + length
 }
-pub fn message_len<T: Contract>(tag: u32, value: &T) -> usize {
-    let length = value.body_len();
-    key_len(tag) + encoded_len_varint(length as u64) + length
-}
-pub fn write_varint(tag: u32, value: u64, output: &mut Vec<u8>) {
-    encode_key(tag, WireType::Varint, output);
-    encode_varint(value, output);
-}
-pub fn write_bytes(tag: u32, value: &[u8], output: &mut Vec<u8>) {
-    encode_key(tag, WireType::LengthDelimited, output);
-    encode_varint(value.len() as u64, output);
-    output.extend_from_slice(value);
-}
-pub fn write_message<T: Contract>(tag: u32, value: &T, output: &mut Vec<u8>) {
-    encode_key(tag, WireType::LengthDelimited, output);
-    encode_varint(value.body_len() as u64, output);
-    value.encode_body(output);
-}
-
 /// One borrowed traversal supports bounded sizing and writing without DTOs.
 pub struct Encoder<'a> {
     output: Option<&'a mut Vec<u8>>,
@@ -51,10 +29,6 @@ impl<'a> Encoder<'a> {
     pub fn new(output: &'a mut Vec<u8>) -> Self {
         Self { output: Some(output), ..Self::default() }
     }
-    /// Check the same schema and structural budgets as the borrowed wire scanner.
-    pub fn bounded<S: Schema>(byte_limit: usize) -> Result<Self, WireError> {
-        Self::with_limits(S::fields(), S::MAX_DEPTH, S::MAX_FIELDS, byte_limit)
-    }
     pub fn with_limits(schema: &'static [Field], depth: usize, remaining_fields: usize, byte_limit: usize) -> Result<Self, WireError> {
         if depth == 0 || schema.len() > 32 {
             return Err(limit_exceeded("protobuf nesting limit exceeded"));
@@ -63,9 +37,6 @@ impl<'a> Encoder<'a> {
     }
     pub fn len(&self) -> usize {
         self.length
-    }
-    pub fn is_empty(&self) -> bool {
-        self.length == 0
     }
 
     fn field(&mut self, tag: u32) -> Result<Option<&'static Kind>, WireError> {
@@ -104,7 +75,9 @@ impl<'a> Encoder<'a> {
     pub fn bytes(&mut self, tag: u32, value: &[u8]) -> Result<(), WireError> {
         self.byte_field(tag, value.len())?;
         if let Some(output) = &mut self.output {
-            write_bytes(tag, value, output);
+            encode_key(tag, WireType::LengthDelimited, output);
+            encode_varint(value.len() as u64, output);
+            output.extend_from_slice(value);
         }
         Ok(())
     }
@@ -136,7 +109,8 @@ impl<'a> Encoder<'a> {
         }
         self.add(varint_len(tag, value))?;
         if let Some(output) = &mut self.output {
-            write_varint(tag, value, output);
+            encode_key(tag, WireType::Varint, output);
+            encode_varint(value, output);
         }
         Ok(())
     }
@@ -171,37 +145,6 @@ impl<'a> Encoder<'a> {
             encode_key(tag, WireType::LengthDelimited, output);
             encode_varint(counter.length as u64, output);
             encode(&mut Encoder::new(output))?;
-        }
-        Ok(())
-    }
-    /// Format into the output without a temporary string; stop counting at the limit.
-    pub fn display(&mut self, tag: u32, value: impl std::fmt::Display) -> Result<(), WireError> {
-        use std::fmt::Write;
-        struct Text<'a> {
-            output: Option<&'a mut Vec<u8>>,
-            length: usize,
-            limit: usize,
-        }
-        impl std::fmt::Write for Text<'_> {
-            fn write_str(&mut self, value: &str) -> std::fmt::Result {
-                self.length = self.length.checked_add(value.len()).filter(|length| *length <= self.limit).ok_or(std::fmt::Error)?;
-                if let Some(output) = &mut self.output {
-                    output.extend_from_slice(value.as_bytes());
-                }
-                Ok(())
-            }
-        }
-        let limit = match self.schema.and_then(|fields| fields.iter().find(|field| field.tag == tag)) {
-            Some(Field { kind: Kind::Bytes(maximum), .. }) => (*maximum).min(self.byte_limit - self.length),
-            _ => self.byte_limit - self.length,
-        };
-        let mut counter = Text { output: None, length: 0, limit };
-        write!(&mut counter, "{value}").map_err(|_| limit_exceeded(format_args!("protobuf field {tag} formatted byte-size limit exceeded: maximum {limit}")))?;
-        self.byte_field(tag, counter.length)?;
-        if let Some(output) = &mut self.output {
-            encode_key(tag, WireType::LengthDelimited, output);
-            encode_varint(counter.length as u64, output);
-            write!(&mut Text { output: Some(output), length: 0, limit }, "{value}").map_err(invalid)?;
         }
         Ok(())
     }

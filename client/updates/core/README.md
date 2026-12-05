@@ -91,7 +91,7 @@ Native adapters use `browser-ui::bind_update_worker` for deferred host ownership
 background work, action dispatch, and UI events. Native startup configuration
 and host ownership are shared in `apps/desktop-gpui/src/update_binding.rs`;
 Android supplies its installer and permission actions. All native hosts are
-policies over `linux_update_host::NativeHost<P>`, sharing the complete coordinator
+policies over `native_update_host::NativeHost<P>`, sharing the complete coordinator
 lifecycle, migration preparation, validation, and recovery. Durable file
 operations live in `shared/update-files`, and verified atomic download staging
 lives in `shared/update-protocol`.

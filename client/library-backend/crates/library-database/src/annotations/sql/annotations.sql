@@ -17,28 +17,30 @@ SELECT annotation.body FROM annotation WHERE annotation.id=:id;
 -- name: upsert_annotation!
 -- param: id: &str
 -- param: content_hash: &BookId
+-- param: is_bookmark: bool
 -- param: toc_ordinal: Option<i64>
 -- param: progress: Option<f32>
 -- param: body: &[u8]
 -- param: modified_at: i64
 -- param: deleted_at: Option<i64>
 INSERT INTO annotation(
-    id,book_row_id,toc_ordinal,progress,body,
+    id,book_row_id,is_bookmark,toc_ordinal,progress,body,
     modified_at,deleted_at
 )
 VALUES(
-    :id,(SELECT row_id FROM book WHERE content_hash=:content_hash),:toc_ordinal,:progress,:body,
+    :id,(SELECT row_id FROM book WHERE content_hash=:content_hash),:is_bookmark,:toc_ordinal,:progress,:body,
     :modified_at,:deleted_at
 )
 ON CONFLICT(id) DO UPDATE SET
     book_row_id=excluded.book_row_id,
+    is_bookmark=excluded.is_bookmark,
     toc_ordinal=excluded.toc_ordinal,
     progress=excluded.progress,
     body=excluded.body,
     modified_at=excluded.modified_at,
     deleted_at=excluded.deleted_at
-WHERE (annotation.book_row_id,annotation.toc_ordinal,annotation.progress,annotation.body,annotation.modified_at,annotation.deleted_at)
-   IS NOT (excluded.book_row_id,excluded.toc_ordinal,excluded.progress,excluded.body,excluded.modified_at,excluded.deleted_at);
+WHERE (annotation.book_row_id,annotation.is_bookmark,annotation.toc_ordinal,annotation.progress,annotation.body,annotation.modified_at,annotation.deleted_at)
+   IS NOT (excluded.book_row_id,excluded.is_bookmark,excluded.toc_ordinal,excluded.progress,excluded.body,excluded.modified_at,excluded.deleted_at);
 
 
 -- name: annotation_book_exists ->

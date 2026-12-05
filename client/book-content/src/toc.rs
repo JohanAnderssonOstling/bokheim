@@ -42,7 +42,7 @@ pub(crate) fn html_entries(root: ElementRef<'_>, resolve: impl Fn(ElementRef<'_>
                     return None;
                 }
                 let level = element.ancestors().take_while(|node| node.id() != root.id()).filter_map(ElementRef::wrap).filter(|element| matches!(element.value().name(), "ol" | "ul")).count();
-                Some((level, BookTocEntry { title, target: link, children: Vec::new() }))
+                Some((level, BookTocEntry { title, target: link.into(), children: Vec::new() }))
             })
             .take(8192),
     )

@@ -1,7 +1,8 @@
+use crate::AudiobookBook;
 use crate::PlaybackError;
-use crate::{AudiobookBook, PlaybackPosition};
+use audio_playback::PlaybackBackend;
 #[cfg(target_arch = "wasm32")]
-use library_backend::library::BrowserAudiobook;
+use library_backend::library::{BrowserAudiobook, PlaybackLocation};
 use std::time::Duration;
 use wasm_bindgen::{closure::Closure, prelude::*};
 
@@ -9,11 +10,9 @@ use wasm_bindgen::{closure::Closure, prelude::*};
 extern "C" {
     type BrowserAudio;
     #[wasm_bindgen(constructor, catch)]
-    fn new(url: &str, artwork: &[u8], metadata: &JsValue, initial: f64, save: &js_sys::Function, direct: &JsValue, renew: &JsValue) -> Result<BrowserAudio, JsValue>;
+    fn new(url: &str, artwork: &[u8], metadata: &JsValue, initial: f64, save: &js_sys::Function, changed: &js_sys::Function, direct: &JsValue, renew: &JsValue) -> Result<BrowserAudio, JsValue>;
     #[wasm_bindgen(method)]
     fn play(this: &BrowserAudio);
-    #[wasm_bindgen(method)]
-    fn toggle(this: &BrowserAudio);
     #[wasm_bindgen(method)]
     fn pause(this: &BrowserAudio);
     #[wasm_bindgen(method)]
@@ -32,6 +31,8 @@ extern "C" {
     fn buffering(this: &BrowserAudio) -> bool;
     #[wasm_bindgen(method)]
     fn playing(this: &BrowserAudio) -> bool;
+    #[wasm_bindgen(method, js_name = playbackRequested)]
+    fn playback_requested(this: &BrowserAudio) -> bool;
     #[wasm_bindgen(method)]
     fn rate(this: &BrowserAudio) -> f64;
     #[wasm_bindgen(method, js_name = takeError)]
@@ -42,38 +43,50 @@ extern "C" {
     fn dispose(this: &BrowserAudio);
 }
 
-pub(crate) struct AudioEngine {
+pub struct AudioEngine {
     browser: BrowserAudio,
+    events: async_channel::Receiver<()>,
     // Keep the callback valid until dispose has detached browser event handlers.
     _save: Closure<dyn FnMut(f64, f64)>,
+    _changed: Closure<dyn FnMut()>,
     _source: BrowserAudiobook,
 }
 
 impl AudioEngine {
-    pub fn open(source: BrowserAudiobook, book: &AudiobookBook, initial: Duration, updates: async_channel::Sender<PlaybackPosition>) -> Result<Self, PlaybackError> {
+    pub(crate) fn open(source: BrowserAudiobook, book: &AudiobookBook, initial: Duration, save_position: impl Fn(Duration, f32) + 'static) -> Result<Self, PlaybackError> {
+        let (url, local_tracks): (&str, &[String]) = match &source.source.location {
+            PlaybackLocation::LocalUrl(url) => (url, &[]),
+            PlaybackLocation::LocalTracks(tracks) => ("", tracks),
+            PlaybackLocation::Direct(direct) => (&direct.url, &[]),
+        };
         let metadata = js_sys::JSON::parse(
-            &serde_json::json!({"title": book.title, "artist": book.author.clone().unwrap_or_default(), "tracks": source.metadata.tracks, "localTrackUrls": source.local_tracks, "bookDuration": book.duration.as_secs_f64()}).to_string(),
+            &serde_json::json!({"title": book.title, "artist": book.author.clone().unwrap_or_default(), "tracks": source.source.metadata.tracks, "localTrackUrls": local_tracks, "bookDuration": book.duration.as_secs_f64()}).to_string(),
         )
         .map_err(PlaybackError::from)?;
         let save = Closure::own_aborting(move |position: f64, progress: f64| {
-            if let Some(position) = crate::browser_position_update(position, progress) {
-                let _ = updates.try_send(position);
+            if let Some((position, progress)) = crate::browser_position_update(position, progress) {
+                save_position(position, progress);
             }
         });
-        let browser =
-            BrowserAudio::new(&source.url, book.cover.as_ref().map(|cover| cover.bytes()).unwrap_or_default(), &metadata, initial.min(book.duration).as_secs_f64(), save.as_ref().unchecked_ref(), &source.direct_config()?, &source.renewal())
-                .map_err(PlaybackError::from)?;
-        Ok(Self { browser, _save: save, _source: source })
+        let (updates, events) = async_channel::bounded(1);
+        let changed = Closure::own_aborting(move || {
+            let _ = updates.try_send(());
+        });
+        let browser = BrowserAudio::new(
+            url,
+            book.cover.as_ref().map(|cover| cover.bytes()).unwrap_or_default(),
+            &metadata,
+            initial.min(book.duration).as_secs_f64(),
+            save.as_ref().unchecked_ref(),
+            changed.as_ref().unchecked_ref(),
+            &source.direct_config()?,
+            &source.renewal(),
+        )
+        .map_err(PlaybackError::from)?;
+        Ok(Self { browser, events, _save: save, _changed: changed, _source: source })
     }
-    pub fn play(&self) {
-        self.browser.play();
-    }
-    pub fn pause(&self) {
-        self.browser.pause();
-    }
-    pub fn toggle(&self) -> Result<(), PlaybackError> {
-        self.browser.toggle();
-        Ok(())
+    pub fn events(&self) -> async_channel::Receiver<()> {
+        self.events.clone()
     }
     pub fn seek_to(&self, position: Duration) -> Result<(), PlaybackError> {
         self.browser.seek(position.as_secs_f64());
@@ -83,11 +96,11 @@ impl AudioEngine {
         self.browser.set_rate(tempo as f64);
         Ok(())
     }
-    pub fn set_volume(&self, volume: f32) {
-        self.browser.set_volume(volume);
-    }
     pub fn position(&self) -> Duration {
         Duration::from_secs_f64(self.browser.position().max(0.0))
+    }
+    pub fn playback_requested(&self) -> bool {
+        self.browser.playback_requested()
     }
     pub fn is_playing(&self) -> bool {
         self.browser.playing()
@@ -111,12 +124,26 @@ impl AudioEngine {
     pub fn has_failed(&self) -> bool {
         self.browser.failed()
     }
-    pub fn stop(&self) {
-        self.browser.dispose();
-    }
 }
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        self.browser.dispose();
+    }
+}
+
+impl PlaybackBackend for AudioEngine {
+    fn set_playing(&self, playing: bool) -> Result<(), PlaybackError> {
+        if playing {
+            self.browser.play();
+        } else {
+            self.browser.pause();
+        }
+        Ok(())
+    }
+    fn set_gain(&self, volume: f32) {
+        self.browser.set_volume(volume);
+    }
+    fn stop(&self) {
         self.browser.dispose();
     }
 }

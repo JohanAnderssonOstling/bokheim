@@ -43,13 +43,12 @@ fn main() {
     let (backend, startup) = AppClient::start_native(launch).expect("backend worker");
     gpui_platform::application().with_assets(ui_components::Assets).run(move |cx: &mut App| {
         gpui_component::init(cx);
-        ui_components::init_page_scrolling(cx);
         ui_components::register_fonts(cx).unwrap();
         if let Some(bytes) = test_font {
             cx.text_system().add_fonts(vec![Cow::Owned(bytes)]).expect("register isolated test font");
         }
         ui_components::apply_appearance(&app_preferences::BrowsingPreferences::default(), cx);
-        dictionary_settings::configure(Rc::new(dictionary::LocalClient::new(startup.dictionary_storage_root, backend.management.executor().clone())), cx);
+        dictionary_settings::configure(Rc::new(dictionary::LocalClient::new(startup.dictionary_storage_root)), cx);
         reader_ui::bind_keys(cx);
         reader_ui::configure(preferences, Rc::new(move |preferences, _, _| fs::write(&settings_path, serde_json::to_vec_pretty(&preferences).unwrap()).unwrap()), cx);
         let bounds = gpui::Bounds::centered(None, size(px(1200.0), px(850.0)), cx);
@@ -66,12 +65,26 @@ fn main() {
         cx.spawn(async move |cx| {
             let library = Rc::new(backend.management.library_for_import(None).await.expect("isolated library"));
             let name = book.file_name().unwrap().to_string_lossy().into_owned();
-            let content = library.import_downloaded_book(ROOT_DIR_ID, name.clone(), fs::read(book).unwrap()).await.expect("import test book");
+            let content = library.import_stored_book(ROOT_DIR_ID, name.clone(), book).await.expect("import test book");
             let locator = BookLocator::new(*library.id(), content);
+            let preparation = window.update(cx, |_, window, cx| reader_ui::ReaderPreparation::new(window, cx)).unwrap();
+            let (locator, prepared) = preparation.load(locator, name.clone(), &library, target.map(Into::into), cx).await.unwrap();
+            let reader_ui::PreparedBook::Document(prepared) = prepared else { panic!("expected a document") };
             window
                 .update(cx, |root, window, cx| {
                     let harness = root.view().clone().downcast::<Harness>().ok().unwrap();
-                    let reader = cx.new(|cx| ReaderView::new(locator, name, target, library, window, cx));
+                    let reader = prepared
+                        .create(
+                            locator,
+                            name,
+                            library,
+                            Rc::new(|window, _| window.remove_window()),
+                            #[cfg(feature = "kobo")]
+                            None,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
                     harness.update(cx, |harness, cx| {
                         harness.reader = Some(reader);
                         cx.notify();

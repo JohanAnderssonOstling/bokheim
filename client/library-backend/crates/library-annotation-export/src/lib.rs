@@ -1,12 +1,11 @@
 //! Local annotation export planning and portable document writers.
 //! Files stay local; external annotations are preserved without importing them.
-use library_model::*;
+use library_model::{LibraryId, *};
 use std::{
     collections::HashSet,
     io,
     path::{Path, PathBuf},
 };
-use sync_common::LibraryId;
 
 mod failure;
 mod foliate;
@@ -65,18 +64,11 @@ pub fn plan(library_id: LibraryId, books: &[AnnotationExportBook], options: &Ann
                 if !seen.insert((book.book_id, placement.directory_id, format as u8)) {
                     continue;
                 }
-                if (format == AnnotationExportFormat::Pdf && book.format != book_model::BookFormat::Pdf) || (matches!(format, AnnotationExportFormat::Foliate | AnnotationExportFormat::Readest) && book.format != book_model::BookFormat::Epub)
-                {
+                if !format.supports_book(book.format) {
                     continue;
-                }
-                let explicit = options.overrides.iter().find(|item| item.book_id == book.book_id && item.directory_id == placement.directory_id && item.format == format);
-                if format == AnnotationExportFormat::Pdf && explicit.is_some() {
-                    return Err(io::Error::other("PDF annotations must be written into their existing library file"));
                 }
                 let path = if format == AnnotationExportFormat::Pdf {
                     PathBuf::from(&placement.relative_path)
-                } else if let Some(explicit) = explicit {
-                    explicit.path.clone()
                 } else {
                     let extension = match format {
                         AnnotationExportFormat::Markdown => "md",

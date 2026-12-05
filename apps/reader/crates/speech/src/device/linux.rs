@@ -1,11 +1,12 @@
 //! Optional local eSpeak installation. Dynamic loading preserves the Linux ABI baseline.
-use crate::SpeechError;
 use super::{Audio, DeviceVoice};
+use crate::SpeechError;
 use libloading::Library;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[repr(C)]
 struct Voice {
@@ -131,7 +132,7 @@ unsafe extern "C" fn collect<C: Fn() -> bool>(audio: *mut i16, count: c_int, _: 
     })
 }
 
-pub(super) fn synthesize<C: Fn() -> bool>(id: &str, text: &str, rate: f32, cancelled: C, mut emit: impl FnMut(Audio) -> bool) -> Result<(), SpeechError> {
+pub(super) fn synthesize<C: Fn() -> bool>(id: &str, text: &str, rate: f32, cancelled: C) -> Result<Audio, SpeechError> {
     with_engine(|engine| {
         let voice = engine.voices().into_iter().find(|voice| voice.id == id).ok_or("The selected local voice is no longer installed. Choose another local voice.")?;
         let name = CString::new(voice.name).map_err(|_| "Invalid installed voice name.")?;
@@ -160,6 +161,6 @@ pub(super) fn synthesize<C: Fn() -> bool>(id: &str, text: &str, rate: f32, cance
                 return Err("The local voice could not generate this reading sample.".into());
             }
         }
-        if emit(Audio { samples: request.samples, sample_rate: engine.rate, last: true }) { Ok(()) } else { Err("Cancelled".into()) }
+        Ok(Audio { samples: Arc::new(request.samples), rate: NonZeroU32::new(engine.rate).expect("engine sample rate was validated"), last: true })
     })
 }

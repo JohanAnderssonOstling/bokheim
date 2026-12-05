@@ -1,52 +1,49 @@
 //! Reading positions, chapter status, and finished-book state.
 
+use crate::client::persistence::ReadingPositionUpdate;
+use crate::executor::BackendFuture;
 use crate::library::LibraryHandle;
-use crate::{BackendError, BookId};
+use crate::BookId;
+use library_database::DatabaseError;
 use library_model::LibraryUpdate;
+use book_model::BookLocation;
 
 impl LibraryHandle {
-    pub async fn reading_position(&self, book_id: BookId) -> Result<Option<String>, BackendError> {
-        let database = self.database();
-        Ok(database.reading_position(&book_id).await?)
+    pub fn reading_position(&self, book_id: BookId) -> impl BackendFuture<Result<Option<BookLocation>, DatabaseError>> + use<> {
+        self.database().local(move |database| database.reading_position(&book_id))
     }
 
-    pub async fn pdf_reading_position(&self, book_id: BookId) -> Result<Option<(u32, f32)>, BackendError> {
-        let database = self.database();
-        Ok(database.pdf_reading_position(&book_id).await?)
+    /// Reset completion for every chapter, retaining the reading position.
+    pub fn reset_read_status(&self, book_id: BookId) -> impl BackendFuture<Result<book_model::ChapterReadStatus, DatabaseError>> + use<> {
+        let requests = self.owner.resources.requests.clone();
+        self.database()
+            .local(move |database| {
+                if database.reset_read_status(&book_id)? {
+                    requests.request_publication();
+                }
+                database.chapter_read_status(&book_id)
+            })
     }
 
-    pub async fn reset_chapter_read_status(&self, book_id: BookId) -> Result<book_model::ChapterReadStatus, BackendError> {
-        self.reset_chapter_read_status_inner(book_id, None).await
-    }
-
-    pub async fn reset_chapter_read_status_at(&self, book_id: BookId, target: String) -> Result<book_model::ChapterReadStatus, BackendError> {
-        self.reset_chapter_read_status_inner(book_id, Some(target)).await
-    }
-
-    async fn reset_chapter_read_status_inner(&self, book_id: BookId, target: Option<String>) -> Result<book_model::ChapterReadStatus, BackendError> {
-        let session = &self.owner.resources;
-        let database = self.database();
-        if database.reset_chapter_read_status_at(&book_id, target.as_deref()).await? {
-            session.event_state.lock().expect("library events").reading_position_changed(book_id, &session.events);
+    pub fn update_reading_position(&self, book_id: BookId, update: ReadingPositionUpdate) -> impl BackendFuture<Result<(), DatabaseError>> + use<> {
+        let requests = self.owner.resources.requests.clone();
+        let database = self.database().clone();
+        async move {
+            database.run(move |database| {
+                if database.update_reading_position(&book_id, &update.position, Some(update.percent), update.entry.as_ref())? {
+                    requests.request_publication();
+                }
+                Ok(())
+            }).await
         }
-        Ok(database.chapter_read_status(&book_id).await?)
     }
 
-    pub async fn update_reading_position(&self, book_id: BookId, position: String, progress: Option<f32>, entry: Option<String>) -> Result<(), BackendError> {
+    pub async fn set_book_read(&self, book_id: BookId, read: bool) -> Result<(), DatabaseError> {
         let session = &self.owner.resources;
         let database = self.database();
-        if database.update_reading_position(&book_id, &position, progress, entry.as_deref()).await? {
-            session.event_state.lock().expect("library events").reading_position_changed(book_id, &session.events);
-        }
-        Ok(())
-    }
-
-    pub async fn set_book_read(&self, book_id: BookId, read: bool) -> Result<(), BackendError> {
-        let session = &self.owner.resources;
-        let database = self.database();
-        if database.set_book_read(&book_id, read).await? {
-            session.event_state.lock().expect("library events").reading_position_changed(book_id, &session.events);
-            session.events.updates.publish(LibraryUpdate::Contents);
+        if database.local(move |database| database.set_book_read(&book_id, read)).await? {
+            session.requests.request_publication();
+            session.events.publish(LibraryUpdate::Contents);
         }
         Ok(())
     }

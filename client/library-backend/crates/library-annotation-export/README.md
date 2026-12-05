@@ -22,16 +22,15 @@ portable library folder name. The resulting destination is independently editabl
 ## Calling the workflow
 
 1. Build `AnnotationExportOptions` with a final destination, selected formats,
-   and a conflict policy (`KeepBoth`, `Replace`, or `Skip`). The safe default
-   policy is `KeepBoth`.
+   and whether to update installed readers or write portable reader JSON.
 2. Call `library.export_annotations(options)`. The result contains each actual
-   output path, success, skip, or failure. One bad book does not prevent the other
+   output path and success or failure. One bad book does not prevent the other
    destinations from completing. Closing the dialog leaves an accepted export
    running to completion.
 
 For callers that already have a snapshot, the portable `plan` function exposes
-filenames. Non-PDF destinations can be changed with `options.overrides`; PDF
-outputs always refer to existing local placements.
+filenames derived from book titles and library folders. PDF outputs always refer
+to existing local placements.
 
 Execution takes a fresh, consistent database snapshot. Changes to annotations
 made after that snapshot appear in a later export. Database transactions never
@@ -116,8 +115,9 @@ includes annotations already written locally. This is the existing canonical
 identity policy; no separate annotation-export upload is created.
 
 PDFs run before Markdown when both are selected, so frontmatter records the
-resulting local PDF hash. Failures leave incomplete temporary files unpublished. Existing output files are only replaced when the caller
-explicitly selects `Replace`.
+resulting local PDF hash. Failures leave incomplete temporary files unpublished.
+Exports replace existing output files; destination checks reject symlinks and
+non-regular files.
 
 ## Preserving external annotations
 

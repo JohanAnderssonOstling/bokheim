@@ -33,8 +33,8 @@ fn ambiguity_returns_choices_without_picking_an_article() {
             .unwrap();
     assert_eq!(choices.len(), 2);
     assert_eq!(choices[0].title, "Mercury (planet)");
-    assert_eq!(choices[0].description, "Planet");
-    assert_eq!(choices[1].description, "");
+    assert_eq!(choices[0].extract, "Planet");
+    assert_eq!(choices[1].extract, "");
     assert!(parse_choices(br#"{"pages":[]}"#, &LanguageTag::parse("en").unwrap(), "Mercury").is_none());
 }
 

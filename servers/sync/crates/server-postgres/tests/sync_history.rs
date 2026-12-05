@@ -1,6 +1,6 @@
+use account_contract::LibraryDefinition;
 use server_postgres::{PostgresDatabase, PostgresSyncRepository, SyncError, migrate, rotate_sync_generation, verify_schema};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use sync_common::api::libraries::LibraryNameRequest;
 use sync_common::{ConflictRank, LibraryId, LibraryRevision, MAX_PUSH_MUTATIONS, OpaquePublication, OpaqueStateEntry, ReplicaId, ReplicaSeq, StateAddress, SyncCursor, SyncExchangeRequest, SyncGeneration, VersionKey, Versioned};
 
 /// Every test owns a schema; never alter the caller's existing tables.
@@ -36,7 +36,7 @@ fn publication(replica: ReplicaId, sequence: u64, key: String) -> OpaquePublicat
         publisher_seq: sequence,
         state: Versioned {
             version: VersionKey::new(1, ConflictRank::Update, replica, sequence),
-            value: OpaqueStateEntry { address: StateAddress { kind: "directory_name".into(), entity_key: key.into(), entity_subkey: String::new() }, book: None, bytes: sync_common::transport::encode("Restored history").unwrap() },
+            value: OpaqueStateEntry { address: StateAddress { kind: "directory_name".into(), entity_key: key.into(), entity_subkey: String::new() }, book: None, bytes: b"Restored history".to_vec() },
         },
     }
 }
@@ -50,7 +50,7 @@ async fn restored_history_rejects_old_cursors_even_after_passing_their_revision(
     sqlx::query("INSERT INTO users(id) VALUES($1)").bind(user).execute(database.pool()).await.unwrap();
     let library = LibraryId::new_v4();
     let replica = ReplicaId::new_v4();
-    repository.create_library(user, &LibraryNameRequest { library_id: library, library_name: "History".into(), storage: Default::default() }).await.unwrap();
+    repository.create_library(user, &LibraryDefinition { library_id: library, library_name: "History".into(), storage: Default::default() }).await.unwrap();
     let empty = repository.exchange(user, &SyncExchangeRequest { library_id: library, replica_id: replica, mutations: Vec::new(), cursor: SyncCursor::default() }).await.unwrap();
     assert!(empty.pull.next_cursor.generation.is_some(), "even an empty library binds its checkpoint to the history");
     assert!(empty.pull.next_cursor.lifecycle_revision.is_none());

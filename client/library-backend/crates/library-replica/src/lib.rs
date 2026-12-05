@@ -3,31 +3,22 @@
 //! The sync service depends only on `sync-common` and never links this crate.
 
 pub use book_model::BookDetails;
-use book_model::{Annotation, BookRecord, BookTocDocument};
-use pdf_view_common::PdfReaderMetadata;
-use std::sync::OnceLock;
-pub mod filenames;
-mod folder_management;
-mod folder_names;
-pub mod storage;
-pub use folder_names::project_folder_name;
+use book_model::{Annotation, BookRecord, BookTocDocument, PdfReaderMetadata};
 mod enrichment;
 mod library_state;
+pub mod storage;
 pub use enrichment::EnrichmentResult;
 
-pub use folder_management::{file_name_candidates, folder_name_candidates, numbered_file_name, numbered_folder_name, unique_file_name, unique_folder_name};
-pub use library_state::{BookFacts, BookLifecycleState, DirectoryLifecycleState, ReadingPositionState, portable_name_key};
+pub use library_state::{BookFacts, BookLifecycleState, DirectoryLifecycleState, ReadingPositionState};
 
 use serde::{Deserialize, Serialize};
-use serde_variant::to_variant_name;
 
-use content_address::ContentHash;
-use sync_common::BookId;
+use content_address::{BookId, ContentHash};
+use library_model::{DirId, FileName};
 pub use sync_common::VersionKey;
-use sync_common::{ConflictRank, DirId, FileName, OpaqueStateEntry, Publication, ReplicaId, ReplicaSeq, StateAddress, StatePayload, UnixMillis, Versioned};
+use sync_common::{ConflictRank, OpaqueStateEntry, Publication, ReplicaId, ReplicaSeq, StateAddress, StatePayload, UnixMillis, Versioned};
 
 mod directory_projection;
-pub(crate) mod serde_enum;
 pub use directory_projection::{DirectoryIntent, DirectoryProjection, project_directories};
 
 /// File facts and the latest optional enrichment for one book.
@@ -35,7 +26,6 @@ pub use directory_projection::{DirectoryIntent, DirectoryProjection, project_dir
 pub struct BookAddition {
     pub facts: BookFacts,
     /// File metadata while drafting; the finalized record after enrichment.
-    #[serde(with = "book_model::record_transport")]
     pub record: BookRecord,
     pub navigation: Option<BookTocDocument>,
     pub pdf: Option<PdfReaderMetadata>,
@@ -78,19 +68,16 @@ pub enum LibraryStateEntry {
         value: DirectoryLifecycleState,
     },
     BookLifecycle {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         value: BookLifecycleState,
     },
     Placement {
         dir_id: DirId,
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         present: bool,
         origin_folder_id: Option<String>,
     },
     ReadingPosition {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         value: ReadingPositionState,
     },
@@ -98,21 +85,17 @@ pub enum LibraryStateEntry {
         value: Annotation,
     },
     BookAdd {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         value: BookAddition,
     },
     ChapterReadStatus {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         value: book_model::ChapterReadStatus,
     },
     /// Byte revision fixed by the first successful upload.
     BookContent {
-        #[serde(rename = "content_hash")]
         book_id: BookId,
         checksum: ContentHash,
-        #[serde(default)]
         size_bytes: Option<u64>,
         pdf: Option<PdfReaderMetadata>,
     },
@@ -122,42 +105,6 @@ pub enum LibraryStateEntry {
 pub type StatePublication = Publication<LibraryStateEntry>;
 
 impl LibraryStateEntry {
-    /// Rekey a stored entry and the reader documents bound to its book.
-    /// Publication versions and annotation identities remain unchanged.
-    pub fn remap_books(&mut self, map: impl Fn(BookId) -> BookId) {
-        match self {
-            Self::DirectoryName { .. } | Self::DirectoryParent { .. } | Self::DirectoryLifecycle { .. } => {}
-            Self::Annotation { value } => value.book_id = map(value.book_id),
-            Self::BookAdd { book_id, value } => {
-                *book_id = map(*book_id);
-                if let Some(pdf) = &mut value.pdf {
-                    if let Ok(id) = pdf.book_id.parse() {
-                        pdf.book_id = map(id).to_hex();
-                    }
-                }
-                if let Some(tracks) = value.navigation.as_mut().and_then(|navigation| navigation.tracks.as_mut()) {
-                    for track in tracks {
-                        track.archive_hash = track.archive_hash.map(&map);
-                    }
-                }
-            }
-            Self::BookContent { book_id, pdf, .. } => {
-                *book_id = map(*book_id);
-                if let Some(pdf) = pdf {
-                    if let Ok(id) = pdf.book_id.parse() {
-                        pdf.book_id = map(id).to_hex();
-                    }
-                }
-            }
-            Self::BookLifecycle { book_id, .. } | Self::Placement { book_id, .. } | Self::ReadingPosition { book_id, .. } | Self::ChapterReadStatus { book_id, .. } => *book_id = map(*book_id),
-        }
-    }
-
-    /// The wire kind is the variant name provided by this type's Serde schema.
-    pub fn kind(&self) -> &'static str {
-        to_variant_name(self).expect("state entries must serialize as enum variants")
-    }
-
     /// Identity is projected from the entry, never kept in a parallel enum.
     pub fn address(&self) -> StateAddress {
         let (entity_key, entity_subkey) = match self {
@@ -170,7 +117,7 @@ impl LibraryStateEntry {
     }
 
     /// The book this value belongs to. The service purges and accounts by it.
-    pub fn book(&self) -> Option<sync_common::BookId> {
+    pub fn book(&self) -> Option<content_address::BookId> {
         match self {
             Self::DirectoryName { .. } | Self::DirectoryParent { .. } | Self::DirectoryLifecycle { .. } => None,
             Self::Annotation { value, .. } => Some(value.book_id),
@@ -186,10 +133,6 @@ impl LibraryStateEntry {
         Publication { publisher_seq: sequence, state: Versioned { value: self, version } }
     }
 
-    pub fn decode(state: &Versioned<OpaqueStateEntry>) -> Result<Option<Self>, sync_common::transport::WireError> {
-        Ok(sync_common::state_encoding::decode_known::<Self>(state)?.map(|state| state.value))
-    }
-
     pub fn validate(&self) -> Result<(), sync_common::transport::WireError> {
         use sync_common::transport::WireError;
         let invalid = |message: &str| WireError::Decode(message.to_owned());
@@ -198,23 +141,13 @@ impl LibraryStateEntry {
                 if size_bytes.is_some_and(|size| size == 0 || size > i64::MAX as u64) {
                     return Err(invalid("invalid canonical book length"));
                 }
-                if pdf.as_ref().is_some_and(|pdf| !pdf.valid_for(&book_id.to_hex())) {
+                if pdf.as_ref().is_some_and(|pdf| !pdf.valid_for(&book_id)) {
                     return Err(invalid("invalid canonical PDF reader metadata"));
                 }
             }
 
-            Self::ReadingPosition { value, .. } => {
-                book_model::ReadProgress::new(value.progress).map_err(|error| invalid(&error.to_string()))?;
-                if let book_model::ReadingPosition::PdfAtPoint { full_page_position, .. } = value.location {
-                    if !full_page_position.is_finite() || full_page_position < 0.0 {
-                        return Err(invalid("invalid PDF full-page position"));
-                    }
-                }
-                if let book_model::ReadingPosition::Cbz { full_page_position, .. } = value.location {
-                    if !full_page_position.is_finite() || !(0.0..=1.0).contains(&full_page_position) {
-                        return Err(invalid("invalid comic page position"));
-                    }
-                }
+            Self::ReadingPosition { value: ReadingPositionState { location, .. }, .. } => {
+                location.validate().map_err(|error| invalid(&error.to_string()))?;
             }
             Self::Annotation { value, .. } => {
                 value.validate().map_err(|error| invalid(&error.to_string()))?;
@@ -226,11 +159,11 @@ impl LibraryStateEntry {
                 if value.facts.added_at > i64::MAX as u64 {
                     return Err(invalid("book addition timestamp exceeds storage range"));
                 }
-                if value.pdf.as_ref().is_some_and(|pdf| !pdf.valid_for(&book_id.to_hex())) {
+                if value.pdf.as_ref().is_some_and(|pdf| !pdf.valid_for(&book_id)) {
                     return Err(invalid("invalid PDF reader metadata"));
                 }
                 if let Some(navigation) = &value.navigation {
-                    validate_navigation(navigation)?;
+                    validate_navigation(navigation, book_id)?;
                 }
             }
             _ => {}
@@ -254,24 +187,11 @@ impl LibraryStateEntry {
 
 impl StatePayload for LibraryStateEntry {
     fn recognizes_kind(kind: &str) -> bool {
-        if kind == "reserved9" {
-            return false;
-        }
-        static VARIANTS: OnceLock<&'static [&'static str]> = OnceLock::new();
-        VARIANTS
-            .get_or_init(|| match Self::deserialize(serde::de::value::StrDeserializer::<serde_enum::Names>::new("")) {
-                Err(serde_enum::Names(names)) if !names.is_empty() => names,
-                _ => panic!("state entries must deserialize as named enum variants"),
-            })
-            .contains(&kind)
+        Self::is_known_kind(kind)
     }
 
-    fn encode_entry(&self) -> Result<OpaqueStateEntry, sync_common::transport::WireError> {
-        Ok(OpaqueStateEntry { address: self.address(), book: self.book(), bytes: storage::encode(self)? })
-    }
-
-    fn serialize_entry<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.encode_entry().map_err(serde::ser::Error::custom)?.serialize_entry(serializer)
+    fn into_entry(self) -> Result<OpaqueStateEntry, sync_common::transport::WireError> {
+        Ok(OpaqueStateEntry { address: self.address(), book: self.book(), bytes: storage::encode(&self)? })
     }
 
     fn decode_entry(entry: &OpaqueStateEntry) -> Result<Self, sync_common::transport::WireError> {
@@ -286,11 +206,6 @@ impl StatePayload for LibraryStateEntry {
         Ok(value)
     }
 
-    fn deserialize_entry<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let entry = OpaqueStateEntry::deserialize_entry(deserializer)?;
-        Self::decode_entry(&entry).map_err(serde::de::Error::custom)
-    }
-
     fn validate_version(&self, version: &VersionKey) -> Result<(), sync_common::transport::WireError> {
         if version.conflict_rank != self.conflict_rank() {
             return Err(sync_common::transport::WireError::Decode("state version rank does not match its value".into()));
@@ -299,25 +214,13 @@ impl StatePayload for LibraryStateEntry {
     }
 }
 
-fn validate_navigation(value: &BookTocDocument) -> Result<(), sync_common::transport::WireError> {
+fn validate_navigation(value: &BookTocDocument, book_id: &BookId) -> Result<(), sync_common::transport::WireError> {
     use sync_common::transport::WireError;
     if value.duration_ms.is_some_and(|duration| duration > i64::MAX as u64) {
         return Err(WireError::Decode("audiobook duration exceeds storage range".into()));
     }
-    if let Some(tracks) = &value.tracks {
-        let mut end = 0;
-        let mut names = std::collections::HashSet::new();
-        if tracks.is_empty()
-            || tracks.len() > 1024
-            || tracks.iter().any(|track| {
-                let invalid = !track.valid() || track.start_ms != end || !names.insert(&track.name);
-                end = track.end_ms;
-                invalid
-            })
-            || value.duration_ms != Some(end)
-        {
-            return Err(WireError::Decode("invalid audiobook track index".into()));
-        }
+    if value.tracks.as_ref().is_some_and(|index| !index.valid_for(book_id) || index.items.last().map(|track| track.end_ms) != value.duration_ms) {
+        return Err(WireError::Decode("invalid audiobook track index".into()));
     }
     storage::navigation_encoded_len(value)?;
     Ok(())
@@ -325,6 +228,7 @@ fn validate_navigation(value: &BookTocDocument) -> Result<(), sync_common::trans
 
 #[cfg(test)]
 mod tests {
+    use book_model::BookLocation;
     use super::*;
 
     #[test]
@@ -341,7 +245,7 @@ mod tests {
     #[test]
     fn replicas_require_current_storage_format() {
         let publication = LibraryStateEntry::DirectoryName { dir_id: DirId::from_u128(1), name: "Retained".into() }.publication(ReplicaId::from_u128(2), 3, ReplicaSeq::new(4).unwrap());
-        let mut stored: Versioned<OpaqueStateEntry> = sync_common::transport::representation(&publication.state).unwrap();
+        let mut stored: Versioned<OpaqueStateEntry> = publication.into_opaque().unwrap().state;
         stored.value.bytes[1] = 33;
         assert!(matches!(sync_common::state_encoding::decode_known::<LibraryStateEntry>(&stored), Err(sync_common::transport::WireError::UnsupportedVersion(33))));
     }
@@ -357,26 +261,23 @@ mod tests {
             recording: None,
             enrichment: None,
         };
-        let publish = |value| LibraryStateEntry::BookAdd { book_id: BookId::new(&"f".repeat(64)), value }.publication(ReplicaId::from_u128(1), 0, ReplicaSeq::new(1).unwrap());
+        let publish = |value| LibraryStateEntry::BookAdd { book_id: BookId::from_bytes([0xff; 32]), value }.publication(ReplicaId::from_u128(1), 0, ReplicaSeq::new(1).unwrap());
         let draft = publish(addition.clone());
-        assert!(sync_common::transport::representation::<_, sync_common::OpaquePublication>(&draft).is_ok());
+        assert!(draft.into_opaque().is_ok());
         addition.enrichment = Some(EnrichmentResult::NoMatch);
         let complete = publish(addition);
-        assert!(sync_common::transport::representation::<_, sync_common::OpaquePublication>(&complete).is_ok());
-        let encoded = sync_common::transport::encode(&complete).unwrap();
-        let decoded: StatePublication = sync_common::transport::decode_byte_fields(&encoded, sync_common::transport::MAX_DECODED_REQUEST_BYTES).unwrap();
-        assert_eq!(decoded, complete);
+        assert!(complete.into_opaque().is_ok());
     }
 
     #[test]
     fn chapter_completion_has_a_separate_register_and_preserves_reading_position_encoding() {
         #[derive(Serialize)]
         struct LegacyPosition {
-            location: book_model::ReadingPosition,
+            location: BookLocation,
             progress: f32,
         }
-        let position = ReadingPositionState { location: book_model::ReadingPosition::Audiobook(1500), progress: 30.0 };
-        let legacy = LegacyPosition { location: position.location.clone(), progress: position.progress };
+        let position = ReadingPositionState { location: BookLocation::Audiobook(1500), progress: book_model::ReadProgress::new(30.0).unwrap() };
+        let legacy = LegacyPosition { location: position.location.clone(), progress: position.progress.value() };
         assert_eq!(sync_common::wire::encode(&position).unwrap(), sync_common::wire::encode(&legacy).unwrap());
         let status = LibraryStateEntry::ChapterReadStatus { book_id: BookId::from_bytes([7; 32]), value: book_model::ChapterReadStatus::default() };
         let encoded = sync_common::wire::encode(&status).unwrap();

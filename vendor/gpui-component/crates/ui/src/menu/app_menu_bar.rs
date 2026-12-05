@@ -282,8 +282,9 @@ impl Render for AppMenu {
             .on_hover(cx.listener(Self::handle_hover))
             .when(is_selected, |this| {
                 let menu = self.build_popup_menu(window, cx);
+                let priority = menu.read(cx).paint_priority();
                 if cx.supports_touch_input() {
-                    return this.child(deferred(crate::popover::centered_overlay(menu, window, cx)));
+                    return this.child(deferred(crate::popover::centered_overlay(menu, window, cx)).with_priority(priority));
                 }
                 this.child(deferred(
                     anchored()
@@ -296,7 +297,7 @@ impl Render for AppMenu {
                                 .top_1()
                                 .child(menu),
                         ),
-                ))
+                ).with_priority(priority))
             })
     }
 }

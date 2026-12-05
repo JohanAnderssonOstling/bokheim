@@ -52,19 +52,6 @@ SELECT id, stable_id FROM author_identity WHERE stable_id=:stable_id;
 INSERT OR IGNORE INTO dir(id,parent_id,name,canonical_parent_id,canonical_name,lifecycle,deleted_at)
 VALUES(:dir_id,'00000000-0000-0000-0000-000000000000','Pending','00000000-0000-0000-0000-000000000000','Pending',1,1);
 
--- name: insert_book_language!
--- param: book_row_id: i64
--- param: language: &str
-INSERT OR IGNORE INTO book_language(book_row_id,language) VALUES(:book_row_id,:language);
-
--- name: meta_update_book_metadata_state_preserving_ids_update_2!
--- param: content_hash: &BookId
--- param: title: &str
--- param: subtitle: Option<&str>
--- param: search_title: &str
-UPDATE book SET title=:title,subtitle=:subtitle,search_title=:search_title
-        WHERE content_hash=:content_hash AND (title IS NOT :title OR subtitle IS NOT :subtitle OR search_title IS NOT :search_title);
-
 -- name: pdf_reader_metadata_upsert!
 -- param: content_hash: &BookId
 -- param: metadata: &[u8]
@@ -75,10 +62,6 @@ INSERT INTO pdf_reader_metadata VALUES(:content_hash,:metadata) ON CONFLICT(cont
 -- param: parent_id: &str
 -- param: name: &str
 UPDATE dir SET parent_id=:parent_id, name=:name WHERE id=:dir_id;
-
--- name: queue_book_work_insert!
--- param: content_hash: &BookId
-INSERT OR REPLACE INTO local_book_work(content_hash) VALUES(:content_hash);
 
 -- name: read_sync_state_version_select?
 -- param: state_kind: &str
@@ -122,7 +105,3 @@ SELECT EXISTS(SELECT 1 FROM book WHERE content_hash=:content_hash);
 -- param: content_hash: &SqlParam<'_>
 -- param: search_title: &SqlParam<'_>
 INSERT OR IGNORE INTO book(content_hash,search_title) VALUES(:content_hash,:search_title);
-
--- name: pull_mark_book_dirty !
--- param: content_hash: &SqlParam<'_>
-INSERT OR IGNORE INTO sync_projection_dirty VALUES('book_projection',:content_hash,'');

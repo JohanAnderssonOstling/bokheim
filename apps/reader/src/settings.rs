@@ -6,15 +6,17 @@ use ui_text::text;
 
 use content_address::BookId;
 use language_tags::LanguageTag;
+use reader_types::ReadingRulerStyle;
 use serde::{Deserialize, Deserializer};
-use pdf_view_gpui::ReadingRulerStyle as PdfReadingRulerStyle;
 use std::{collections::BTreeMap, rc::Rc};
 
-use crate::cjk::CjkFont;
-use html_style_model::Hyphens;
+pub(crate) mod cjk;
+use crate::narration::NarrationPreferences;
+
 use html::style::ReaderStyleOverrides;
-use html_style_model::TextAlign;
 use html::style::ThemeAdaptation;
+use html_style_model::Hyphens;
+use html_style_model::TextAlign;
 
 use app_preferences::{DEFAULT_WORD_SPACING_PERCENT, ReaderFirstLineIndent, ReaderFontFamily, ReaderHyphenation, ReaderPreferencePatch, ReaderTextAlignment};
 
@@ -23,8 +25,6 @@ use app_preferences::{DEFAULT_WORD_SPACING_PERCENT, ReaderFirstLineIndent, Reade
 /// keeps the value it holds fixed.
 pub use app_preferences::PdfZoomMode as PdfZoomModePreference;
 use gpui::{App, Global};
-
-pub use gpui::SystemFontsLoading;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReaderFontRole {
@@ -49,19 +49,13 @@ impl ReaderFontRole {
     fn generic(self) -> &'static str {
         match self {
             Self::Serif => "serif",
-            Self::SansSerif => "sans-serif",
+            Self::SansSerif | Self::Cjk => "sans-serif",
             Self::Monospace => "monospace",
-            Self::Cjk => "sans-serif",
         }
     }
 
     pub(crate) fn index(self) -> usize {
-        match self {
-            Self::Serif => 0,
-            Self::SansSerif => 1,
-            Self::Monospace => 2,
-            Self::Cjk => 3,
-        }
+        self as usize
     }
 }
 
@@ -83,35 +77,9 @@ pub enum SidebarTab {
     Notes,
     Search,
     Bookmarks,
+    Description,
     #[serde(other)]
     Settings,
-}
-
-/// How long narration pauses between sentences and between passages.
-/// `Natural` keeps the voice's own timing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum NarrationPauses {
-    Short,
-    #[default]
-    Natural,
-    Long,
-    Longer,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum NarrationVoice {
-    George,
-    Device,
-    #[default]
-    #[serde(other)]
-    Alba,
-}
-
-/// One locally selected voice for a language, shared by its regional variants.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct NarrationVoicePreference {
-    pub voice: NarrationVoice,
-    pub device_voice: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -120,12 +88,12 @@ pub struct ReaderPreferences {
     #[serde(flatten)]
     pub synchronized: app_preferences::ReaderPreferences,
     /// Reading guides are a local display preference and do not create book annotations.
-    pub reading_ruler: html_view_gpui::ReadingRulerStyle,
-    pub reading_ruler_last_style: html_view_gpui::ReadingRulerStyle,
+    pub reading_ruler: ReadingRulerStyle,
+    pub reading_ruler_last_style: ReadingRulerStyle,
     pub reading_ruler_lines: usize,
     /// PDF guides are device-local and independent of the HTML ruler.
-    pub pdf_reading_ruler: PdfReadingRulerStyle,
-    pub pdf_reading_ruler_last_style: PdfReadingRulerStyle,
+    pub pdf_reading_ruler: ReadingRulerStyle,
+    pub pdf_reading_ruler_last_style: ReadingRulerStyle,
     pub pdf_reading_ruler_lines: usize,
     pub toc_width: f32,
     pub active_sidebar_tab: SidebarTab,
@@ -141,17 +109,12 @@ pub struct ReaderPreferences {
     pub custom_fonts_enabled: bool,
     pub cjk_font_choice: CjkFontChoice,
     pub system_cjk_font_family: Option<String>,
-    /// Kept on this device only; the backend does not synchronize it.
-    pub narration_pauses: NarrationPauses,
-    /// The narration source and bundled voice selected on this device.
-    pub narration_voice: NarrationVoice,
-    /// An opaque installed voice identity; local to this device and never synchronized.
-    pub narration_device_voice: Option<String>,
-    /// One voice per base language, local to this device and never synchronized.
-    pub narration_voices: BTreeMap<String, NarrationVoicePreference>,
-    /// Saved translation targets on this device; None initializes from system languages.
-    #[serde(default, alias = "translation_language", deserialize_with = "deserialize_translation_languages")]
-    pub translation_languages: Option<Vec<LanguageTag>>,
+    /// Device-local narration preferences, edited through the playback dock.
+    #[serde(flatten)]
+    pub narration: NarrationPreferences,
+    /// Saved translation target on this device; None initializes from system languages.
+    #[serde(default, alias = "translation_languages", deserialize_with = "deserialize_translation_language")]
+    pub translation_language: Option<LanguageTag>,
     /// Manually chosen source languages, local to this device and keyed by book.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub translation_sources: BTreeMap<BookId, LanguageTag>,
@@ -161,11 +124,11 @@ impl Default for ReaderPreferences {
     fn default() -> Self {
         Self {
             synchronized: app_preferences::ReaderPreferences::default(),
-            reading_ruler: html_view_gpui::ReadingRulerStyle::Off,
+            reading_ruler: ReadingRulerStyle::Off,
             reading_ruler_last_style: default_reading_ruler_style(),
             reading_ruler_lines: default_reading_ruler_lines(),
-            pdf_reading_ruler: PdfReadingRulerStyle::Off,
-            pdf_reading_ruler_last_style: default_pdf_reading_ruler_style(),
+            pdf_reading_ruler: ReadingRulerStyle::Off,
+            pdf_reading_ruler_last_style: default_reading_ruler_style(),
             pdf_reading_ruler_lines: default_reading_ruler_lines(),
             toc_width: 300.0,
             active_sidebar_tab: SidebarTab::default(),
@@ -177,17 +140,14 @@ impl Default for ReaderPreferences {
             custom_fonts_enabled: false,
             cjk_font_choice: CjkFontChoice::default(),
             system_cjk_font_family: None,
-            narration_pauses: NarrationPauses::default(),
-            narration_voice: NarrationVoice::default(),
-            narration_device_voice: None,
-            narration_voices: BTreeMap::new(),
-            translation_languages: None,
+            narration: NarrationPreferences::default(),
+            translation_language: None,
             translation_sources: BTreeMap::new(),
         }
     }
 }
 
-fn deserialize_translation_languages<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<LanguageTag>>, D::Error> {
+fn deserialize_translation_language<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<LanguageTag>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum SavedLanguages {
@@ -195,22 +155,18 @@ fn deserialize_translation_languages<'de, D: Deserializer<'de>>(deserializer: D)
         Single(LanguageTag),
     }
 
-    Ok(Option::<SavedLanguages>::deserialize(deserializer)?.map(|saved| match saved {
-        SavedLanguages::Multiple(languages) => languages,
-        SavedLanguages::Single(language) => vec![language],
+    Ok(Option::<SavedLanguages>::deserialize(deserializer)?.and_then(|saved| match saved {
+        SavedLanguages::Multiple(languages) => languages.into_iter().next(),
+        SavedLanguages::Single(language) => Some(language),
     }))
-}
-
-fn default_pdf_reading_ruler_style() -> PdfReadingRulerStyle {
-    PdfReadingRulerStyle::Band
 }
 
 fn default_reading_ruler_lines() -> usize {
     1
 }
 
-fn default_reading_ruler_style() -> html_view_gpui::ReadingRulerStyle {
-    html_view_gpui::ReadingRulerStyle::Band
+fn default_reading_ruler_style() -> ReadingRulerStyle {
+    ReadingRulerStyle::Band
 }
 
 fn default_sidebar_open() -> bool {
@@ -245,12 +201,8 @@ impl ReaderPreferences {
         self.custom_fonts_enabled = true;
     }
 
-    pub(crate) fn custom_fonts_active(&self) -> bool {
-        self.custom_fonts_enabled
-    }
-
     fn custom_font_override(&self, role: ReaderFontRole) -> Option<String> {
-        if !self.custom_fonts_active() {
+        if !self.custom_fonts_enabled {
             return None;
         }
         self.custom_font_family(role).map(|family| format!("\"{}\", {}", family.replace('\\', "\\\\").replace('"', "\\\""), role.generic()))
@@ -274,7 +226,7 @@ impl ReaderPreferences {
         }
     }
 
-    pub(crate) fn apply_cjk_font(&self, overrides: &mut ReaderStyleOverrides, cjk: Option<CjkFont>) {
+    pub(crate) fn apply_cjk_font(&self, overrides: &mut ReaderStyleOverrides, cjk: Option<&'static str>) {
         if cjk.is_none() {
             return;
         }
@@ -286,7 +238,7 @@ impl ReaderPreferences {
         };
     }
 
-    pub(crate) fn style_overrides_for_book(&self, cjk: Option<CjkFont>, theme: Option<ThemeAdaptation>, link_foreground: u32) -> ReaderStyleOverrides {
+    pub(crate) fn style_overrides_for_book(&self, cjk: Option<&'static str>, theme: Option<ThemeAdaptation>, link_foreground: u32) -> ReaderStyleOverrides {
         let mut overrides = self.style_overrides(theme, link_foreground);
         self.apply_cjk_font(&mut overrides, cjk);
         overrides
@@ -298,7 +250,7 @@ impl ReaderPreferences {
             ReaderFontFamily::Serif => Some("NV Garamond, serif".to_owned()),
             ReaderFontFamily::SansSerif => Some("Raleway, sans-serif".to_owned()),
         };
-        let family = if self.custom_fonts_active() { None } else { family };
+        let family = if self.custom_fonts_enabled { None } else { family };
         let alignment = match self.synchronized.text_alignment() {
             ReaderTextAlignment::Publisher => None,
             ReaderTextAlignment::Start => Some(TextAlign::Left),
@@ -407,6 +359,10 @@ pub(crate) struct ReaderSettings {
 impl Global for ReaderSettings {}
 
 impl ReaderSettings {
+    pub(crate) fn apply(cx: &mut App, patch: ReaderPreferencePatch) {
+        Self::update(cx, |preferences| preferences.apply_preference(patch));
+    }
+
     /// Applies `update` to the shared preferences and persists them.
     ///
     /// Returns whether anything actually changed; a no-op update neither
@@ -433,6 +389,7 @@ impl ReaderSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::narration::NarrationLanguage;
     use app_preferences::ReaderFontWeight;
     use gpui::{AppContext, TestAppContext};
 
@@ -440,23 +397,16 @@ mod tests {
     fn device_voice_preferences_stay_local_and_round_trip() {
         let defaults = ReaderPreferences::default();
         let preferences = ReaderPreferences {
-            narration_voice: NarrationVoice::Device,
-            narration_device_voice: Some("opaque-device-voice".into()),
-            narration_voices: [("sv".into(), NarrationVoicePreference { voice: NarrationVoice::Device, device_voice: Some("opaque-device-voice".into()) })].into(),
+            narration: NarrationPreferences { voices: [(NarrationLanguage::Known("sv".into()), crate::narration::NarrationVoice::Device("opaque-device-voice".into()))].into(), ..Default::default() },
             ..defaults.clone()
         };
         assert!(defaults.synchronized_patches(&preferences).is_empty());
         let mut restored: ReaderPreferences = serde_json::from_value(serde_json::to_value(&preferences).unwrap()).unwrap();
         restored.apply_synchronized(&app_preferences::ReaderPreferences::default());
-        assert_eq!(restored.narration_voice, NarrationVoice::Device);
-        assert_eq!(restored.narration_device_voice.as_deref(), Some("opaque-device-voice"));
-        assert_eq!(restored.narration_voices, preferences.narration_voices);
+        assert_eq!(restored.narration, preferences.narration);
         let snapshot = serde_json::to_value(defaults).unwrap();
-
         let restored: ReaderPreferences = serde_json::from_value(snapshot).unwrap();
-        assert_eq!(restored.narration_voice, NarrationVoice::Alba);
-        assert!(restored.narration_device_voice.is_none());
-        assert!(restored.narration_voices.is_empty());
+        assert!(restored.narration.voices.is_empty());
     }
 
     #[test]
@@ -464,28 +414,22 @@ mod tests {
         let mut defaults = ReaderPreferences::default();
         let synchronized = app_preferences::ReaderPreferences::default();
         defaults.apply_synchronized(&synchronized);
-        let preferences = ReaderPreferences {
-            reading_ruler: html_view_gpui::ReadingRulerStyle::Underline,
-            pdf_reading_ruler: PdfReadingRulerStyle::Focus,
-            pdf_reading_ruler_last_style: PdfReadingRulerStyle::Band,
-            pdf_reading_ruler_lines: 3,
-            ..defaults.clone()
-        };
+        let preferences = ReaderPreferences { reading_ruler: ReadingRulerStyle::Underline, pdf_reading_ruler: ReadingRulerStyle::Focus, pdf_reading_ruler_last_style: ReadingRulerStyle::Band, pdf_reading_ruler_lines: 3, ..defaults.clone() };
         assert!(defaults.synchronized_patches(&preferences).is_empty());
         let mut restored: ReaderPreferences = serde_json::from_value(serde_json::to_value(&preferences).unwrap()).unwrap();
         restored.apply_synchronized(&synchronized);
         assert_eq!(restored, preferences);
-        restored.pdf_reading_ruler = PdfReadingRulerStyle::Off;
+        restored.pdf_reading_ruler = ReadingRulerStyle::Off;
         let saved = serde_json::to_value(&restored).unwrap();
         let disabled: ReaderPreferences = serde_json::from_value(saved.clone()).unwrap();
-        assert_eq!(disabled.pdf_reading_ruler_last_style, PdfReadingRulerStyle::Band);
-        assert_eq!(disabled.reading_ruler, html_view_gpui::ReadingRulerStyle::Underline);
+        assert_eq!(disabled.pdf_reading_ruler_last_style, ReadingRulerStyle::Band);
+        assert_eq!(disabled.reading_ruler, ReadingRulerStyle::Underline);
         let snapshot = saved;
         let migrated: ReaderPreferences = serde_json::from_value(snapshot).unwrap();
-        assert_eq!(migrated.pdf_reading_ruler, PdfReadingRulerStyle::Off);
-        assert_eq!(migrated.pdf_reading_ruler_last_style, PdfReadingRulerStyle::Band);
+        assert_eq!(migrated.pdf_reading_ruler, ReadingRulerStyle::Off);
+        assert_eq!(migrated.pdf_reading_ruler_last_style, ReadingRulerStyle::Band);
         assert_eq!(migrated.pdf_reading_ruler_lines, preferences.pdf_reading_ruler_lines);
-        assert_eq!(migrated.reading_ruler, html_view_gpui::ReadingRulerStyle::Underline);
+        assert_eq!(migrated.reading_ruler, ReadingRulerStyle::Underline);
     }
 
     #[test]
@@ -673,7 +617,7 @@ mod tests {
         let synchronized = app_preferences::ReaderPreferences::default();
         let mut defaults = ReaderPreferences::default();
         defaults.apply_synchronized(&synchronized);
-        let preferences = ReaderPreferences { reading_ruler: html_view_gpui::ReadingRulerStyle::Focus, reading_ruler_last_style: html_view_gpui::ReadingRulerStyle::Underline, reading_ruler_lines: 3, ..defaults.clone() };
+        let preferences = ReaderPreferences { reading_ruler: ReadingRulerStyle::Focus, reading_ruler_last_style: ReadingRulerStyle::Underline, reading_ruler_lines: 3, ..defaults.clone() };
         assert!(defaults.synchronized_patches(&preferences).is_empty());
         let mut restored: ReaderPreferences = serde_json::from_str(&serde_json::to_string(&preferences).unwrap()).unwrap();
         restored.apply_synchronized(&synchronized);
@@ -681,7 +625,7 @@ mod tests {
         assert_eq!(restored.reading_ruler_last_style, preferences.reading_ruler_last_style);
         assert_eq!(restored.reading_ruler_lines, 3);
         assert!(defaults.synchronized_patches(&restored).is_empty());
-        restored.reading_ruler = html_view_gpui::ReadingRulerStyle::Off;
+        restored.reading_ruler = ReadingRulerStyle::Off;
         let disabled: ReaderPreferences = serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
         assert_eq!(disabled.reading_ruler_last_style, preferences.reading_ruler_last_style);
         assert!(defaults.synchronized_patches(&disabled).is_empty());
@@ -708,7 +652,7 @@ mod tests {
         let mut preferences = ReaderPreferences::default();
         preferences.set_custom_font_family(ReaderFontRole::Serif, "NV Garamond".into());
         let latin = preferences.style_overrides_for_book(None, None, 0);
-        let book = preferences.style_overrides_for_book(Some(CjkFont::Japanese), None, 0);
+        let book = preferences.style_overrides_for_book(Some("あ漢"), None, 0);
         assert_eq!(book.font_family, latin.font_family);
         assert_eq!(book.serif_font_family, latin.serif_font_family);
         assert_eq!(book.cjk_font_family, None);
@@ -717,7 +661,7 @@ mod tests {
         preferences.set_custom_font_family(ReaderFontRole::Cjk, "A, B's \"CJK\"".into());
         assert!(before.synchronized_patches(&preferences).is_empty());
         assert_eq!(preferences.style_overrides_for_book(None, None, 0), latin);
-        let custom = preferences.style_overrides_for_book(Some(CjkFont::Korean), None, 0);
+        let custom = preferences.style_overrides_for_book(Some("한글"), None, 0);
         assert_eq!(custom.serif_font_family, latin.serif_font_family);
         assert_eq!(custom.font_family, latin.font_family);
         assert_eq!(custom.cjk_font_family.as_deref(), Some("\"A, B's \\\"CJK\\\"\""));
@@ -726,7 +670,7 @@ mod tests {
         assert_eq!(restored.cjk_font_choice, CjkFontChoice::Custom);
         assert_eq!(restored.system_cjk_font_family, preferences.system_cjk_font_family);
         restored.cjk_font_choice = CjkFontChoice::Publisher;
-        let publisher = restored.style_overrides_for_book(Some(CjkFont::Japanese), None, 0);
+        let publisher = restored.style_overrides_for_book(Some("あ漢"), None, 0);
         assert_eq!(publisher.cjk_font_family, None);
         assert!(publisher.cjk_font_fallback.is_some());
         assert_eq!(restored.system_cjk_font_family, preferences.system_cjk_font_family);
@@ -738,8 +682,8 @@ mod tests {
         let mut preferences: ReaderPreferences = serde_json::from_value(saved).unwrap();
         assert_eq!(preferences.cjk_font_choice, CjkFontChoice::Publisher);
         preferences.set_custom_font_family(ReaderFontRole::Cjk, "  ".into());
-        assert!(!preferences.custom_fonts_active());
-        let overrides = preferences.style_overrides_for_book(Some(CjkFont::Japanese), None, 0);
+        assert!(!preferences.custom_fonts_enabled);
+        let overrides = preferences.style_overrides_for_book(Some("あ漢"), None, 0);
         assert_eq!(overrides.cjk_font_family.as_deref(), Some("\"Droid Sans Fallback\""));
         assert_eq!(overrides.cjk_font_fallback.as_deref(), Some("\"Droid Sans Fallback\""));
     }
@@ -748,7 +692,7 @@ mod tests {
     fn custom_profile_selects_immediately_and_keeps_fonts_when_using_presets() {
         let mut preferences = ReaderPreferences::default();
         preferences.custom_fonts_enabled = true;
-        assert!(preferences.custom_fonts_active());
+        assert!(preferences.custom_fonts_enabled);
         assert_eq!(preferences.style_overrides(None, 0).font_family, None);
         preferences.set_custom_font_family(ReaderFontRole::SansSerif, "Noto Serif".into());
         preferences.custom_fonts_enabled = false;
@@ -759,7 +703,7 @@ mod tests {
         preferences.custom_fonts_enabled = true;
         assert_eq!(preferences.style_overrides(None, 0).sans_serif_font_family.as_deref(), Some("\"Noto Serif\", sans-serif"));
         let restored: ReaderPreferences = serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
-        assert!(restored.custom_fonts_active());
+        assert!(restored.custom_fonts_enabled);
         assert_eq!(restored.custom_font_family(ReaderFontRole::SansSerif), Some("Noto Serif"));
     }
 

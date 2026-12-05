@@ -10,7 +10,7 @@ pub const MAX_DECODED_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DECODED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 const MAGIC: &[u8; 4] = b"BKHM";
-const VERSION: u8 = 18;
+const VERSION: u8 = 28;
 const HEADER_BYTES: usize = MAGIC.len() + 1;
 
 #[derive(Debug, PartialEq, Eq)]

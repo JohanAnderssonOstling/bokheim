@@ -54,7 +54,7 @@ pub(crate) fn read_json_resumable_mapped<T: DeserializeOwned + Send, U: Send>(
         let parser_path = path_owned.clone();
         let parser = scope.spawn(move || parse_json_batches::<T, U>(&parser_path, raw_receiver, parsed_sender, transform));
 
-        let mut writer_result = Ok(resume_at);
+        let mut writer_result: Result<usize, MetadataError> = Ok(resume_at);
         let mut last_commit = resume_at;
         let mut pending = Vec::new();
         while let Ok(batch) = parsed_receiver.recv() {
@@ -88,8 +88,8 @@ pub(crate) fn read_json_resumable_mapped<T: DeserializeOwned + Send, U: Send>(
             }
         }
         drop(parsed_receiver);
-        let reader_result = reader.join().map_err(|_| MetadataError("dump reader thread panicked".to_owned()))?;
-        let parser_result = parser.join().map_err(|_| MetadataError("JSON parser thread panicked".to_owned()))?;
+        let reader_result = reader.join().map_err(|_| MetadataError::from("dump reader thread panicked".to_owned()))?;
+        let parser_result = parser.join().map_err(|_| MetadataError::from("JSON parser thread panicked".to_owned()))?;
         reader_result?;
         parser_result?;
         writer_result?;
@@ -104,7 +104,7 @@ fn read_raw_json_batches(path: &Path, resume_at: usize, limit: Option<usize>, ba
     while count < resume_at {
         line.clear();
         if reader.read_line(&mut line).map_err(error)? == 0 {
-            return Err(MetadataError(format!("cannot resume {phase} at record {resume_at}: dump ended after {count} records")));
+            return Err(MetadataError::from(format!("cannot resume {phase} at record {resume_at}: dump ended after {count} records")));
         }
         if open_library_json_line(&line).is_some() {
             count += 1;

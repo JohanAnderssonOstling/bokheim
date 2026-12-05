@@ -1,8 +1,7 @@
 use crate::{AuthError, Session, Url};
+use account_contract::{http as wire, http::Contract};
 use http_response::run;
 use reqwest::{Method, RequestBuilder, Response, header};
-use sync_common::http as wire;
-use sync_common::http::Contract;
 
 pub(crate) fn request(server_url: &Url, method: Method, endpoint: &str) -> Result<RequestBuilder, AuthError> {
     http_response::with_runtime(|| Ok(http_response::try_client()?.request(method, server_url.join(endpoint)?).header(header::ACCEPT, wire::MEDIA_TYPE))).map_err(AuthError::Runtime)?

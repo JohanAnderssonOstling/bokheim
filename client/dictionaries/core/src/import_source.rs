@@ -93,8 +93,8 @@ impl DictionaryImport {
                 let mut bytes = Vec::new();
                 while (bytes.len() as u64) < length {
                     let end = length.min(bytes.len() as u64 + 64 * 1024);
-                    let chunk = file.slice_with_f64_and_f64(bytes.len() as f64, end as f64).map_err(OperationError::from)?;
-                    let chunk = JsFuture::from(chunk.array_buffer()).await.map_err(OperationError::from)?;
+                    let chunk = file.slice_with_f64_and_f64(bytes.len() as f64, end as f64)?;
+                    let chunk = JsFuture::from(chunk.array_buffer()).await?;
                     let chunk = Uint8Array::new(&chunk).to_vec();
                     if chunk.len() as u64 != end - bytes.len() as u64 {
                         return Err("Dictionary source ended before its declared size".into());

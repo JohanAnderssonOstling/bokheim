@@ -1,8 +1,7 @@
-//! Folder names and failed steps stay structured across the backend worker.
-use crate::BackendError;
-use serde::{Deserialize, Serialize};
+//! Folder names and failed steps stay structured in command failures.
+use std::{error::Error, sync::Arc};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryFolderStep {
     CheckFolder,
     NotAFolder,
@@ -11,9 +10,9 @@ pub enum LibraryFolderStep {
     OpenLibrary,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug)]
 pub struct LibraryFolderError {
     pub folder_name: Option<String>,
     pub step: LibraryFolderStep,
-    pub error: BackendError,
+    pub error: Arc<dyn Error + Send + Sync>,
 }

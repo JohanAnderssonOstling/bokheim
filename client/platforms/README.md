@@ -1,28 +1,30 @@
 # Client platform crates
 
-Platform services live here; the backend composes them with library, account,
-and synchronization logic. None of these crates depends on `app`.
+Platform services live here. `client-platform-runtime` selects and exposes the
+concrete adapters; `app` composes their services with library, account, and
+synchronization logic. None of these crates depends on `app`.
 
 | Crate | Responsibility |
 | --- | --- |
-| `android` | Private book locks and shared-storage book fallback. |
 | `web` | OPFS storage plus worker creation, owned ports, cancellation, Fetch transport, and tab lifetimes. |
-| `desktop` | Conventional application, Documents, and home directory locations. |
 | `kobo` | Mounted-device discovery, destination validation, and file copying; optional on-device hardware services through the `device` feature. |
-| `native` | Shared native file fingerprints, discovery OS helpers, and device integration. |
-| `runtime` | Target-selected async execution, cancellation, timers, and bounded storage scheduling. |
+| `native` | Shared native filesystem operations, Android publication fallback, file fingerprints, and sockets. |
+| `runtime` | Platform entry point, desktop locations, mounted-device discovery, and browser host initialization. |
+| `runtime/crates/core` | Shared async execution, cancellation, timers, filesystem access, and storage scheduling. |
 | `sqlite` | Device-local SQLite opening policy and native recovery. |
 
 Android, desktop, and Kobo share native services. Browser execution uses local
-futures and worker timers; native execution uses Tokio. A single runtime crate
-keeps task ownership and queue policy consistent without introducing dependencies
-between platform implementations.
+futures and worker timers; native execution uses Tokio. Platform implementations
+and protocol contracts depend on the runtime core; the runtime facade depends on
+the implementations. Re-exporting the core keeps one executor and one set of
+runtime state for all consumers.
 
-Backend target dependencies select Android and web services. Its `kobo` feature
-forwards to `client-platform-kobo/device`; mounted-device discovery is available
-on native hosts through `app::host::kobo` without enabling hardware access.
-Desktop location resolution uses the portable `dirs` API, preserving the existing
-`SharedDesktop` behavior.
+The runtime's target dependencies select native and web services. The app's
+`kobo` feature forwards through the runtime to `client-platform-kobo/device`;
+mounted-device discovery is available on native hosts through `app::host::kobo`
+without enabling hardware access.
+Desktop location resolution lives in `runtime::locations` and uses the portable
+`dirs` API, preserving the existing `SharedDesktop` behavior.
 
 Shared application policy has explicit homes:
 
@@ -38,8 +40,11 @@ Shared application policy has explicit homes:
   and scan progress to the application.
 - `client/app/src/contracts` contains opt-in browser integration contracts.
 
-Application startup selects platform services directly. Native and browser
-SQLite modules supply connection-opening behavior, single-owner requirements,
+Application startup requests platform services through the runtime. Browser tab
+ownership, worker creation, and storage initialization live behind that boundary;
+the web adapter implements those mechanisms, and the application supplies its
+Wasm entry point and owns service assembly and shutdown.
+Native and browser SQLite modules supply connection-opening behavior, single-owner requirements,
 and diagnostics; transaction and notification policy stays in shared storage.
 Browser worker mechanisms live in `web/src/transport`. Its session owner handles
 byte transfers, browser callbacks, error decoding, and connection cleanup, including
@@ -54,16 +59,17 @@ the backend database adapter without a dependency back into the backend.
 Run the platform regression tests with:
 
 ```sh
-cargo test --release -p client-platform-android -p client-platform-web \
-  -p client-platform-desktop -p client-platform-kobo \
-  -p client-platform-native -p client-platform-runtime
+cargo test --release -p client-platform-web \
+  -p client-platform-kobo -p client-platform-native \
+  -p client-platform-runtime -p client-platform-runtime-core --features client-platform-runtime/host
 ```
 
-Android filesystem fallback tests also run on a native host. Browser OPFS and
+Android filesystem fallback tests live with the native filesystem adapter and
+also run on a native host. Browser OPFS and
 timer contracts run through `client/app/scripts/test-web-storage.mjs`.
 
 Shared-memory range transport lives in `web/src/transport/range.rs`, including
-source handles and synchronous/asynchronous callback ownership. Book
+source handles and owned synchronous read callbacks. Book
 seeking, range caching, authentication, and fetch policy remain in backend.
 
 ## Remaining adapter boundary
@@ -77,7 +83,7 @@ classification. JavaScript values can still cross these application interfaces;
 that alone does not make their application policy a platform service.
 
 Native filesystem auditing extracted directory durability and no-clobber file
-book into `native::filesystem`. Android keeps its specialized book
+book into `native::filesystem`, including Android's shared-storage publication
 fallback. Scanning, reconciliation, trash/restore decisions, managed directory
 markers, collision naming and content verification remain in `library-files`:
 those operations depend on library identity and durable library state. Ordinary

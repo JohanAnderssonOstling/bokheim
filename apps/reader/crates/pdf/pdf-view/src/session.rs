@@ -1,45 +1,37 @@
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::Session;
+use std::sync::Arc;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type Session = Arc<PdfDocumentSession>;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use pdf_reader_core::browser::BrowserSession as Session;
 
+use book_model::PdfReaderMetadata;
 use pdf_reader_core::{PdfDocumentSession, PdfResult};
+use std::io::{Read, Seek};
 
-pub(crate) async fn load(load: impl FnOnce() -> PdfResult<PdfDocumentSession> + Send + 'static) -> PdfResult<Session> {
-    Session::load(load).await
+/// An opened PDF session, prepared asynchronously before creating its view.
+pub struct PdfPreparation {
+    pub(crate) session: Session,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-mod native {
-    use pdf_reader_core::{PageRenderKey, PdfDocumentInfo, PdfDocumentSession, PdfResult, PdfSearchHit, RenderedPdfBgraPage};
-    use std::sync::Arc;
-
-    #[derive(Clone)]
-    pub(crate) struct Session(Arc<PdfDocumentSession>);
-
-    impl Session {
-        pub async fn load(load: impl FnOnce() -> PdfResult<PdfDocumentSession> + Send + 'static) -> PdfResult<Self> {
-            Ok(Self(Arc::new(PdfDocumentSession::load_async(load).await?)))
-        }
-
-        pub fn info(&self) -> &PdfDocumentInfo {
-            self.0.info()
-        }
-
-        pub async fn page_geometry(&self, page_index: usize, trim_margins: bool) -> PdfResult<pdf_reader_core::PdfPageGeometry> {
-            self.0.page_geometry(page_index, trim_margins).await
-        }
-
-        pub async fn render_for_display(&self, key: PageRenderKey) -> PdfResult<RenderedPdfBgraPage> {
-            self.0.render_for_display(key).await
-        }
-
-        pub async fn search(&self, pages: std::ops::Range<usize>, query: String) -> PdfResult<Vec<PdfSearchHit>> {
-            self.0.search_pages(pages, query).await
-        }
-
-        pub async fn reading_fragments(&self, page: usize) -> PdfResult<Vec<pdf_reader_core::PdfReadingFragment>> {
-            self.0.reading_fragments(page).await
-        }
+impl PdfPreparation {
+    /// Metadata must describe the same file revision as the reader.
+    pub async fn from_reader<R>(source_name: String, reader: R, metadata: Option<PdfReaderMetadata>) -> PdfResult<Self>
+    where
+        R: Read + Seek + Send + 'static,
+    {
+        let open = move || match metadata {
+            Some(metadata) => {
+                let book_id = metadata.book_id;
+                PdfDocumentSession::from_reader_with_metadata(source_name, reader, &book_id, Some(metadata))
+            }
+            None => PdfDocumentSession::from_reader(source_name, reader),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let session = Arc::new(PdfDocumentSession::load_async(open).await?);
+        #[cfg(target_arch = "wasm32")]
+        let session = Session::load(open).await?;
+        Ok(Self { session })
     }
 }

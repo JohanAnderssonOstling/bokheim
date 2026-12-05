@@ -1,9 +1,7 @@
-//! Library notebook requests and bounded pages of annotated books.
-use crate::{BookCardRow, BrowseLocation, BrowsePageState, LibraryBrowseQuery, LibraryFileTypeFilter};
+//! Notebook queries and per-book annotation contents.
+use crate::{BookTextMatchPage, BrowseLocation, LibraryBrowseQuery, LibraryFileTypeFilter};
 use book_model::Annotation;
-use content_address::BookId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 pub const NOTEBOOK_ANNOTATION_PAGE_SIZE: usize = 32;
 
@@ -35,23 +33,7 @@ impl NotebookQuery {
     }
 }
 
-/// Initial loads and continuations share one request. A missing revision
-/// starts a fresh selection; offsets retain each book's annotation window.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct NotebookRequest {
-    pub page: crate::BrowsePageRequest,
-    pub revision: Option<String>,
-    #[serde(default)]
-    pub annotation_offsets: HashMap<BookId, usize>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NotebookBook {
-    pub book: BookCardRow,
-    pub page: NotebookAnnotationPage,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NotebookAnnotationPage {
     pub annotations: Vec<Annotation>,
     pub has_more: bool,
@@ -59,8 +41,9 @@ pub struct NotebookAnnotationPage {
     pub revision: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct NotebookPage {
-    pub books: Vec<NotebookBook>,
-    pub page: BrowsePageState,
+/// The first window bundled with an outer book row, or a later row-owned read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum NotebookContents {
+    Annotations(NotebookAnnotationPage),
+    Matches(BookTextMatchPage),
 }

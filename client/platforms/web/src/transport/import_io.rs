@@ -1,3 +1,4 @@
+use client_platform_runtime_core::task_scope::OnDrop;
 use std::pin::Pin;
 use wasm_bindgen::prelude::*;
 use operation_failure::OperationError;
@@ -36,14 +37,9 @@ impl Drop for SelectedFiles {
 }
 pub async fn send_selected_files(files: &js_sys::Array, release: impl FnOnce(String) + Send + 'static) -> Result<SelectedFiles, OperationError> {
     let lease = SelectedFiles { id: uuid::Uuid::new_v4().to_string(), release: Some(Box::new(release)) };
-    struct Sending(web_sys::AbortController);
-    impl Drop for Sending {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let sending = Sending(web_sys::AbortController::new().map_err(OperationError::from)?);
-    send_files(lease.id(), files, &sending.0.signal()).await.map_err(OperationError::from)?;
+    let abort = web_sys::AbortController::new()?;
+    let _cancel = OnDrop::new(|| abort.abort());
+    send_files(lease.id(), files, &abort.signal()).await?;
     Ok(lease)
 }
 

@@ -37,6 +37,7 @@ pub mod native_menu;
 pub mod notification;
 pub mod popover;
 pub mod progress;
+pub mod resizable;
 pub mod scroll;
 pub mod separator;
 pub mod sheet;

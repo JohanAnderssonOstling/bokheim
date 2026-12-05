@@ -3,7 +3,6 @@ use std::path::PathBuf;
 mod android;
 #[cfg(all(target_os = "android", feature = "android"))]
 mod android_updates;
-mod blocking_worker;
 #[cfg(feature = "kobo")]
 mod kobo_fonts;
 mod reader_links;
@@ -30,11 +29,11 @@ use std::rc::Rc;
 #[cfg(feature = "desktop")]
 use std::sync::{Arc, LazyLock};
 
-use app::{AppClient, AppStartupState, host::BackendLaunch};
+use app::{AppClient, host::BackendLaunch};
 use application_shell::ApplicationRoot;
 #[cfg(feature = "kobo")]
 use browser_ui::SaveKoboAutoRotate;
-use browser_ui::{AppServices, AppStartup, WindowSession};
+use browser_ui::{AppServices, WindowSession};
 #[cfg(all(feature = "android", target_os = "android"))]
 use gpui::AnyView;
 use gpui::{App, AppContext, Bounds, Entity, SharedString, WeakEntity, WindowBounds, WindowOptions, px, size};
@@ -43,7 +42,6 @@ use gpui_component::Root;
 use gpui_kobo::KoboKeyboardRoot;
 use reader_ui::{ReaderPreferences, SaveReaderSettings};
 
-use blocking_worker::BlockingWorker;
 use session::{SessionPersistence, UiSession, WindowGeometry, session_path};
 #[cfg(feature = "desktop")]
 pub use single_instance::DesktopInstance;
@@ -91,7 +89,7 @@ pub struct IncomingBook {
     pub name: String,
     pub path: PathBuf,
 }
-pub type IncomingBookResult = Result<IncomingBook, app::BackendError>;
+pub type IncomingBookResult = Result<IncomingBook, std::io::Error>;
 
 #[cfg(any(target_os = "android", test))]
 fn stage_incoming_book(mut source: impl std::io::Read, path: &std::path::Path) -> std::io::Result<()> {
@@ -122,7 +120,7 @@ fn stage_incoming_book(mut source: impl std::io::Read, path: &std::path::Path) -
 pub fn open_ui(
     backend_context: BackendLaunch, options: UiLaunchOptions, incoming_files: Option<async_channel::Receiver<IncomingBookResult>>, #[cfg(feature = "desktop")] instance_activations: Option<async_channel::Receiver<ReaderActivation>>,
     cx: &mut App,
-) -> Option<WeakEntity<ApplicationRoot>> {
+) -> Option<(WeakEntity<ApplicationRoot>, AppClient)> {
     http_response::initialize_tls();
     #[cfg(feature = "kobo")]
     kobo_fonts::register(cx);
@@ -147,13 +145,11 @@ pub fn open_ui(
     let saved_session = UiSession::load(&session_path);
 
     gpui_component::init(cx);
-    ui_components::init_page_scrolling(cx);
     browser_ui::bind_keys(cx);
     #[cfg(all(feature = "mobile", not(target_os = "android")))]
     cx.bind_keys([gpui::KeyBinding::new("back", browser_ui::DismissSettings, Some("Application"))]);
     reader_ui::bind_keys(cx);
-    let persistence_worker = BlockingWorker::new();
-    let session_saves = cx.new(|_| SessionPersistence::new(saved_session, session_path, persistence_worker.clone()));
+    let session_saves = cx.new(|_| SessionPersistence::new(saved_session, session_path));
     #[cfg(feature = "kobo")]
     let kobo_auto_rotate = {
         let fallback = session_saves.read(cx).session.kobo_auto_rotate;
@@ -170,7 +166,7 @@ pub fn open_ui(
         value
     };
 
-    let (backend_worker, backend_startup) = match AppClient::start_native(backend_context) {
+    let (backend_worker, startup) = match AppClient::start_native(backend_context) {
         Ok(started) => started,
         Err(error) => {
             log::error!("failed to initialize application backend: {error}");
@@ -178,9 +174,7 @@ pub fn open_ui(
             return None;
         }
     };
-    let AppStartupState { default_library_root, dictionary_storage_root, preference_storage_root, libraries, browsing_preferences, account_status, reader_preferences: shared_reader_preferences } = backend_startup;
-    let startup = AppStartup { default_library_root, dictionary_storage_root, preference_storage_root, libraries, browsing_preferences, account_status };
-    session_saves.update(cx, |owner, _| owner.session.reader_preferences.apply_synchronized(&shared_reader_preferences));
+    session_saves.update(cx, |owner, _| owner.session.reader_preferences.apply_synchronized(&startup.reader_preferences));
 
     let reader_session_saves = session_saves.clone();
     let reader_preferences_store = backend_worker.preferences.clone();
@@ -224,6 +218,7 @@ pub fn open_ui(
 
     let mut application_root = None;
     let root_slot = &mut application_root;
+    let startup_backend = backend_worker.clone();
     let application_backend = backend_worker.clone();
     let playback_restore_path_for_root = playback_restore_path.clone();
     let navigation_session = session_saves.read(cx).session.navigation.clone();
@@ -231,7 +226,7 @@ pub fn open_ui(
     let save_navigation: browser_ui::SaveNavigationSession = Rc::new(move |navigation, cx| {
         navigation_saves.update(cx, |owner, cx| {
             owner.session.navigation = navigation;
-            owner.save_now(cx);
+            owner.save_now(cx).detach();
         });
     });
 
@@ -283,7 +278,11 @@ pub fn open_ui(
                             let services = services.for_new_window().await.map_err(|error| error.to_string())?;
                             cx.update(|cx| {
                                 // Another action can open a window while services are loading.
-                                if reader_links::has_reader_window(cx) { Ok(()) } else { open_extra_window(services, backend, playback_restore_path, None, cx) }
+                                if reader_links::has_reader_window(cx) {
+                                    Ok(())
+                                } else {
+                                    open_extra_window(services, backend, playback_restore_path, None, cx)
+                                }
                             })
                         })
                     })));
@@ -365,7 +364,7 @@ pub fn open_ui(
     })
     .detach();
     cx.activate(true);
-    application_root
+    application_root.map(|root| (root, startup_backend))
 }
 
 #[cfg(all(feature = "desktop", not(feature = "mobile")))]

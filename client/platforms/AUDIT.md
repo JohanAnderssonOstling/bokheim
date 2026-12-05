@@ -65,22 +65,18 @@ workspace's path dependencies; it does not build the sibling UI crates.
 
 ## Worker-adapter duplication review
 
-CPU, sync, transfer and import already share port ownership, reply envelopes and
-pending-request utilities. Their remaining queues are not interchangeable: CPU
+Application requests use Rust channels. The CPU parser retains a browser worker
+and typed reply envelopes. The remaining queues are not interchangeable: CPU
 serializes jobs, sync permits one storage request per running keyed job, transfer
 tracks shared subscribers and an owner, and import correlates typed database
 responses while sequencing durable jobs. Those semantics remain with their
 respective policies.
 
-Repeated browser-event unpacking now lives in `Port::listen`; CPU endpoint event
-conversion and error-event normalization live in `OwnedEndpoint::listen`.
-The raw endpoint constructor is private. Raw port access and the lower-level
-`Port::new` remain public because existing host/transport adapters use them.
-Domain cancellation messages and protocol failure markers remain distinct;
-normalizing them into one generic request runner would lose useful semantics.
-Boundary checks reject event handling returning to the CPU/sync/transfer adapters.
-The existing opt-in port lifecycle contract also checks payload delivery through
-`listen` and destruction from within its own callback.
+CPU endpoint event conversion and error-event normalization live in
+`OwnedEndpoint::listen`, which owns callback cleanup and worker termination.
+The CPU queue owns each source port until transfer succeeds and closes sources
+that are cancelled before transfer. The unused dedicated reply-port server and
+generic port owner have been removed; source ownership stays with the CPU queue.
 
 ## Final boundary and public API review
 
@@ -136,18 +132,16 @@ entry points are release type-checked; browser integration is not run.
 
 ## End-to-end cancellation and worker lifecycle hardening
 
-- CPU callers send cancellation on their dedicated reply port when dropped before
-  settlement. The coordinator races the reply against cancellation, dropping the
-  operation and removing queued work. Work already dispatched retains the CPU
-  slot until completion. This is cooperative message delivery, not preemption.
+- CPU callers receive replies through Rust one-shot channels. Dropping a request
+  removes its queued work; work already dispatched retains the CPU slot until
+  completion. Cancellation does not preempt the parser.
 - Queued book sources own their port until successful transfer. Rejection,
   cancellation, queue failure and failed transfer close that endpoint. The caller's
   existing book-server owner releases its reader lease when its future is
   dropped. Successful transfer hands source cleanup to the receiving worker.
 - CPU callback generations reject events and errors from replaced connections.
-  CPU startup defaults to 5 seconds; database startup defaults to 15 seconds.
-  Hosts can override both through `SharedCoordinator::with_options` and
-  `WorkerOptions`; overrides survive host replacement.
+  CPU startup has a 5-second deadline. Its service receives the worker URL and
+  owns the module-worker construction and admission limits.
   Existing failure paths settle waiting work. Expired timers cannot fail a ready
   CPU or a replacement generation. Host readiness callbacks also check generation.
 - Typed control decoding now covers both sides of background cycles, host
@@ -198,16 +192,16 @@ Startup deadlines, cancellation cleanup, byte limits and generation checks remai
 
 ## Simplification pass
 
-- CPU reply cancellation uses the pending sender as its only settlement state;
-  the extra shared boolean and exported reply-port wrapper are gone. Its small
-  private owner stays beside the sole caller.
+- CPU reply cancellation uses request cleanup and queue state. The unused
+  dedicated reply-port server, generic port owner and `OwnedReply` wrapper are
+  removed.
 - Host failure reporting and teardown share one implementation. Ordinary host
   departure explicitly stops the old host and elects a new one, without an
   optional-error restart API.
 - Removed the forwarding-only CPU endpoint constructor. Book source
   validation is shared by both CPU request decoders.
-- Byte-envelope inspection no longer copies buffers when a transfer adapter only
-  forwards the reply. Consumers that need Rust bytes still copy at that boundary.
+- CPU byte replies validate their envelope before copying the payload into Rust
+  bytes. Unused forwarding and decoding wrappers are removed.
 
 Platform crate boundaries, startup/queue defaults and cancellation semantics are
 unchanged by this pass. Targeted checks cannot establish browser runtime behavior.

@@ -1,24 +1,31 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ui_text::text;
+use ui_components::normal_button;
+
+pub use audio_playback::{PlaybackBackend, PlaybackEvent, PlaybackStatus};
+use gpui_component::Selectable;
 use operation_failure::OperationError as PlaybackError;
+use ui_text::text;
+use ui_components::settings_control_size_rem;
 
 #[cfg(not(target_arch = "wasm32"))]
-use library_backend::library::AudioStreamControl;
+use library_backend::BookReader as ReadSeek;
 use std::cell::Cell;
 use std::rc::Rc;
 mod dock;
+mod playback;
 mod session;
 pub use dock::{AudiobookDock, DockAction};
+pub use playback::{Playback, PlaybackHost, PlaybackSource};
 pub use session::{ActiveAudiobook, PlaybackSession};
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{Read, Seek, SeekFrom};
+use std::io::SeekFrom;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use gpui::{App, Bounds, ClickEvent, Context, DispatchPhase, Entity, Image, ImageFormat, IntoElement, MouseButton, MouseMoveEvent, Pixels, Render, SharedString, Styled, Window, canvas, div, prelude::*, px, rems};
+use gpui::{Anchor, AnyElement, App, Bounds, ClickEvent, DispatchPhase, Image, ImageFormat, MouseButton, MouseMoveEvent, Pixels, SharedString, Styled, Window, canvas, div, prelude::*, px, rems};
 use gpui_component::{Placement, WindowExt as _};
 use web_time::Instant;
 
@@ -52,33 +59,21 @@ pub mod android;
 mod android_audio_tests;
 
 #[cfg(target_os = "android")]
-use android::AudioEngine;
+pub use android::AudioEngine;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-use audio_engine::AudioEngine;
+pub use audio_engine::AudioEngine;
 #[cfg(target_arch = "wasm32")]
 mod web_audio;
-use book_model::{AudiobookChapter, BookTocEntry, ChapterReadStatus, audiobook_toc_target};
-use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use book_model::{AudiobookChapter, BookLocation, BookTocEntry, ChapterReadStatus};
+use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::{ElementExt, Icon, IconName};
 use library_backend::LibraryClient;
-use library_backend::ResolvedBook;
 use library_model::BookLocator;
+use ui_components::Button;
 #[cfg(target_arch = "wasm32")]
-use web_audio::AudioEngine;
+pub use web_audio::AudioEngine;
 
 const POSITION_SAVE_INTERVAL: Duration = Duration::from_secs(5);
-#[derive(Debug, PartialEq)]
-enum PlaybackPosition {
-    Position { position: Duration, progress: f32 },
-    ResetReadStatus { target: Option<String> },
-}
-
-impl PlaybackPosition {
-    fn new(position: Duration, progress: f32) -> Self {
-        Self::Position { position, progress }
-    }
-}
-
 /// Recover small playback-state records after a worker unwinds. Source readers
 /// use fallible locks instead: a poisoned reader must not be reused.
 #[cfg(not(target_arch = "wasm32"))]
@@ -125,41 +120,12 @@ const SLEEP_MINUTES: [u64; 5] = [5, 15, 30, 45, 60];
 // Browser media callbacks report fractional progress, whereas the library stores
 // percentages. Reject invalid media values before they reach persistence.
 #[cfg(any(target_arch = "wasm32", test))]
-fn browser_position_update(seconds: f64, fraction: f64) -> Option<PlaybackPosition> {
+fn browser_position_update(seconds: f64, fraction: f64) -> Option<(Duration, f32)> {
     if !fraction.is_finite() {
         return None;
     }
     let position = Duration::try_from_secs_f64(seconds).ok()?;
-    Some(PlaybackPosition::new(position, (fraction.clamp(0.0, 1.0) * 100.0) as f32))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-trait ReadSeek: Read + Seek + Send + Sync {}
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct AudiobookSource {
-    stream_control: Option<AudioStreamControl>,
-    cached_metadata: Option<library_model::PlaybackMetadata>,
-    track: Option<book_model::AudiobookTrack>,
-    #[cfg(target_os = "android")]
-    playback_file: Option<std::fs::File>,
-    reader: Box<dyn ReadSeek>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl AudiobookSource {
-    fn new(reader: impl Read + Seek + Send + Sync + 'static) -> Self {
-        Self {
-            stream_control: None,
-            cached_metadata: None,
-            track: None,
-            reader: Box::new(reader),
-            #[cfg(target_os = "android")]
-            playback_file: None,
-        }
-    }
+    Some((position, (fraction.clamp(0.0, 1.0) * 100.0) as f32))
 }
 
 #[derive(Clone)]
@@ -182,7 +148,7 @@ pub enum SleepPlan {
     /// A wall clock: it runs down whether or not anything is playing, so a
     /// pause to answer the door does not silently extend the night.
     Until(Instant),
-    /// The end of the chapter that was playing when it was set.
+    /// The selected chapter's end. Android retargets it when the active source changes.
     EndOfChapter(usize),
 }
 
@@ -201,9 +167,11 @@ impl SleepPlan {
         }
     }
 
-    pub fn label(self, now: Instant) -> SharedString {
+    pub fn label(self, now: Instant, compact: bool) -> SharedString {
         match self {
+            Self::Until(deadline) if compact => format!("{}m", deadline.saturating_duration_since(now).as_secs().div_ceil(60)).into(),
             Self::Until(deadline) => format!(text!(audiobook::min), deadline.saturating_duration_since(now).as_secs().div_ceil(60)).into(),
+            Self::EndOfChapter(_) if compact => text!(reader::ch).into(),
             Self::EndOfChapter(_) => text!(audiobook::chapter).into(),
         }
     }
@@ -249,69 +217,56 @@ impl SleepChoice {
     }
 }
 
-/// What a running sleep timer is waiting for, heading its menu.
-fn sleep_status(remaining: &str) -> String {
-    if remaining == text!(audiobook::chapter) { text!(audiobook::until_end_of_chapter).to_owned() } else { format!(text!(audiobook::remaining), remaining = remaining) }
-}
-
-/// A playback menu's contents, shared by the wide dropdown and the compact
-/// sheet: an optional status line over its choices.
+/// A playback menu's choices, shared by the wide dropdown and compact sheet.
+#[derive(Clone)]
 pub struct PlaybackMenu<T> {
     id: &'static str,
     title: &'static str,
-    status: Option<String>,
     choices: Vec<PlaybackChoice<T>>,
     presets: bool,
 }
 
+#[derive(Clone)]
 struct PlaybackChoice<T> {
     id: SharedString,
     label: SharedString,
     checked: bool,
     value: T,
-    trailing: Option<SharedString>,
     short_label: Option<SharedString>,
 }
 
 pub fn speed_menu(current_rate: f64) -> PlaybackMenu<f64> {
-    let choices = PLAYBACK_SPEEDS
-        .into_iter()
-        .map(|rate| PlaybackChoice { id: format!("speed-{rate}").into(), label: format_playback_rate(rate).into(), checked: same_rate(rate, current_rate), value: rate, trailing: None, short_label: None })
-        .collect();
-    PlaybackMenu { id: "playback-speed", title: text!(common::playback_speed), status: None, choices, presets: true }
+    let choices = PLAYBACK_SPEEDS.into_iter().map(|rate| PlaybackChoice { id: format!("speed-{rate}").into(), label: format_playback_rate(rate).into(), checked: same_rate(rate, current_rate), value: rate, short_label: None }).collect();
+    PlaybackMenu { id: "playback-speed", title: text!(common::playback_speed), choices, presets: true }
 }
 
-pub fn sleep_menu(remaining: Option<&str>) -> PlaybackMenu<SleepChoice> {
-    sleep_menu_for_section(remaining, "chapter")
-}
-
-/// Reader narration can end at a PDF page instead of an audio chapter.
-pub fn sleep_menu_for_section(remaining: Option<&str>, section: &str) -> PlaybackMenu<SleepChoice> {
-    let choices = SleepChoice::offered(remaining.is_some())
+pub fn sleep_menu(armed: bool) -> PlaybackMenu<SleepChoice> {
+    let choices = SleepChoice::offered(armed)
         .map(|choice| {
             let short_label = match choice {
                 SleepChoice::Minutes(minutes) => format!("{minutes}m"),
                 SleepChoice::EndOfChapter => text!(audiobook::end).into(),
                 SleepChoice::Off => text!(common::off).into(),
             };
-            PlaybackChoice {
-                id: choice.id(),
-                label: if matches!(choice, SleepChoice::EndOfChapter) { format!(text!(audiobook::end_of), section = section).into() } else { choice.label() },
-                checked: false,
-                value: choice,
-                trailing: None,
-                short_label: Some(short_label.into()),
-            }
+            PlaybackChoice { id: choice.id(), label: choice.label(), checked: false, value: choice, short_label: Some(short_label.into()) }
         })
         .collect();
-    let status = remaining.map(|remaining| if remaining == text!(audiobook::chapter) { format!(text!(audiobook::until_end_of), section = section) } else { sleep_status(remaining) });
-    PlaybackMenu { id: "sleep", title: text!(common::sleep_timer), status, choices, presets: true }
+    PlaybackMenu { id: "sleep", title: text!(common::sleep_timer), choices, presets: true }
+}
+
+pub fn speed_button(id: &'static str, rate: f64, theme: ui_components::BrowserTheme) -> Button {
+    ui_components::playback_tool_button(id, format_playback_rate(rate), None, !same_rate(rate, 1.0), theme).tooltip(text!(common::playback_speed))
+}
+
+pub fn sleep_button(id: &'static str, plan: Option<SleepPlan>, compact: bool, theme: ui_components::BrowserTheme) -> Button {
+    let label = plan.map(|plan| plan.label(Instant::now(), compact)).unwrap_or_else(|| if compact { text!(common::sleep).into() } else { text!(common::sleep_timer).into() });
+    ui_components::playback_tool_button(id, label, Some(Icon::empty().path("icons/alarm.svg")), plan.is_some(), theme).tooltip(text!(common::sleep_timer)).when(compact, |button| button.w_auto().px(px(4.0)))
 }
 
 impl<T: Copy + 'static> PlaybackMenu<T> {
     pub fn new(id: &'static str, title: &'static str, choices: impl IntoIterator<Item = (T, SharedString, bool)>) -> Self {
-        let choices = choices.into_iter().enumerate().map(|(index, (value, label, checked))| PlaybackChoice { id: format!("{id}-{index}").into(), label, checked, value, trailing: None, short_label: None }).collect();
-        Self { id, title, status: None, choices, presets: false }
+        let choices = choices.into_iter().enumerate().map(|(index, (value, label, checked))| PlaybackChoice { id: format!("{id}-{index}").into(), label, checked, value, short_label: None }).collect();
+        Self { id, title, choices, presets: false }
     }
 
     pub fn title(mut self, title: &'static str) -> Self {
@@ -319,15 +274,20 @@ impl<T: Copy + 'static> PlaybackMenu<T> {
         self
     }
 
+    pub fn button(self, button: Button, compact: bool, anchor: Anchor, choose: impl Fn(T, &mut App) + Clone + 'static) -> AnyElement {
+        if compact {
+            button.on_click(move |_, window, cx| self.clone().open_sheet(window, cx, choose.clone())).into_any_element()
+        } else {
+            button.dropdown_menu_with_anchor(anchor, move |menu, _, _| self.clone().dropdown(menu, choose.clone())).into_any_element()
+        }
+    }
+
     /// A single horizontal row of equal square presets. Larger text can scroll
     /// the row horizontally instead of shrinking or wrapping the controls.
     fn preset_row<H: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(&self, choose: impl Fn(usize, T) -> H, theme: ui_components::BrowserTheme) -> gpui::AnyElement {
         let buttons = self.choices.iter().enumerate().map(|(index, choice)| {
             let label = choice.short_label.clone().unwrap_or_else(|| choice.label.clone());
-            let button = ui_components::playback_secondary_button(ui_components::base_button(choice.id.clone()).ghost())
-                .text_color(theme.text)
-                .bg(theme.page_bg)
-                .border_1()
+            let button = ui_components::playback_secondary_button(normal_button(choice.id.clone()))
                 .border_color(if choice.checked { theme.accent } else { theme.rule })
                 .tooltip(choice.label.clone())
                 .debug_selector({
@@ -335,7 +295,7 @@ impl<T: Copy + 'static> PlaybackMenu<T> {
                     move || id.clone()
                 })
                 .child(div().text_size(rems(ui_components::TEXT_XS)).whitespace_nowrap().child(label));
-            ui_components::selectable_button(button, choice.checked, theme).on_click(choose(index, choice.value))
+            button.selected(choice.checked).on_click(choose(index, choice.value))
         });
         div()
             .id(SharedString::from(format!("{}-presets", self.id)))
@@ -343,61 +303,43 @@ impl<T: Copy + 'static> PlaybackMenu<T> {
             .flex_none()
             .p(px(ui_components::SPACE_MD))
             .overflow_x_scroll()
-            .child(ui_components::row(0.0).w_full().min_w(rems(self.choices.len() as f32 * (ui_components::playback_secondary_size_rem() + 0.25) + 0.25)).justify_evenly().children(buttons))
+            .child(ui_components::row(0.0).w_full().min_w(rems(self.choices.len() as f32 * (settings_control_size_rem() + 0.25) + 0.25)).justify_evenly().children(buttons))
             .into_any_element()
     }
 
     /// The window owns focus, dismissal and layering, so sheets opened from a
     /// short dock cover the reader and consume native Back before navigation.
-    pub fn open_sheet(self, window: &mut Window, cx: &mut App, choose: impl Fn(T, &mut App) + 'static) {
-        self.open_sheet_with_handler(window, cx, Rc::new(choose));
-    }
-
-    fn open_sheet_with_handler(self, window: &mut Window, cx: &mut App, choose: Rc<dyn Fn(T, &mut App)>) {
+    fn open_sheet(self, window: &mut Window, cx: &mut App, choose: impl Fn(T, &mut App) + 'static) {
+        let choose = Rc::new(choose);
         window.open_sheet_at(Placement::Bottom, cx, move |sheet, window, cx| {
             let theme = ui_components::browser_theme(cx);
             let safe_area = window.insets().effective();
             let rem = f32::from(window.rem_size());
             let usable_height = (window.viewport_size().height - safe_area.top).max(px(0.0));
-            let row_height = (ui_components::TEXT_MD * rem * 1.5 + ui_components::SPACE_SM * 2.0).max(48.0);
+            let row_height = f32::from(ui_components::choice_row_height(window));
             let header_height = (ui_components::TEXT_MD * rem * 1.5).max(24.0) + 16.0;
-            let status_height = if !self.presets && self.status.is_some() { ui_components::TEXT_XS * rem * 1.5 + 10.0 } else { 0.0 };
-            let choices_height = if self.presets { ui_components::playback_secondary_size_rem() * rem + ui_components::SPACE_MD * 2.0 } else { row_height * self.choices.len() as f32 };
-            let height = (header_height + choices_height + status_height + f32::from(safe_area.bottom) + 1.0).min(f32::from(usable_height) * 0.8);
+            let choices_height = if self.presets { settings_control_size_rem() * rem + ui_components::SPACE_MD * 2.0 } else { row_height * self.choices.len() as f32 };
+            let height = (header_height + choices_height + f32::from(safe_area.bottom) + 1.0).min(f32::from(usable_height) * 0.8);
+            let on_choose = |value| {
+                let choose = choose.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    window.close_sheet(cx);
+                    choose(value, cx);
+                }
+            };
             let content = if self.presets {
-                self.preset_row(
-                    |_, value| {
-                        let choose = choose.clone();
-                        move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.close_sheet(cx);
-                            choose(value, cx);
-                        }
-                    },
-                    theme,
-                )
+                self.preset_row(|_, value| on_choose(value), theme)
             } else {
                 let rows = self.choices.iter().map(|choice| {
-                    let choose = choose.clone();
-                    let value = choice.value;
-                    let label = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(ui_components::SPACE_SM))
-                        .child(div().flex_1().min_w_0().child(choice.label.clone()))
-                        .when_some(choice.trailing.clone(), |row, amount| row.child(ui_components::bottom_sheet_row_caption(amount, choice.checked, theme).flex_none()));
-                    ui_components::bottom_sheet_row(choice.id.clone(), label, choice.checked, theme)
+                    ui_components::choice_row_button(choice.id.clone(), choice.label.clone(), choice.checked, theme)
                         .debug_selector({
                             let id = choice.id.to_string();
                             move || id.clone()
                         })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.close_sheet(cx);
-                            choose(value, cx);
-                        })
+                        .on_click(on_choose(choice.value))
                 });
-                ui_components::column(0.0).children(self.status.as_ref().map(|status| ui_components::bottom_sheet_section(status.clone(), theme))).children(rows).into_any_element()
+                ui_components::column(0.0).children(rows).into_any_element()
             };
             sheet
                 .title(div().text_size(rems(ui_components::TEXT_MD)).child(self.title))
@@ -412,7 +354,7 @@ impl<T: Copy + 'static> PlaybackMenu<T> {
         });
     }
 
-    pub fn dropdown(self, mut menu: PopupMenu, choose: impl Fn(T, &mut App) + Clone + 'static) -> PopupMenu {
+    fn dropdown(self, mut menu: PopupMenu, choose: impl Fn(T, &mut App) + Clone + 'static) -> PopupMenu {
         if self.presets {
             let selected = Rc::new(Cell::new(self.choices.iter().position(|choice| choice.checked).unwrap_or(0)));
             let render_selected = selected.clone();
@@ -438,13 +380,9 @@ impl<T: Copy + 'static> PlaybackMenu<T> {
                 }),
             );
         }
-        if let Some(status) = self.status {
-            menu = menu.item(ui_components::menu_section(status));
-        }
         for choice in self.choices {
             let choose = choose.clone();
-            let label = choice.trailing.map(|amount| format!(text!(audiobook::timer_with_duration), choice.label, amount = amount).into()).unwrap_or(choice.label);
-            menu = menu.item(ui_components::menu_item(label, move |_, _, cx| choose(choice.value, cx)).checked(choice.checked));
+            menu = menu.item(ui_components::menu_item(choice.label, move |_, _, cx| choose(choice.value, cx)).checked(choice.checked));
         }
         menu
     }
@@ -509,30 +447,10 @@ fn chapter_position_at_fraction(start: Duration, end: Duration, fraction: f32) -
     start + end.saturating_sub(start).mul_f32(fraction.clamp(0.0, 1.0))
 }
 
-/// Whether a sleep plan has come due.
-#[cfg(any(not(target_os = "android"), test))]
-fn sleep_remaining(plan: SleepPlan, position: Duration, chapters: &[AudiobookChapter], now: Instant, rate: f64) -> Duration {
-    match plan {
-        SleepPlan::Until(deadline) => deadline.saturating_duration_since(now),
-        SleepPlan::EndOfChapter(index) => chapters.get(index).map_or(Duration::ZERO, |chapter| chapter.end().saturating_sub(position).div_f64(rate.max(0.01))),
-    }
-}
-
-#[cfg(any(not(target_os = "android"), test))]
-fn sleep_gain(remaining: Duration) -> f32 {
-    (remaining.as_secs_f32() / 30.0).clamp(0.0, 1.0)
-}
-
 /// Whether two speeds are the same offered step. Playback rates are a short
 /// list of round numbers, so exact comparison is what is meant.
 fn same_rate(left: f64, right: f64) -> bool {
     (left - right).abs() < f64::EPSILON
-}
-
-/// Whole-second playback position used to avoid redundant notifications
-/// between changes to the time readouts.
-fn shown_position(position: Duration) -> Duration {
-    Duration::from_secs(position.as_secs())
 }
 
 fn format_time(duration: Duration) -> String {
@@ -563,131 +481,23 @@ fn is_timestamp(value: &str) -> bool {
     parts[parts.len() - 2].parse::<u64>().is_ok_and(|minutes| minutes < 60) && parts[parts.len() - 1].parse::<u64>().is_ok_and(|seconds| seconds < 60)
 }
 
-#[cfg(test)]
-mod playback_sheet_tests {
-    use super::*;
-    use gpui::{DismissEvent, FocusHandle, Focusable as _, TestAppContext, size};
-    use gpui_component::Root;
-
-    struct SheetHost {
-        focus: FocusHandle,
-    }
-
-    struct MenuHost {
-        menu: Entity<PopupMenu>,
-    }
-
-    impl Render for MenuHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            self.menu.clone()
+impl PlaybackEvent<AudioEngine> for () {
+    fn playback_state(&self, backend: &mut AudioEngine) -> Result<Option<PlaybackStatus>, PlaybackError> {
+        #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+        backend.refresh_output();
+        if let Some(error) = backend.take_error() {
+            return Err(error);
         }
-    }
-
-    impl Render for SheetHost {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().track_focus(&self.focus).children(Root::render_sheet_layer(window, cx).map(|sheet| gpui::deferred(sheet).with_priority(2)))
+        #[cfg(target_os = "android")]
+        if backend.released() {
+            return Ok(Some(PlaybackStatus::Stopped));
         }
-    }
-
-    #[gpui::test]
-    fn playback_preset_popup_selection_applies_and_dismisses(cx: &mut TestAppContext) {
-        cx.update(gpui_component::init);
-        let chosen = Rc::new(Cell::new(1.25));
-        let selected = chosen.clone();
-        let (host, cx) = cx.add_window_view(move |window, cx| {
-            let menu = PopupMenu::build(window, cx, move |menu, _, _| speed_menu(1.25).dropdown(menu, move |rate, _| selected.set(rate)));
-            menu.read(cx).focus_handle(cx).focus(window, cx);
-            MenuHost { menu }
-        });
-        let menu = host.read_with(cx, |host, _| host.menu.clone());
-        cx.simulate_resize(size(px(390.0), px(844.0)));
-        let dismissed = Rc::new(Cell::new(false));
-        let observed = dismissed.clone();
-        let _subscription = cx.update(|_, cx| cx.subscribe(&menu, move |_, _: &DismissEvent, _| observed.set(true)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let preset = cx.debug_bounds("speed-1.5").expect("popup speed presets must render");
-        cx.simulate_click(preset.center(), Default::default());
-        cx.run_until_parked();
-        assert_eq!(chosen.get(), 1.5);
-        assert!(dismissed.get(), "clicking a preset must use the menu's selection dismissal");
-    }
-
-    #[gpui::test]
-    fn playback_sheet_selection_and_dismissal_restore_reader_focus(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            cx.set_reduce_motion(true);
-        });
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let host = cx.new(|cx| {
-                let focus = cx.focus_handle();
-                focus.focus(window, cx);
-                SheetHost { focus }
-            });
-            Root::new(host, window, cx).bordered(false)
-        });
-        cx.simulate_resize(size(px(390.0), px(844.0)));
-        cx.run_until_parked();
-        let previous = cx.update(|window, cx| window.focused(cx).unwrap());
-        let chosen = Rc::new(Cell::new(1.25));
-        let selected = chosen.clone();
-        cx.update(|window, cx| speed_menu(1.25).title("Reading speed").open_sheet(window, cx, move |rate, _| selected.set(rate)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let row = cx.debug_bounds("speed-1.5").expect("speed choices must render in the sheet");
-        let viewport = cx.update(|window, _| window.viewport_size());
-        assert_eq!(row.size.width, row.size.height, "presets should be square");
-        assert!(row.size.width < viewport.width / 4.0, "presets should share one horizontal row");
-        let next = cx.debug_bounds("speed-1.75").expect("adjacent speed must render");
-        assert_eq!(row.top(), next.top());
-        assert!(next.left() >= row.right());
-        cx.simulate_click(row.center(), Default::default());
-        cx.run_until_parked();
-        assert_eq!(chosen.get(), 1.5);
-        cx.update(|window, cx| {
-            assert!(!window.has_active_sheet(cx));
-            assert!(previous.is_focused(window));
-        });
-
-        for native_back in [false, true] {
-            let selected = chosen.clone();
-            cx.update(|window, cx| {
-                PlaybackMenu::new("tts-pauses", "Pauses", [(2.0, "Long pauses".into(), false)]).open_sheet(window, cx, move |rate, _| selected.set(rate));
-            });
-            cx.run_until_parked();
-            if native_back {
-                cx.update(|window, cx| assert!(Root::dismiss_active_overlay(window, cx)));
-            } else {
-                cx.simulate_keystrokes("escape");
-            }
-            cx.run_until_parked();
-            assert_eq!(chosen.get(), 1.5, "dismissing must not apply a choice");
-            cx.update(|window, cx| {
-                assert!(!window.has_active_sheet(cx));
-                assert!(previous.is_focused(window));
-            });
+        // A file ending is a content boundary. The source decides whether to
+        // advance or pause; it is not an external pause of the whole book.
+        #[cfg(not(target_arch = "wasm32"))]
+        if backend.finished() && !backend.playback_requested() {
+            return Ok(None);
         }
-
-        let selected = chosen.clone();
-        cx.update(|window, cx| {
-            PlaybackMenu::new("tts-voice", "Narration voice", [(1.5, "Alba".into(), true), (2.0, "George".into(), false)]).open_sheet(window, cx, move |voice, _| selected.set(voice));
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let row = cx.debug_bounds("tts-voice-1").expect("shared choice rows must render in the sheet");
-        cx.simulate_click(row.center(), Default::default());
-        cx.run_until_parked();
-        assert_eq!(chosen.get(), 2.0);
-        cx.update(|window, cx| {
-            assert!(!window.has_active_sheet(cx));
-            assert!(previous.is_focused(window));
-        });
+        Ok(Some(if backend.playback_requested() { PlaybackStatus::Running } else { PlaybackStatus::Paused }))
     }
 }

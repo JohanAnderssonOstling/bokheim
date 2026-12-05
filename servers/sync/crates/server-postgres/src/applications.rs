@@ -1,15 +1,16 @@
+use crate::PostgresDatabase;
 use crate::assets::BookUploadReservation;
 use crate::assets::{self, BookUploadAdmission};
 use crate::cleanup::{lock_publication, repair_unbound_aliases};
-use crate::PostgresDatabase;
+use account_contract::{BookStorageUsage, LibraryStorageUsage, StorageUsage};
 use content_address::ContentHash;
 use server_asset_store::{AssetError, AssetKind, AssetReader, FsAssetStore, StoredAsset};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use sync_common::api::assets::{BlobManifestEntry, BlobManifestResponse};
 use sync_common::BookId;
+use sync_common::api::assets::{BlobManifestEntry, BlobManifestResponse};
 use tokio::sync::Notify;
 
 pub struct AssetApplication {
@@ -45,38 +46,17 @@ impl Drop for BookReservationCleanup {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StorageUsage {
-    pub used_bytes: u64,
-    pub reserved_bytes: u64,
-    pub quota_bytes: u64,
-}
-
-/// One library's share of the charged bytes. The shares partition
-/// [`StorageUsage::used_bytes`]; they are not independent per-library totals.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LibraryStorageUsage {
-    pub library_id: sync_common::LibraryId,
-    pub used_bytes: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BookStorageUsage {
-    pub book_id: BookId,
-    pub used_bytes: u64,
-}
-
 impl AssetApplication {
     pub fn new(database: PostgresDatabase, store: Arc<FsAssetStore>) -> Self {
         Self { pool: database.pool().clone(), cleanup: database.asset_cleanup_signal(), store }
     }
 
-    pub async fn thumbnail_presence(&self, user_id: &str, library_id: &sync_common::LibraryId, hashes: &[BookId]) -> Result<Vec<sync_common::api::assets::ThumbnailRevision>, AssetError> {
+    pub async fn thumbnail_presence(&self, user_id: &str, library_id: &sync_common::LibraryId, hashes: &[BookId]) -> Result<Vec<BookId>, AssetError> {
         self.require_library(user_id, library_id).await?;
         let mut present = Vec::new();
         for hash in hashes {
-            if let Some(revision) = self.store.thumbnail_revision(user_id, hash).await? {
-                present.push(sync_common::api::assets::ThumbnailRevision { book_id: *hash, revision });
+            if self.store.has_thumbnail_pair(user_id, hash).await? {
+                present.push(*hash);
             }
         }
         Ok(present)
@@ -90,12 +70,12 @@ impl AssetApplication {
 
     async fn require_library(&self, user_id: &str, library_id: &sync_common::LibraryId) -> Result<(), AssetError> {
         let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM libraries WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL AND cloud_storage_enabled)")
-            .bind(library_id.to_string()).bind(user_id).fetch_one(&self.pool).await.map_err(|error| AssetError::Storage(error.to_string()))?;
-        if !enabled {
-            Err(AssetError::Forbidden)
-        } else {
-            Ok(())
-        }
+            .bind(library_id.to_string())
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| AssetError::Storage(error.to_string()))?;
+        if !enabled { Err(AssetError::Forbidden) } else { Ok(()) }
     }
 
     pub async fn negotiate_books(&self, user_id: &str, library_id: &sync_common::LibraryId, blobs: Vec<BlobManifestEntry>) -> Result<BlobManifestResponse, AssetError> {
@@ -115,9 +95,9 @@ impl AssetApplication {
         let mut prepared_checksums = HashSet::new();
         for blob in &blobs {
             if blob.size_bytes > 0 {
-                if let Some(source) = blob.byte_checksum.or_else(|| blob.book_id.content_hash()) {
+                if let Some(source) = blob.byte_checksum {
                     if prepared_checksums.insert(source) {
-                        if let Some(book) = self.store.prepare_catalog_book(&BookId::from(source)).await? {
+                        if let Some(book) = self.store.prepare_catalog_book(&source).await? {
                             catalog.insert(source, book);
                         }
                     }
@@ -126,7 +106,9 @@ impl AssetApplication {
         }
         let adopted_catalog = !catalog.is_empty();
         let response = assets::negotiate_books(&self.pool, user_id, library_id, &blobs, &self.store, catalog).await?;
-        if adopted_catalog { self.cleanup.notify_one(); }
+        if adopted_catalog {
+            self.cleanup.notify_one();
+        }
         tracing::debug!(target: "sync_performance", phase = "manifest_database", elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
         Ok(response)
     }
@@ -157,15 +139,11 @@ impl AssetApplication {
             assets::validate_thumbnail(&self.pool, user_id, library_id, hash, size).await?;
             None
         };
-        if let Some(asset) = self.store.open_from(user_id,kind,hash,offset).await? { return Ok(Some(asset)); }
+        if let Some(asset) = self.store.open_from(user_id, kind, hash, offset).await? {
+            return Ok(Some(asset));
+        }
         if let Some(checksum) = checksum {
-            let canonical = BookId::from(checksum);
-            if canonical != *hash {
-                if let Some(mut asset) = self.store.open_from(user_id,kind,&canonical,offset).await? {
-                    asset.book_id = *hash;
-                    return Ok(Some(asset));
-                }
-            }
+            return self.store.open_catalog_from(hash, checksum, offset).await;
         }
         Ok(None)
     }
@@ -176,16 +154,10 @@ impl AssetApplication {
         Ok(track.map(|track| (asset, track)))
     }
 
-    pub async fn put_book(&self, user_id: &str, library_id: &sync_common::LibraryId, hash: &BookId, length: u64, reader: AssetReader) -> Result<(), AssetError> {
-        let checksum = hash.content_hash().ok_or(AssetError::HashMismatch)?;
-        self.put_book_with_checksum(user_id, library_id, hash, checksum, length, reader).await
-    }
-
     pub async fn book_content_hash(&self, user: &str, library: &sync_common::LibraryId, book: &BookId) -> Result<Option<ContentHash>, AssetError> {
         // No row means forbidden library access; a NULL checksum means the
         // account does not own this book. Lifecycle references grant no access.
-        let bytes: Option<Option<Vec<u8>>> = sqlx::query_scalar(include_str!("sql/assets/book_read_access.sql"))
-            .bind(library.to_string()).bind(user).bind(book.as_bytes()).fetch_optional(&self.pool).await.map_err(storage)?;
+        let bytes: Option<Option<Vec<u8>>> = sqlx::query_scalar(include_str!("sql/assets/book_read_access.sql")).bind(library.to_string()).bind(user).bind(book.as_bytes()).fetch_optional(&self.pool).await.map_err(storage)?;
         bytes.ok_or(AssetError::Forbidden)?.map(|bytes| ContentHash::try_from(bytes.as_slice()).map_err(storage)).transpose()
     }
 
@@ -207,17 +179,27 @@ impl AssetApplication {
             lock_publication(&mut transaction).await?;
             let phase_started = Instant::now();
             assets::finish_book_upload(&mut transaction, user_id, library_id, hash, &admission, staged.size_bytes(), checksum).await?;
-            let canonical = BookId::from(checksum);
-            let retained = canonical != *hash && self.store.link_book_revision(&canonical,hash,checksum,length).await?;
+            let mut retained = self.store.link_book_revision(hash, hash, checksum, length).await?;
             if !retained {
-                let sources: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_hash FROM blob_object WHERE byte_checksum=$1 AND content_hash<>$2 ORDER BY content_hash").bind(checksum.as_bytes().as_slice()).bind(hash.as_bytes()).fetch_all(&mut *transaction).await.map_err(storage)?;
+                let sources: Vec<Vec<u8>> = sqlx::query_scalar("SELECT content_hash FROM blob_object WHERE byte_checksum=$1 AND content_hash<>$2 ORDER BY content_hash")
+                    .bind(checksum.as_bytes().as_slice())
+                    .bind(hash.as_bytes())
+                    .fetch_all(&mut *transaction)
+                    .await
+                    .map_err(storage)?;
                 for source in sources {
                     let source = BookId::try_from(source.as_slice()).map_err(storage)?;
-                    if self.store.link_book_revision(&source, hash, checksum, length).await? { break; }
+                    if self.store.link_book_revision(&source, hash, checksum, length).await? {
+                        retained = true;
+                        break;
+                    }
                 }
             }
-            if retained && self.store.size(user_id,AssetKind::Book,hash).await?.is_none() { staged.discard()?; }
-            else { staged.publish().await?; }
+            if retained && self.store.size(user_id, AssetKind::Book, hash).await?.is_none() {
+                staged.discard()?;
+            } else {
+                staged.publish().await?;
+            }
             let result = transaction.commit().await.map_err(storage);
             tracing::debug!(target: "sync_performance", phase = "commit_upload_accounting", ok = result.is_ok(), elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
             result
@@ -269,7 +251,7 @@ impl AssetApplication {
             staged.publish().await?;
             return transaction.commit().await.map_err(storage);
         }
-        self.put_book(user_id, library_id, hash, expected_len, reader).await
+        Err(AssetError::InvalidInput("book uploads require an explicit checksum".into()))
     }
 }
 

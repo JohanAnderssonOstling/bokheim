@@ -1,7 +1,6 @@
 //! Native file observation shared by ingestion and local reader opening.
-use client_platform_runtime::filesystem as fs;
-#[cfg(windows)]
-use client_platform_runtime::filesystem::File;
+use client_platform_runtime_core::filesystem as fs;
+use client_platform_runtime_core::filesystem::File;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{io, path::Path, time::UNIX_EPOCH};
@@ -12,13 +11,39 @@ pub fn file_fingerprint(path: impl AsRef<Path>) -> io::Result<u64> {
 
 fn fingerprint_once(path: &Path) -> io::Result<u64> {
     #[cfg(windows)]
-    let file = fs::open(path)?;
+    let file = open_observed_entry(path)?;
     #[cfg(windows)]
     let metadata = file.metadata()?;
     #[cfg(all(not(windows), not(target_os = "android")))]
     let metadata = fs::metadata(path)?;
     #[cfg(target_os = "android")]
-    let metadata = if fs::is_document_path(path) { fs::Metadata::Native(fs::open(path)?.metadata()?) } else { fs::metadata(path)? };
+    let metadata = if fs::is_document_path(path) && fs::is_file(path) { fs::Metadata::Native(fs::open(path)?.metadata()?) } else { fs::metadata(path)? };
+    let hasher = fingerprint_hasher(&metadata)?;
+    #[cfg(windows)]
+    let hasher = {
+        let mut hasher = hasher;
+        hash_windows_revision(&file, &mut hasher)?;
+        hasher
+    };
+    Ok(finish_fingerprint(hasher))
+}
+
+/// Observe an already opened file without resolving its provider path again.
+pub fn open_file_fingerprint(file: &File) -> io::Result<u64> {
+    let metadata = file.metadata()?;
+    #[cfg(target_os = "android")]
+    let metadata = fs::Metadata::Native(metadata);
+    let hasher = fingerprint_hasher(&metadata)?;
+    #[cfg(windows)]
+    let hasher = {
+        let mut hasher = hasher;
+        hash_windows_revision(file, &mut hasher)?;
+        hasher
+    };
+    Ok(finish_fingerprint(hasher))
+}
+
+fn fingerprint_hasher(metadata: &fs::Metadata) -> io::Result<blake3::Hasher> {
     let modified = metadata.modified()?.duration_since(UNIX_EPOCH).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(&modified.as_nanos().to_le_bytes());
@@ -32,17 +57,27 @@ fn fingerprint_once(path: &Path) -> io::Result<u64> {
         hasher.update(&metadata.ctime().to_le_bytes());
         hasher.update(&metadata.ctime_nsec().to_le_bytes());
     }
-    #[cfg(windows)]
-    hash_windows_revision(&file, &mut hasher)?;
+    Ok(hasher)
+}
+
+fn finish_fingerprint(hasher: blake3::Hasher) -> u64 {
     let [a, b, c, d, e, f, g, h, ..] = *hasher.finalize().as_bytes();
-    Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+#[cfg(windows)]
+fn open_observed_entry(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    // Directory observations require the same handle metadata as regular files.
+    fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
 }
 
 #[cfg(windows)]
 fn hash_windows_revision(file: &File, hasher: &mut blake3::Hasher) -> io::Result<()> {
-    use std::mem::{MaybeUninit, size_of};
+    use std::mem::{size_of, MaybeUninit};
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx};
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO};
 
     let mut basic = MaybeUninit::<FILE_BASIC_INFO>::uninit();
     // SAFETY: the live file owns the handle; the writable buffer has the size
@@ -124,8 +159,8 @@ mod tests {
     }
 }
 
-/// Stable file identity across renames, without timestamps or content revision.
-/// Used to prove ownership of a published file during interrupted-move recovery.
+/// Stable file or directory identity across native renames, without timestamps.
+/// Used to verify that publication moved the observed source.
 pub fn file_identity(path: &Path) -> io::Result<[u64; 2]> {
     #[cfg(target_os = "android")]
     if fs::is_document_path(path) {
@@ -140,8 +175,8 @@ pub fn file_identity(path: &Path) -> io::Result<[u64; 2]> {
     #[cfg(unix)]
     {
         let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("move recovery requires a regular file"));
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(io::Error::other("publication requires a regular file or folder"));
         }
         Ok([metadata.dev(), metadata.ino()])
     }
@@ -149,11 +184,12 @@ pub fn file_identity(path: &Path) -> io::Result<[u64; 2]> {
     {
         use std::mem::MaybeUninit;
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(io::Error::other("move recovery requires a regular file"));
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(io::Error::other("publication requires a regular file or folder"));
         }
-        let file = fs::open(path)?;
+        let file = open_observed_entry(path)?;
         let mut identity = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         // SAFETY: the live handle and correctly sized writable output remain
         // valid for the call; success initializes the complete structure.

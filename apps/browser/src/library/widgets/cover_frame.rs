@@ -55,43 +55,4 @@ mod tests {
             .unwrap();
         assert!(visible.upgrade().is_none());
     }
-
-    #[gpui::test]
-    fn fully_clipped_covers_do_not_retain_pixels(cx: &mut TestAppContext) {
-        let image = Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::new(1, 1))]));
-        let weak = Arc::downgrade(&image);
-        let window = cx.open_window(size(px(100.0), px(100.0)), |_, _| CoverFixture { image: weak.clone(), clipped: true });
-        window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        drop(image);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[gpui::test]
-    fn leaving_browse_trims_cached_pixels_after_the_outgoing_frame_releases_them(cx: &mut TestAppContext) {
-        use crate::library::widgets::evict_covers;
-        use gpui::VisualTestContext;
-        use gpui_image_eviction::track_image;
-
-        let image = Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::new(2, 2))]));
-        let weak = Arc::downgrade(&image);
-        cx.update(|cx| track_image(&image, cx));
-        let window = cx.open_window(size(px(100.0), px(100.0)), |_, _| CoverFixture { image: weak.clone(), clipped: false });
-        drop(image);
-        let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.update(|_, cx| evict_covers(cx));
-        assert!(visual.update(|window, cx| window.simulate_next_frame(cx)) > 0);
-        assert!(visual.update(|window, cx| window.simulate_next_frame(cx)) > 0);
-        assert!(weak.upgrade().is_some(), "a still-visible frame protects its cover");
-        window
-            .update(cx, |view, _, cx| {
-                view.image = Weak::new();
-                cx.notify();
-            })
-            .unwrap();
-        visual.update(|_, cx| evict_covers(cx));
-        assert!(visual.update(|window, cx| window.simulate_next_frame(cx)) > 0);
-        assert!(visual.update(|window, cx| window.simulate_next_frame(cx)) > 0);
-        cx.run_until_parked();
-        assert!(weak.upgrade().is_none(), "transition trimming must not wait for new image pressure");
-    }
 }

@@ -32,25 +32,8 @@ JOIN catalog_browse_book book ON book.row_id=selected.value
 JOIN book source ON source.row_id=book.source_row_id
 ORDER BY selected.key;
 
--- name: catalog_browse_ordered?
--- param: book_ids: &str
--- Choose each section's page before assembling author strings and card rows.
-SELECT book.row_id
-FROM json_each(:book_ids) selected
-JOIN catalog_browse_book book ON book.row_id=selected.value
-JOIN book source ON source.row_id=book.source_row_id
-ORDER BY (book.source_priority=0) DESC,
-         book.search_title,source.title,book.key;
-
--- name: catalog_browse_authors?
-SELECT author.author_id,author.name,credit.book_row_id
-FROM catalog_browse_author author JOIN catalog_browse_author_book credit USING(author_id);
-
 -- name: catalog_browse_languages?
 SELECT language,count(*) FROM catalog_browse_language GROUP BY language ORDER BY language;
 
 -- name: catalog_browse_formats?
 SELECT format,count(*) FROM catalog_browse_book GROUP BY format;
-
--- name: catalog_browse_concepts?
-SELECT book_row_id,concept_id FROM catalog_browse_concept;

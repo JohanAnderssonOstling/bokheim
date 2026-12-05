@@ -9,13 +9,14 @@ use crate::resources::PreparedResources;
 use crate::source::{ReaderFactory, Source};
 use crate::{BookReader, BookToc, BookTocEntry, DeclaredMetadata, DocumentInspection};
 use futures_lite::future::block_on;
+use futures_util::future::BoxFuture;
 use std::future::Future;
 use std::io::{self, Read, Seek};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::OnceCell;
 
 mod cache;
-pub use cache::ResourceFetch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BookFormat {
@@ -154,16 +155,13 @@ impl Book {
 
     /// Retain container metadata for independent lazy resource reads without
     /// preparing text that has already been restored from a disk cache.
-    pub async fn into_resource_fetch(self) -> io::Result<ResourceFetch> {
+    async fn into_resource_source(self) -> io::Result<ResourceSource> {
         let source = match self.container {
             Container::Epub(epub) => ResourceSource::Epub(Arc::new(epub.into_provider().await?)),
             Container::Mobi(mobi) => ResourceSource::Mobi(Arc::new(mobi.into_resources().await?)),
             Container::Fb2(fb2) => ResourceSource::Fb2(fb2.into_resources()),
         };
-        Ok(Arc::new(move |uri| {
-            let source = source.clone();
-            Box::pin(async move { source.read_resource(uri).await })
-        }))
+        Ok(source)
     }
 
     /// Runs the same preparation with per-stage and per-resource measurements.
@@ -217,43 +215,91 @@ impl Book {
         let types = epub.package.resource_media_types(&bytes);
         profile.record_sync("media_types", started);
         let started = PROFILE.then(Instant::now);
-        let mut reading = PreparedText { resources: PreparedResources::new(bytes, Some(types), documents), document_weights: weights, toc }.into_reading(ResourceSource::Epub(epub));
-        reading.cache_complete = cache_complete && navigation_complete;
+        let mut text = PreparedText::new(PreparedResources::new(bytes, Some(types), documents), weights, toc);
+        text.cache_complete = cache_complete && navigation_complete;
+        let reading = text.into_reading(ResourceSource::Epub(epub));
         profile.record_sync("finish", started);
         Ok(reading)
     }
 }
 
-/// The common output of format-specific document preparation.
-pub(crate) struct PreparedText {
-    pub(crate) resources: PreparedResources,
-    pub(crate) document_weights: Vec<u64>,
-    pub(crate) toc: Vec<BookTocEntry>,
+/// Complete text and publication metadata, independent of container access.
+pub struct PreparedText {
+    pub resources: PreparedResources,
+    pub document_weights: Vec<u64>,
+    pub toc: Vec<BookTocEntry>,
+    cfi_bases: Option<Vec<Option<String>>>,
+    languages: Vec<String>,
+    cache_complete: bool,
 }
 
 impl PreparedText {
-    pub(crate) fn into_reading(self, source: ResourceSource) -> ReadingBook {
-        ReadingBook { resources: self.resources, document_weights: self.document_weights, source, toc: self.toc, cache_complete: true }
+    pub(crate) fn prevent_caching(&mut self) {
+        self.cache_complete = false;
+    }
+
+    pub(crate) fn new(resources: PreparedResources, document_weights: Vec<u64>, toc: Vec<BookTocEntry>) -> Self {
+        Self { resources, document_weights, toc, cfi_bases: None, languages: Vec::new(), cache_complete: true }
+    }
+
+    pub(crate) fn into_reading(mut self, source: ResourceSource) -> ReadingBook {
+        self.languages = match &source {
+            ResourceSource::Epub(epub) => {
+                self.cfi_bases = epub.package.cfi_bases(self.resources.documents());
+                epub.languages()
+            }
+            ResourceSource::Mobi(mobi) => mobi.languages(),
+            ResourceSource::Fb2(fb2) => fb2.languages(),
+        };
+        self.with_resources(BookResources(ResourceAccess::Ready(source)))
+    }
+
+    pub fn with_resources(self, resources: BookResources) -> ReadingBook {
+        ReadingBook { text: self, resources }
     }
 }
 
-/// Immutable containers or a deferred fetcher for on-demand binary resources.
+/// Container metadata for independent, on-demand binary reads.
 #[derive(Clone)]
 pub(crate) enum ResourceSource {
     Epub(Arc<EpubProvider>),
     Mobi(Arc<MobiResources>),
     Fb2(Arc<Fb2Resources>),
-    Cached(Arc<cache::CachedResources>),
 }
 
-impl ResourceSource {
-    async fn read_resource(&self, uri: String) -> io::Result<Vec<u8>> {
-        let uri = local_resource_uri("", &uri)?;
-        match self {
-            Self::Epub(epub) => epub.read_bytes_async(&uri).await,
-            Self::Mobi(mobi) => mobi.read_bytes(&uri).await,
-            Self::Fb2(fb2) => fb2.read_bytes(&uri, crate::resources::MAX_BINARY_RESOURCE_BYTES),
-            Self::Cached(cached) => (cached.fetch)(uri).await,
+#[derive(Clone)]
+enum ResourceAccess {
+    Ready(ResourceSource),
+    Deferred(Arc<DeferredResources>),
+}
+
+struct DeferredResources {
+    open: Box<dyn Fn() -> BoxFuture<'static, io::Result<Book>> + Send + Sync>,
+    opened: OnceCell<ResourceSource>,
+}
+
+/// Owns resource access for one opened book, including deferred initialization.
+#[derive(Clone)]
+pub struct BookResources(ResourceAccess);
+
+impl BookResources {
+    pub fn deferred(open: impl Fn() -> BoxFuture<'static, io::Result<Book>> + Send + Sync + 'static) -> Self {
+        Self(ResourceAccess::Deferred(Arc::new(DeferredResources { open: Box::new(open), opened: OnceCell::new() })))
+    }
+
+    pub fn read_resource(&self, uri: String) -> impl Future<Output = io::Result<Vec<u8>>> + Send + 'static {
+        let access = self.0.clone();
+        async move {
+            let uri = local_resource_uri("", &uri)?;
+            let source = match access {
+                ResourceAccess::Ready(source) => source,
+                ResourceAccess::Deferred(deferred) => deferred.opened.get_or_try_init(|| async { (deferred.open)().await?.into_resource_source().await }).await?.clone(),
+            };
+            match source {
+                ResourceSource::Epub(epub) => epub.read_bytes_async(&uri).await,
+                ResourceSource::Mobi(mobi) => mobi.read_bytes(&uri).await,
+                ResourceSource::Fb2(fb2) => fb2.read_bytes(&uri, crate::resources::MAX_BINARY_RESOURCE_BYTES),
+            }
         }
     }
 }
@@ -261,45 +307,29 @@ impl ResourceSource {
 /// Immutable documents and CSS for synchronous consumers, with asynchronous
 /// access to remaining container resources. No rendering engine dependency.
 pub struct ReadingBook {
-    pub resources: PreparedResources,
-    pub document_weights: Vec<u64>,
-    source: ResourceSource,
-    pub toc: Vec<BookTocEntry>,
-    cache_complete: bool,
+    pub text: PreparedText,
+    resources: BookResources,
 }
 
 impl ReadingBook {
-    pub(crate) fn prevent_caching(&mut self) {
-        self.cache_complete = false;
-    }
-
     /// Original OPF paths aligned with the final prepared document list. The
     /// renderer uses these for EPUB CFIs and synthetic addresses otherwise.
     pub fn publication_cfi_bases(&self) -> Option<Vec<Option<String>>> {
-        match &self.source {
-            ResourceSource::Epub(epub) => epub.package.cfi_bases(self.document_uris()),
-            ResourceSource::Mobi(_) | ResourceSource::Fb2(_) => None,
-            ResourceSource::Cached(cached) => cached.cfi_bases.clone(),
-        }
+        self.text.cfi_bases.clone()
     }
 
     /// Language codes declared by the container; an empty list means unspecified.
-    pub fn languages(&self) -> Vec<String> {
-        match &self.source {
-            ResourceSource::Epub(epub) => epub.languages(),
-            ResourceSource::Mobi(mobi) => mobi.languages(),
-            ResourceSource::Fb2(fb2) => fb2.languages(),
-            ResourceSource::Cached(cached) => cached.languages.clone(),
-        }
+    pub fn languages(&self) -> &[String] {
+        &self.text.languages
     }
 
     pub fn document_uris(&self) -> &[String] {
-        self.resources.documents()
+        self.text.resources.documents()
     }
 
     pub fn read_resource(&self, uri: String) -> impl Future<Output = io::Result<Vec<u8>>> + Send + 'static {
-        let prepared = self.resources.read_bytes(&uri);
-        let source = self.source.clone();
+        let prepared = self.text.resources.read_bytes(&uri);
+        let source = self.resources.clone();
         async move {
             match prepared {
                 Ok(bytes) => Ok(bytes),
@@ -357,13 +387,13 @@ mod language_tests {
         let plain = block_on(Book::open_reader(BookFormat::Epub, Cursor::new(bytes.clone())).unwrap().prepare_reading()).unwrap();
         let (profiled, profile) = block_on(Book::open_reader(BookFormat::Epub, Cursor::new(bytes)).unwrap().prepare_reading_profiled()).unwrap();
         assert_eq!(plain.document_uris(), profiled.document_uris());
-        assert_eq!(plain.document_weights, profiled.document_weights);
+        assert_eq!(plain.text.document_weights, profiled.text.document_weights);
         assert_eq!(profile.resources.len(), resources.len());
         assert!(profile.total.active <= profile.total.elapsed);
         for (uri, expected) in resources {
-            assert_eq!(plain.resources.read_bytes(uri).unwrap(), profiled.resources.read_bytes(uri).unwrap());
-            assert_eq!(profiled.resources.read_bytes(uri).unwrap(), expected.as_bytes());
-            assert_eq!(plain.resources.media_type(uri).unwrap(), profiled.resources.media_type(uri).unwrap());
+            assert_eq!(plain.text.resources.read_bytes(uri).unwrap(), profiled.text.resources.read_bytes(uri).unwrap());
+            assert_eq!(profiled.text.resources.read_bytes(uri).unwrap(), expected.as_bytes());
+            assert_eq!(plain.text.resources.media_type(uri).unwrap(), profiled.text.resources.media_type(uri).unwrap());
             let resource = profile.resources.iter().find(|resource| resource.uri == uri).unwrap();
             assert_eq!(resource.timing.output_bytes, expected.len());
             assert!(resource.timing.decode.active <= resource.timing.decode.elapsed);

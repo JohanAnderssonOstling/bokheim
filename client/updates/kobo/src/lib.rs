@@ -10,7 +10,7 @@ pub use host::{Host, UpdateError};
 use fs2::FileExt;
 pub use kobo_package::Release;
 use kobo_package::{APP, RELEASE_API, installed_profile, newer_release_for_model};
-use linux_update_host::TaxonomyHost;
+use native_update_host::TaxonomyHost;
 use reqwest::blocking::Client;
 use semver::Version;
 use std::fs::{self, File, OpenOptions};
@@ -29,6 +29,22 @@ pub struct Installation {
     root: PathBuf,
     pub version: Version,
     taxonomy: Arc<Mutex<Option<TaxonomyHost>>>,
+}
+
+#[derive(Debug)]
+pub enum UninstallError {
+    LauncherUpgradeRequired,
+    LauncherUnavailable,
+    Failed(OperationError),
+}
+
+/// Ask the firmware launcher to uninstall after the application has shut down.
+pub fn request_uninstall() -> Result<(), UninstallError> {
+    if std::env::var("BOKHEIM_KOBO_CAN_UNINSTALL").as_deref() != Ok("1") {
+        return Err(UninstallError::LauncherUpgradeRequired);
+    }
+    let path = std::env::var_os("BOKHEIM_KOBO_EXIT_ACTION_FILE").ok_or(UninstallError::LauncherUnavailable)?;
+    fs::write(path, "uninstall").map_err(|error| UninstallError::Failed(OperationError::operation(error)))
 }
 
 /// Set by the Kobo executable, whose version is the application release version.

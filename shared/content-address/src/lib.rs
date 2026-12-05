@@ -1,25 +1,24 @@
-//! Content-addressed identities shared by storage models and transfer protocols.
+//! Stable book identities and content checksums shared by storage and transfer protocols.
 
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::str::FromStr;
 
 mod book_id;
-pub use book_id::{BookId, InvalidBookId};
+pub use book_id::BookId;
+
+/// Keep human-readable identities as text and persisted identities as bytes.
+fn serialize_identity<S: serde::Serializer>(value: &impl fmt::Display, bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() { serializer.collect_str(value) } else { serializer.serialize_bytes(bytes) }
+}
 
 /// The raw 32-byte BLAKE3 digest. Hexadecimal is only a text representation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContentHash([u8; 32]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidContentHash;
-
-impl fmt::Display for InvalidContentHash {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("content hash requires 32 bytes or 64 lowercase hexadecimal characters")
-    }
+fn invalid_content_hash() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "content hash requires 32 bytes or 64 lowercase hexadecimal characters")
 }
-impl std::error::Error for InvalidContentHash {}
 
 impl ContentHash {
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -48,24 +47,24 @@ impl From<[u8; 32]> for ContentHash {
     }
 }
 impl TryFrom<&[u8]> for ContentHash {
-    type Error = InvalidContentHash;
+    type Error = io::Error;
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        let bytes: [u8; 32] = value.try_into().map_err(|_| InvalidContentHash)?;
+        let bytes: [u8; 32] = value.try_into().map_err(|_| invalid_content_hash())?;
         Ok(Self(bytes))
     }
 }
 impl FromStr for ContentHash {
-    type Err = InvalidContentHash;
+    type Err = io::Error;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        fn digit(byte: u8) -> Result<u8, InvalidContentHash> {
+        fn digit(byte: u8) -> io::Result<u8> {
             match byte {
                 b'0'..=b'9' => Ok(byte - b'0'),
                 b'a'..=b'f' => Ok(byte - b'a' + 10),
-                _ => Err(InvalidContentHash),
+                _ => Err(invalid_content_hash()),
             }
         }
         if value.len() != 64 {
-            return Err(InvalidContentHash);
+            return Err(invalid_content_hash());
         }
         let mut bytes = [0; 32];
         for (output, pair) in bytes.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
@@ -86,7 +85,7 @@ impl fmt::Debug for ContentHash {
 }
 impl serde::Serialize for ContentHash {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serde_transport::text_or_bytes(self, self.as_bytes(), serializer)
+        serialize_identity(self, self.as_bytes(), serializer)
     }
 }
 impl<'de> serde::Deserialize<'de> for ContentHash {
@@ -95,36 +94,13 @@ impl<'de> serde::Deserialize<'de> for ContentHash {
         impl<'de> serde::de::Visitor<'de> for HashVisitor {
             type Value = ContentHash;
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a 32-byte hash or lowercase hexadecimal hash text")
-            }
-            fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-                <ContentHash as serde::Deserialize>::deserialize(deserializer)
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                value.parse().map_err(E::custom)
+                formatter.write_str("a 32-byte hash")
             }
             fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
                 ContentHash::try_from(value).map_err(E::custom)
             }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
-                let mut bytes = [0; 32];
-                for byte in &mut bytes {
-                    *byte = sequence.next_element()?.ok_or_else(|| serde::de::Error::custom("content hash needs 32 bytes"))?;
-                }
-                if sequence.next_element::<u8>()?.is_some() {
-                    return Err(serde::de::Error::custom("content hash needs exactly 32 bytes"));
-                }
-                Ok(ContentHash::from_bytes(bytes))
-            }
-            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
-                self.visit_bytes(&value)
-            }
         }
-        if deserializer.is_human_readable() {
-            deserializer.deserialize_any(HashVisitor)
-        } else {
-            deserializer.deserialize_bytes(HashVisitor)
-        }
+        if deserializer.is_human_readable() { <String as serde::Deserialize>::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom) } else { deserializer.deserialize_bytes(HashVisitor) }
     }
 }
 

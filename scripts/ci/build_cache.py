@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persistent Cargo targets shared by Bokheim checkouts on this machine."""
+"""Cargo targets kept in the source checkout's target directory."""
 import argparse
 import os
 from pathlib import Path
@@ -9,29 +9,15 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def target_directory(platform, root=ROOT, environ=None):
-    environ = os.environ if environ is None else environ
+def target_directory(platform, root=ROOT):
     if not re.fullmatch(r'[a-zA-Z0-9_-]+', platform):
         raise ValueError(f'Invalid build cache platform: {platform}')
-    configured = environ.get('CARGO_TARGET_DIR')
-    if configured:
-        path = Path(configured).expanduser()
-        return (root / path).resolve()
-    # Hosted runners restore this directory with the platform's Actions cache.
-    if environ.get('GITHUB_ACTIONS') == 'true':
-        return root / 'target'
-    cache = environ.get('BOKHEIM_BUILD_CACHE')
-    if cache:
-        base = Path(cache).expanduser()
-    else:
-        user_cache = environ.get('XDG_CACHE_HOME') or environ.get('LOCALAPPDATA')
-        base = (Path(user_cache) if user_cache else Path.home() / '.cache') / 'bokheim' / 'builds'
-    return (base / platform).resolve()
+    return root / 'target'
 
 
 def environment(platform, root=ROOT, environ=None):
     result = dict(os.environ if environ is None else environ)
-    result['CARGO_TARGET_DIR'] = str(target_directory(platform, root, result))
+    result['CARGO_TARGET_DIR'] = str(target_directory(platform, root))
     if platform == 'android':
         result.setdefault('CARGO_PROFILE_RELEASE_LTO', 'thin')
         result.setdefault('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', '16')

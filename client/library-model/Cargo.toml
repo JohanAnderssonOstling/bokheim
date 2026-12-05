@@ -9,13 +9,11 @@ default = ["random-ids"]
 random-ids = ["uuid/v4", "book-model/random-ids"]
 
 [dependencies]
-ui-text = { path = "../../apps/ui-text" }
+unicode-normalization = "=0.1.25"
 blake3 = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 url = "2"
-operation-failure = { path = "../client-protocol/crates/operation-failure" }
+operation-failure = { path = "../operation-failure" }
 content-address = { path = "../../shared/content-address" }
 book-model = { path = "../../shared/book-model", default-features = false }
 uuid = { version = "1", features = ["v5", "serde"] }
-
-pdf-view-common = { path = "../../shared/pdf-view-common" }

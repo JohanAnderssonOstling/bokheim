@@ -1,0 +1,1377 @@
+{
+  "description": "Nineteen approved conceptual category splits at the original hierarchy level. Each code row keeps a single owner; only geography and the two political Reference/Essays mappings change owners. Ambiguous legacy combined IDs resolve to the unchanged broader parent; the retired Geography & Travel root resolves to Geography, matching its owned codes. Existing replacement IDs and their subtrees are retained.",
+  "database_sha256": "876e088d483fbfa2bed5809160fe0c51bf08e68ce6f1a605517c78158c5dbb5d",
+  "aliases_sha256": "c64ff7c90e73b74155fb4a2a1d44034114cba1beb80952c3d76e8d09b4986496",
+  "baseline_sequence": 60257,
+  "splits": [
+    {
+      "old_id": 2368,
+      "old_label": "Geography & Travel",
+      "parents": [],
+      "fallback_id": 2382,
+      "owned_mappings_before": {
+        "lcc_selector": [
+          [
+            2368,
+            "GA"
+          ]
+        ],
+        "lcc_range": [
+          [
+            2368,
+            "GA",
+            1.0,
+            "[]",
+            "GA",
+            1776.0,
+            "[]"
+          ],
+          [
+            2368,
+            "GD",
+            null,
+            "[]",
+            "GD",
+            null,
+            "[]"
+          ],
+          [
+            2368,
+            "GF",
+            null,
+            "[]",
+            "GF",
+            null,
+            "[]"
+          ]
+        ],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Geography",
+          "children": [
+            2369,
+            2406,
+            2377,
+            2382,
+            2397,
+            2398,
+            2408,
+            2421,
+            2407
+          ],
+          "reuse_id": 2382,
+          "id": 2382,
+          "before_label": "Geography",
+          "children_before": {
+            "2369": [
+              [
+                2368,
+                0
+              ]
+            ],
+            "2406": [
+              [
+                2368,
+                0
+              ]
+            ],
+            "2377": [
+              [
+                2368,
+                0
+              ],
+              [
+                4809,
+                1
+              ]
+            ],
+            "2382": [
+              [
+                2368,
+                0
+              ]
+            ],
+            "2397": [
+              [
+                2368,
+                0
+              ]
+            ],
+            "2398": [
+              [
+                2368,
+                0
+              ]
+            ],
+            "2408": [
+              [
+                2368,
+                0
+              ],
+              [
+                4810,
+                2
+              ]
+            ],
+            "2421": [
+              [
+                2368,
+                0
+              ],
+              [
+                4809,
+                1
+              ]
+            ],
+            "2407": [
+              [
+                2368,
+                0
+              ]
+            ]
+          },
+          "owned_mappings": "all"
+        },
+        {
+          "label": "Travel",
+          "children": [
+            2426
+          ],
+          "reuse_id": 2426,
+          "id": 2426,
+          "before_label": "Travel",
+          "children_before": {
+            "2426": [
+              [
+                2368,
+                0
+              ]
+            ]
+          },
+          "owned_mappings": []
+        }
+      ]
+    },
+    {
+      "old_id": 54975,
+      "old_label": "Education & Social Science",
+      "parents": [
+        [
+          3212,
+          0
+        ]
+      ],
+      "fallback_id": 3212,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Education",
+          "children": [
+            2204
+          ],
+          "id": 60258,
+          "children_before": {
+            "2204": [
+              [
+                54975,
+                21
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Social Science",
+          "children": [
+            3256
+          ],
+          "id": 60259,
+          "children_before": {
+            "3256": [
+              [
+                54975,
+                37
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 54968,
+      "old_label": "Science & Health",
+      "parents": [
+        [
+          3212,
+          0
+        ]
+      ],
+      "fallback_id": 3212,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Science",
+          "children": [
+            3234,
+            3254
+          ],
+          "id": 60260,
+          "children_before": {
+            "3234": [
+              [
+                54968,
+                15
+              ]
+            ],
+            "3254": [
+              [
+                54968,
+                35
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Health",
+          "children": [
+            3243
+          ],
+          "id": 60261,
+          "children_before": {
+            "3243": [
+              [
+                54968,
+                24
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 54993,
+      "old_label": "Research & Assessment",
+      "parents": [
+        [
+          2169,
+          0
+        ]
+      ],
+      "fallback_id": 2169,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Research",
+          "children": [
+            51356,
+            2295
+          ],
+          "reuse_id": 51356,
+          "id": 51356,
+          "before_label": "Research",
+          "children_before": {
+            "51356": [
+              [
+                54993,
+                0
+              ]
+            ],
+            "2295": [
+              [
+                54993,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Assessment",
+          "children": [
+            2201
+          ],
+          "reuse_id": 2201,
+          "id": 2201,
+          "before_label": "Assessment",
+          "children_before": {
+            "2201": [
+              [
+                54993,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55002,
+      "old_label": "Writing & Publishing",
+      "parents": [
+        [
+          3702,
+          0
+        ]
+      ],
+      "fallback_id": 3702,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Writing",
+          "children": [
+            3837
+          ],
+          "reuse_id": 3837,
+          "id": 3837,
+          "before_label": "Writing",
+          "children_before": {
+            "3837": [
+              [
+                55002,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Publishing",
+          "children": [
+            3819
+          ],
+          "reuse_id": 3819,
+          "id": 3819,
+          "before_label": "Publishing Industry",
+          "children_before": {
+            "3819": [
+              [
+                55002,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55001,
+      "old_label": "Reading & Literacy",
+      "parents": [
+        [
+          3702,
+          0
+        ]
+      ],
+      "fallback_id": 3702,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Reading",
+          "children": [
+            3820,
+            3821
+          ],
+          "id": 60262,
+          "children_before": {
+            "3820": [
+              [
+                55001,
+                0
+              ]
+            ],
+            "3821": [
+              [
+                55001,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Literacy",
+          "children": [
+            3788
+          ],
+          "reuse_id": 3788,
+          "id": 3788,
+          "before_label": "Literacy",
+          "children_before": {
+            "3788": [
+              [
+                55001,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 54989,
+      "old_label": "Safety & Defense",
+      "parents": [
+        [
+          1,
+          0
+        ]
+      ],
+      "fallback_id": 1,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Safety",
+          "children": [
+            5475,
+            313,
+            345
+          ],
+          "id": 60263,
+          "children_before": {
+            "5475": [
+              [
+                5464,
+                0
+              ],
+              [
+                54989,
+                2
+              ]
+            ],
+            "313": [
+              [
+                54989,
+                1
+              ]
+            ],
+            "345": [
+              [
+                54989,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Defense",
+          "children": [
+            394,
+            53070
+          ],
+          "id": 60264,
+          "children_before": {
+            "394": [
+              [
+                54989,
+                1
+              ]
+            ],
+            "53070": [
+              [
+                54989,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55050,
+      "old_label": "Sports & Outdoors",
+      "parents": [
+        [
+          4628,
+          0
+        ]
+      ],
+      "fallback_id": 4628,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Sports",
+          "children": [
+            4668,
+            13641,
+            13642
+          ],
+          "reuse_id": 13641,
+          "id": 13641,
+          "before_label": "Sports",
+          "children_before": {
+            "4668": [
+              [
+                55050,
+                1
+              ]
+            ],
+            "13641": [
+              [
+                55050,
+                0
+              ]
+            ],
+            "13642": [
+              [
+                55050,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Outdoors",
+          "children": [
+            4660,
+            13644,
+            4666
+          ],
+          "id": 60265,
+          "children_before": {
+            "4660": [
+              [
+                55050,
+                1
+              ]
+            ],
+            "13644": [
+              [
+                55050,
+                0
+              ]
+            ],
+            "4666": [
+              [
+                55050,
+                1
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 4751,
+      "old_label": "Libraries & Archives",
+      "parents": [
+        [
+          4671,
+          0
+        ]
+      ],
+      "fallback_id": 4671,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Libraries",
+          "children": [
+            4736,
+            4742,
+            4748
+          ],
+          "id": 60266,
+          "children_before": {
+            "4736": [
+              [
+                4751,
+                0
+              ]
+            ],
+            "4742": [
+              [
+                4751,
+                0
+              ]
+            ],
+            "4748": [
+              [
+                4751,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Archives",
+          "children": [
+            4699
+          ],
+          "id": 60267,
+          "children_before": {
+            "4699": [
+              [
+                4751,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55051,
+      "old_label": "Performance & Amusement",
+      "parents": [
+        [
+          4628,
+          0
+        ]
+      ],
+      "fallback_id": 4628,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Performance",
+          "children": [
+            4662,
+            4663,
+            4646,
+            4648
+          ],
+          "id": 60268,
+          "children_before": {
+            "4662": [
+              [
+                55051,
+                1
+              ]
+            ],
+            "4663": [
+              [
+                55051,
+                1
+              ]
+            ],
+            "4646": [
+              [
+                55051,
+                1
+              ]
+            ],
+            "4648": [
+              [
+                55051,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Amusement Parks",
+          "children": [
+            13643
+          ],
+          "reuse_id": 13643,
+          "id": 13643,
+          "before_label": "Amusement Parks",
+          "children_before": {
+            "13643": [
+              [
+                55051,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55009,
+      "old_label": "Family & Parenting",
+      "parents": [
+        [
+          5241,
+          0
+        ]
+      ],
+      "fallback_id": 5241,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Family",
+          "children": [
+            51347,
+            5806,
+            5808,
+            51362,
+            5807,
+            5804,
+            5242
+          ],
+          "id": 60269,
+          "children_before": {
+            "51347": [
+              [
+                55009,
+                0
+              ]
+            ],
+            "5806": [
+              [
+                55009,
+                0
+              ]
+            ],
+            "5808": [
+              [
+                55009,
+                0
+              ]
+            ],
+            "51362": [
+              [
+                55009,
+                0
+              ]
+            ],
+            "5807": [
+              [
+                55009,
+                0
+              ]
+            ],
+            "5804": [
+              [
+                55009,
+                0
+              ]
+            ],
+            "5242": [
+              [
+                55009,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Parenting",
+          "children": [
+            5802
+          ],
+          "reuse_id": 5802,
+          "id": 5802,
+          "before_label": "Parenting",
+          "children_before": {
+            "5802": [
+              [
+                55009,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55008,
+      "old_label": "Romance & Partnership",
+      "parents": [
+        [
+          5241,
+          0
+        ]
+      ],
+      "fallback_id": 5241,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Romance",
+          "children": [
+            12286,
+            5803
+          ],
+          "id": 60270,
+          "children_before": {
+            "12286": [
+              [
+                5252,
+                0
+              ],
+              [
+                55008,
+                1
+              ]
+            ],
+            "5803": [
+              [
+                55008,
+                0
+              ],
+              [
+                5252,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Partnership",
+          "children": [
+            12287,
+            12288,
+            4774
+          ],
+          "id": 60271,
+          "children_before": {
+            "12287": [
+              [
+                5252,
+                0
+              ],
+              [
+                55008,
+                1
+              ]
+            ],
+            "12288": [
+              [
+                5252,
+                0
+              ],
+              [
+                55008,
+                1
+              ]
+            ],
+            "4774": [
+              [
+                5609,
+                0
+              ],
+              [
+                5252,
+                1
+              ],
+              [
+                55008,
+                2
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55017,
+      "old_label": "Education & Popular Works",
+      "parents": [
+        [
+          4779,
+          0
+        ]
+      ],
+      "fallback_id": 4779,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Education",
+          "children": [
+            4899,
+            13535,
+            13558,
+            13544
+          ],
+          "reuse_id": 4899,
+          "id": 4899,
+          "before_label": "Education",
+          "children_before": {
+            "4899": [
+              [
+                55017,
+                1
+              ]
+            ],
+            "13535": [
+              [
+                55017,
+                19
+              ]
+            ],
+            "13558": [
+              [
+                55017,
+                42
+              ]
+            ],
+            "13544": [
+              [
+                55017,
+                28
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Popular Science",
+          "children": [
+            13548,
+            13524,
+            13562,
+            13547
+          ],
+          "id": 60272,
+          "children_before": {
+            "13548": [
+              [
+                55017,
+                32
+              ]
+            ],
+            "13524": [
+              [
+                55017,
+                8
+              ]
+            ],
+            "13562": [
+              [
+                55017,
+                46
+              ]
+            ],
+            "13547": [
+              [
+                55017,
+                31
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 54979,
+      "old_label": "Diagnosis & Technology",
+      "parents": [
+        [
+          2535,
+          0
+        ]
+      ],
+      "fallback_id": 2535,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Diagnosis",
+          "children": [
+            2591
+          ],
+          "reuse_id": 2591,
+          "id": 2591,
+          "before_label": "Medical Diagnosis",
+          "children_before": {
+            "2591": [
+              [
+                54979,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Medical Technology",
+          "children": [
+            2705,
+            2706,
+            2721,
+            2848
+          ],
+          "id": 60273,
+          "children_before": {
+            "2705": [
+              [
+                54979,
+                1
+              ]
+            ],
+            "2706": [
+              [
+                54979,
+                1
+              ]
+            ],
+            "2721": [
+              [
+                54979,
+                1
+              ]
+            ],
+            "2848": [
+              [
+                54979,
+                1
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 54984,
+      "old_label": "Diseases & Infection",
+      "parents": [
+        [
+          2535,
+          0
+        ]
+      ],
+      "fallback_id": 2535,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Diseases",
+          "children": [
+            2597,
+            2704,
+            2800
+          ],
+          "reuse_id": 2597,
+          "id": 2597,
+          "before_label": "Diseases",
+          "children_before": {
+            "2597": [
+              [
+                54984,
+                1
+              ]
+            ],
+            "2704": [
+              [
+                54984,
+                1
+              ]
+            ],
+            "2800": [
+              [
+                54984,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Infection Control",
+          "children": [
+            2703
+          ],
+          "reuse_id": 2703,
+          "id": 2703,
+          "before_label": "Infection Control",
+          "children_before": {
+            "2703": [
+              [
+                54984,
+                1
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 54997,
+      "old_label": "Sources & Methods",
+      "parents": [
+        [
+          3319,
+          0
+        ]
+      ],
+      "fallback_id": 3319,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Sources",
+          "children": [
+            10285
+          ],
+          "id": 60274,
+          "children_before": {
+            "10285": [
+              [
+                54997,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Methods",
+          "children": [
+            3514,
+            13687,
+            10451
+          ],
+          "reuse_id": 10451,
+          "id": 10451,
+          "before_label": "Methods",
+          "children_before": {
+            "3514": [
+              [
+                54997,
+                0
+              ]
+            ],
+            "13687": [
+              [
+                54997,
+                0
+              ]
+            ],
+            "10451": [
+              [
+                54997,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 55020,
+      "old_label": "Research & Reference",
+      "parents": [
+        [
+          5055,
+          0
+        ]
+      ],
+      "fallback_id": 5055,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Research",
+          "children": [
+            5509,
+            5520
+          ],
+          "id": 60275,
+          "children_before": {
+            "5509": [
+              [
+                55020,
+                1
+              ]
+            ],
+            "5520": [
+              [
+                55020,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Reference",
+          "children": [
+            5498,
+            12245
+          ],
+          "reuse_id": 12245,
+          "id": 12245,
+          "before_label": "Reference",
+          "children_before": {
+            "5498": [
+              [
+                55020,
+                1
+              ]
+            ],
+            "12245": [
+              [
+                55020,
+                1
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 54953,
+      "old_label": "Development & Behavior",
+      "parents": [
+        [
+          5381,
+          0
+        ]
+      ],
+      "fallback_id": 5381,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Developmental",
+          "children": [
+            5391
+          ],
+          "reuse_id": 5391,
+          "id": 5391,
+          "before_label": "Developmental",
+          "children_before": {
+            "5391": [
+              [
+                54953,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "label": "Comparative",
+          "children": [
+            5383
+          ],
+          "reuse_id": 5383,
+          "id": 5383,
+          "before_label": "Comparative Animal Psychology",
+          "children_before": {
+            "5383": [
+              [
+                54953,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 5697,
+      "old_label": "History & Reference",
+      "parents": [
+        [
+          5326,
+          0
+        ]
+      ],
+      "fallback_id": 5326,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [
+          [
+            5697,
+            "POL018000"
+          ],
+          [
+            5697,
+            "POL032000"
+          ]
+        ],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "label": "Reference",
+          "children": [],
+          "id": 60276,
+          "children_before": {},
+          "owned_mappings": [
+            [
+              "bisac_selector",
+              "POL018000"
+            ]
+          ]
+        },
+        {
+          "label": "Essays",
+          "children": [],
+          "id": 60277,
+          "children_before": {},
+          "owned_mappings": [
+            [
+              "bisac_selector",
+              "POL032000"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -33,13 +33,12 @@
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" />
         </provider>
-        <service android:name=".AudiobookService"
+        <service android:name=".PlaybackService"
             android:foregroundServiceType="mediaPlayback" android:exported="true" android:stopWithTask="true">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
-        <service android:name=".SpeechService" android:foregroundServiceType="mediaPlayback" android:exported="false" android:stopWithTask="true" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|keyboardHidden|screenSize|density|uiMode"

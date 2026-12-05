@@ -13,22 +13,15 @@ impl Database {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let book_ids = serde_json::to_string(ids).map_err(DatabaseError::operation)?;
+        let book_ids = serde_json::to_string(ids)?;
         let mut cards = Vec::with_capacity(ids.len());
         self.connection.load_book_cards(&book_ids, |row| {
             cards.push(super::rows::read_book_card_row(row)?);
             Ok(())
         })?;
         if cards.len() != ids.len() {
-            return Err(DatabaseError::message("a browsed book disappeared before its card was loaded"));
+            return Err(DatabaseError::from("a browsed book disappeared before its card was loaded"));
         }
         Ok(cards)
     }
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn load_cards(ids: &[i64]) -> Vec<BookCardRow>;
-    arguments (Vec<i64>,) = (ids.to_vec(),);
-    execute database, arguments => database.load_cards(&arguments.0);
 }

@@ -35,7 +35,7 @@ fn put_work(out: &Connection, (id, title, codes): (i64, String, BTreeSet<String>
         .map(|notation| Classification {
             notation,
             scheme: ClassificationScheme::LibraryOfCongress,
-            source: ClassificationSource::Work,
+            source: EvidenceScope::Work,
             evidence: vec![ClassificationEvidence {
                 method: ClassificationMethod::TitleAuthor { provider: ClassificationProvider::OpenLibraryWork, record_id: work.clone() },
                 isbn13: String::new(),
@@ -57,11 +57,11 @@ pub fn index_work_classifications(snapshot: &Path, answers: &Path) -> Result<ser
     let out = Connection::open(answers).map_err(error)?;
     crate::snapshot::require_separate(&out, snapshot, "work index input")?;
     if crate::snapshot::is_update(&out)? {
-        return Err(MetadataError("work indexing requires a full answer database".into()));
+        return Err(MetadataError::from("work indexing requires a full answer database"));
     }
     let (version, date): (i64, String) = out.query_row("SELECT schema_version,dump_date FROM snapshot WHERE singleton=1", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(error)?;
     if version != schema::ANSWER_VERSION || date != resolver.state.snapshot.dump_date {
-        return Err(MetadataError("work indexing requires the original imported dump date and answer schema".into()));
+        return Err(MetadataError::from("work indexing requires the original imported dump date and answer schema"));
     }
     out.busy_timeout(Duration::from_secs(30)).map_err(error)?;
     out.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE").map_err(error)?;

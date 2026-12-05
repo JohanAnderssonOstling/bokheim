@@ -1,13 +1,33 @@
+use ui_components::{normal_button, primary_button, content_button};
 use gpui::{Context, Div, Entity, FocusHandle, Focusable, FontWeight, Render, TextAlign, Window, div, prelude::*, px, rems};
 use gpui_component::{
     Disableable, Icon,
     input::{Input, InputContentType, InputEvent, InputState},
 };
-use kobo_device::wifi::{Network, Phase, Request, Security, Snapshot};
+use kobo_device::wifi::{Network, Phase, Request, Security, Snapshot, WifiError, WifiFailure};
 use ui_components as components;
+use ui_components::Button;
 use ui_text::text;
 
 use super::device_button;
+
+/// Wi-Fi failures need recovery steps that work while the device is offline.
+fn wifi_error_message(error: &WifiError) -> &'static str {
+    log::warn!("Wi-Fi request failed: {error}");
+    match error.failure {
+        Some(WifiFailure::InvalidPassword) => text!(common::enter_the_network_password_using_8_to_63_standard_keyboard_characters),
+        Some(WifiFailure::AuthenticationFailed) => text!(common::wi_fi_password_rejected_check_the_network_password_and_retry),
+        Some(WifiFailure::UnsupportedSecurity) => text!(common::this_network_s_security_type_isn_t_supported_try_another_network),
+        Some(WifiFailure::NetworkGone) => text!(common::wi_fi_network_unavailable_tap_refresh_and_choose_another_network),
+        Some(WifiFailure::InvalidNetworkName) => text!(common::enter_a_network_name_if_you_ve_already_entered_one_try_a),
+        Some(WifiFailure::ScanTimedOut) => text!(common::wi_fi_scan_timed_out_tap_refresh_to_retry),
+        Some(WifiFailure::NoAddress) => text!(common::couldn_t_get_a_network_address_reconnect_or_check_your_router),
+        Some(WifiFailure::ConnectTimedOut) => text!(common::wi_fi_connection_timed_out_check_the_password_move_closer_to_the),
+        Some(WifiFailure::Sleeping) => text!(common::wi_fi_is_unavailable_during_sleep_wake_the_device_and_retry),
+        Some(WifiFailure::PowerControlUnavailable) => text!(common::couldn_t_switch_wi_fi_on_or_off_use_the_device_s),
+        None => text!(common::couldn_t_update_wi_fi_retry_or_restart_the_app),
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum Operation {
@@ -106,7 +126,7 @@ impl WifiPanel {
                 || self.snapshot.power_available != snapshot.power_available
                 || !network_rows(&self.snapshot).iter().map(NetworkRow::visible).eq(network_rows(&snapshot).iter().map(NetworkRow::visible)));
         if self.snapshot.error != snapshot.error || snapshot.error.is_none() {
-            self.error = snapshot.error.as_ref().map(|error| components::wifi_error_message(error).to_owned());
+            self.error = snapshot.error.as_ref().map(|error| wifi_error_message(error).to_owned());
         }
         if snapshot.phase == Phase::Connected && self.selected.as_ref().is_some_and(|network| snapshot.network.as_deref() == Some(network.name().as_str())) {
             self.clear_entry(window, cx);
@@ -249,7 +269,7 @@ impl WifiPanel {
                     _ => None,
                 };
                 if let Some(error) = error {
-                    panel.error = Some(components::wifi_error_message(error).to_owned());
+                    panel.error = Some(wifi_error_message(error).to_owned());
                     if panel.open && panel.selected.is_some() {
                         panel.password.update(cx, |input, cx| input.focus(window, cx));
                     }
@@ -283,7 +303,7 @@ impl WifiPanel {
             status = status.child(Icon::empty().path("icons/chevron-right.svg").size(px(16.0)));
         }
         let name = row.name.clone();
-        components::base_button(format!("wifi-network-{name}-{security:?}"))
+        content_button(format!("wifi-network-{name}-{security:?}"))
             .aria_label(if connecting {
                 format!("{name} · {}", text!(device::connecting))
             } else if connected {
@@ -291,8 +311,6 @@ impl WifiPanel {
             } else {
                 name
             })
-            .ghost()
-            .no_fill()
             .min_h(px(52.0))
             .h_auto()
             .w_full()
@@ -342,9 +360,7 @@ impl Render for WifiPanel {
             .border_b_1()
             .border_color(theme.rule)
             .child(
-                components::base_button("wifi-power")
-                    .ghost()
-                    .no_fill()
+                content_button("wifi-power")
                     .border_0()
                     .px_0()
                     .min_h(px(36.0))
@@ -369,7 +385,7 @@ impl Render for WifiPanel {
                     .mt(px(18.0))
                     .flex()
                     .justify_end()
-                    .child(components::base_button("wifi-retry").label(text!(common::retry)).no_fill().min_h(px(40.0)).disabled(self.reading).on_click(cx.listener(|panel, _, window, cx| panel.run(Request::Status, window, cx)))),
+                    .child(normal_button("wifi-retry").label(text!(common::retry)).min_h(px(40.0)).disabled(self.reading).on_click(cx.listener(|panel, _, window, cx| panel.run(Request::Status, window, cx)))),
             );
         } else if let Some(network) = form {
             body = body
@@ -396,16 +412,14 @@ impl Render for WifiPanel {
                         .items_center()
                         .justify_end()
                         .gap(px(10.0))
-                        .child(components::base_button("wifi-back").label(text!(common::back)).ghost().no_fill().min_h(px(40.0)).on_click(cx.listener(|panel, _, window, cx| {
+                        .child(normal_button("wifi-back").label(text!(common::back)).min_h(px(40.0)).on_click(cx.listener(|panel, _, window, cx| {
                             panel.clear_entry(window, cx);
                             panel.error = None;
                             cx.notify();
                         })))
                         .child(
-                            components::base_button("wifi-join")
+                            primary_button("wifi-join")
                                 .label(text!(device::connect))
-                                .primary()
-                                .no_fill()
                                 .min_h(px(40.0))
                                 .border_2()
                                 .border_color(theme.text)
@@ -449,7 +463,7 @@ impl Render for WifiPanel {
                         .text_size(px(14.0))
                         .text_color(theme.text_muted)
                         .when(target.is_some(), |status| {
-                            status.child(components::base_button("wifi-cancel-connect").label(text!(common::cancel)).ghost().no_fill().min_h(px(28.0)).on_click(cx.listener(|panel, _, window, cx| {
+                            status.child(normal_button("wifi-cancel-connect").label(text!(common::cancel)).min_h(px(28.0)).on_click(cx.listener(|panel, _, window, cx| {
                                 panel.clear_entry(window, cx);
                                 panel.run(Request::Disconnect, window, cx);
                             })))

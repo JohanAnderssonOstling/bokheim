@@ -3,11 +3,11 @@
 
 use book_content::{Book, BookFormat as ContainerFormat, DeclaredMetadata};
 use book_content::{IdentifierScheme, MetadataCredit, MetadataProperty};
-use book_model::{AUTHOR_MARC_RELATOR_CODE, BookFormat, BookMetadata, BookMetadataError, BookRecord, BookSubject, BookTocEntry, Contributor, Identifier, LanguageTag, Scheme, Scope, marc_relator_code_from_metadata_role, unique_book_year};
+use book_model::{AUTHOR_MARC_RELATOR_CODE, BookFormat, BookMetadata, BookRecord, BookSubject, BookTocEntry, Contributor, Identifier, LanguageTag, Scheme, Scope, marc_relator_code_from_metadata_role, unique_book_year};
 use book_normalization::{isbn_from_filename, unusable_filename_title};
 use client_platform_runtime::filesystem as fs;
 use regex::Regex;
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -125,10 +125,10 @@ fn sanitize_toc_entry(entry: BookTocEntry, depth: usize, count: &mut usize) -> O
         (!value.is_empty() && value.len() <= MAX_TOC_TEXT_BYTES && !value.chars().any(char::is_control)).then(|| value.split_whitespace().collect::<Vec<_>>().join(" "))
     };
     let title = valid_text(entry.title)?;
-    let target = valid_text(entry.target).unwrap_or_default();
+    let target = match entry.target { book_model::BookLocation::Document(href) => valid_text(href).unwrap_or_default().into(), target => target };
     *count += 1;
     let children = entry.children.into_iter().filter_map(|entry| sanitize_toc_entry(entry, depth + 1, count)).collect();
-    Some(BookTocEntry { title, target, children })
+    Some(BookTocEntry { title, target: target.into(), children })
 }
 
 /// Reads all metadata relevant to indexing. Formats without useful embedded
@@ -144,7 +144,7 @@ fn fallback_metadata(path: &Path) -> BookRecord {
     BookRecord { metadata: book_model::BookDetails { title, subtitle: None, contributors: Vec::new(), book: Default::default() }, description: String::new() }
 }
 
-fn author_credit(name: String) -> Result<Contributor, BookMetadataError> {
+fn author_credit(name: String) -> io::Result<Contributor> {
     Contributor::new(name, AUTHOR_MARC_RELATOR_CODE)
 }
 
@@ -321,7 +321,7 @@ fn metadata_from_declared(path: &Path, metadata: DeclaredMetadata) -> MetadataRe
             }
             Some(Identifier::new(value, scheme, Scope::Book).map_err(Into::into))
         })
-        .collect::<Result<Vec<_>, BookMetadataError>>()?;
+        .collect::<io::Result<Vec<_>>>()?;
     let contributor = |creator: MetadataCredit| Contributor::new(creator.name, marc_relator_code_from_metadata_role(creator.role.as_str())).ok();
     let non_author_contributors =
         metadata.contributors.into_iter().chain(metadata.creators.into_iter().filter(|creator| marc_relator_code_from_metadata_role(creator.role.as_str()) != AUTHOR_MARC_RELATOR_CODE)).filter_map(contributor).collect::<Vec<_>>();
@@ -435,18 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn reader_metadata_keeps_navigation_and_declared_facts_without_page_evidence() {
-        let bytes = include_bytes!("../tests/fixtures/back-matter-evidence.epub");
-        let full = inspect_epub_reader(Path::new("book.epub"), std::io::Cursor::new(bytes.to_vec())).unwrap();
-        let light = inspect_epub_metadata_reader(Path::new("book.epub"), std::io::Cursor::new(bytes.to_vec())).unwrap();
-        assert_eq!(light.metadata.title, full.metadata.title);
-        assert_eq!(light.toc, full.toc);
-        assert!(light.metadata.book.identifiers.is_empty(), "page-only ISBN evidence must stay out of package inspection");
-        assert!(!full.metadata.book.identifiers.is_empty());
-        assert!(!light.metadata.book.subjects.iter().any(|subject| subject.source().starts_with("inspection:local-cip:")));
-    }
-
-    #[test]
     fn malformed_optional_languages_do_not_reject_epub() {
         let bytes = include_bytes!("../tests/fixtures/malformed-language.epub").to_vec();
         let inspected = inspect_epub_reader(Path::new("book.epub"), std::io::Cursor::new(bytes)).unwrap();
@@ -476,20 +464,6 @@ pub fn inspect_epub_pages_reader<R: Read + Seek + Send + 'static>(source_name: &
     book.book.identifiers.clear();
     inspect_epub_pages(&mut provider, &mut book);
     Ok(book)
-}
-
-/// Package metadata and navigation only; page inspection is a separate stage.
-pub fn inspect_epub_metadata_with_toc(path: &Path) -> MetadataResult<InspectedEpub> {
-    inspect_epub_metadata_reader(path, fs::open(path)?)
-}
-
-/// Package facts and navigation for external-reader imports. Copyright-page
-/// evidence remains part of full inspection, not this admission contract.
-pub fn inspect_epub_metadata_reader<R: Read + Seek + Send + 'static>(source_name: &Path, reader: R) -> MetadataResult<InspectedEpub> {
-    let mut provider = Book::open_reader(ContainerFormat::Epub, reader)?;
-    let metadata = metadata_from_book(source_name, &mut provider)?;
-    let toc = sanitize_toc_entries(provider.toc()?.unwrap_or_default());
-    Ok(InspectedEpub { metadata, toc, timings: EpubInspectionTimings::default() })
 }
 
 #[cfg(test)]
@@ -548,4 +522,4 @@ mod title_tests {
 }
 
 mod pdf_annotation_export;
-pub use pdf_annotation_export::{PreparedPdfAnnotationExport, prepare_pdf_annotation_export};
+pub use pdf_annotation_export::write_pdf_annotations;

@@ -10,8 +10,7 @@ thumbnail-contract = { path = "../../shared/thumbnail-contract" }
 book-model = { path = "../../shared/book-model" }
 content-address = { path = "../../shared/content-address" }
 update-protocol = { path = "../../shared/update-protocol" }
-client-protocol = { path = "../client-protocol" }
-client-platform-runtime = { path = "../platforms/runtime" }
+client-platform-runtime-core = { path = "../platforms/runtime/crates/core" }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 uuid = { version = "1", features = ["v4"] }

@@ -20,7 +20,7 @@ function directPlayer(t, renew) {
     const released = [];
     t.mock.method(globalThis, 'fetch', async (url, options) => { released.push([url, options.method]); return {}; });
     const config = {url: 'https://audio.invalid/api/playback/old', expires_in_seconds: 900, content_hash: 'revision'};
-    const player = new BrowserAudio(config.url, new Uint8Array(), {title: 'Direct'}, 60, () => {}, config, renew);
+    const player = new BrowserAudio(config.url, new Uint8Array(), {title: 'Direct'}, 60, () => {}, null, config, renew);
     player.audio.dispatchEvent(new Event('loadedmetadata'));
     player.validUntil = 0;
     return {player, released, config};
@@ -170,7 +170,7 @@ test('autoplay rejection permits a later user gesture and browsers without Media
     await Promise.resolve();
     assert.match(player.takeError(), /Tap Play/);
     player.audio.play = AudioStub.prototype.play;
-    player.toggle();
+    player.play();
     assert.equal(player.playing(), true);
     player.dispose();
 });

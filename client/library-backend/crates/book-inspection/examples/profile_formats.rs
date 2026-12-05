@@ -1,12 +1,12 @@
 //! Read-only native MOBI/MP3 ingestion profile: paths on stdin, JSON on stdout.
 use book_inspection::{InspectedBook, MetadataResult};
 use content_address::BookId;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 struct ProfileLogger;
@@ -67,7 +67,7 @@ fn mobi(path: &Path, stages: &mut Map<String, Value>) -> MetadataResult<(BookId,
     let timings = Arc::new(IoTimings::default());
     let started = Instant::now();
     let (hash, _) = content_address::hash_reader_with_size(&mut Measured { reader: &mut file, timings: timings.clone() })?;
-    let id = BookId::from(hash);
+    let id = BookId::from_initial_content((hash).into());
     stages.insert("checksum".into(), phase(started, &timings));
     file.rewind()?;
     let timings = Arc::new(IoTimings::default());
@@ -85,10 +85,10 @@ fn mp3(path: &Path, stages: &mut Map<String, Value>) -> MetadataResult<(BookId, 
     let started = Instant::now();
     let content = audiobook_folder::folder_content_with_reader(path, &tracks, |path| Ok(Measured { reader: File::open(path)?, timings: timings.clone() }))?;
     stages.insert("content_hash".into(), phase(started, &timings));
-    let id = BookId::from(content.checksum);
+    let id = BookId::from_initial_content((content.checksum).into());
     let timings = Arc::new(IoTimings::default());
     let started = Instant::now();
-    let book = book_inspection::inspect_audiobook_folder_content(path, path, id, &content.tracks, &tracks, |path| Ok(Measured { reader: File::open(path)?, timings: timings.clone() }))?;
+    let book = book_inspection::inspect_audiobook_folder_content(path, path, &content.tracks, &tracks, |path| Ok(Measured { reader: File::open(path)?, timings: timings.clone() }))?;
     stages.insert("inspection".into(), phase(started, &timings));
     if std::env::var_os("BOKHEIM_PROFILE_TRANSPORT").is_some() {
         let started = Instant::now();

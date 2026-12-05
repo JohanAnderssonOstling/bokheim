@@ -1,6 +1,6 @@
 [package]
 name = "desktop-gpui"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 license.workspace = true
 
@@ -21,7 +21,7 @@ desktop = [
     "dep:image",
     "dep:tokio",
     "dep:update-client",
-    "dep:linux-update-host",
+    "dep:native-update-host",
     "browser-ui/filesystem-libraries",
 ]
 # Flatpak installs PDFium as /app/lib/libpdfium.so. Keep this separate from the
@@ -32,7 +32,7 @@ flatpak = ["desktop", "reader-ui/packaged-pdfium", "application-shell/packaged-p
 # to turn a page on a touchscreen reader.
 kobo = ["mobile", "dep:gpui_kobo", "dep:kobo-device", "dep:kobo-update", "browser-ui/kobo", "reader-ui/kobo", "application-shell/kobo", "http-response/bundled-roots"]
 mobile = ["browser-ui/mobile", "reader-ui/mobile", "application-shell/mobile", "ui-components/mobile"]
-android = ["mobile", "browser-ui/graph", "reader-ui/image-zoom", "browser-ui/filesystem-libraries", "reader-ui/native-tts", "dep:reader-speech", "dep:audiobook-player", "dep:gpui_android", "dep:gpui_platform", "dep:update-client", "dep:linux-update-host"]
+android = ["mobile", "browser-ui/graph", "reader-ui/image-zoom", "browser-ui/filesystem-libraries", "reader-ui/native-tts", "dep:reader-speech", "dep:audiobook-player", "dep:gpui_android", "dep:gpui_platform", "dep:update-client", "dep:native-update-host"]
 
 [[bin]]
 name = "bokheim"
@@ -45,7 +45,7 @@ path = "src/bin/desktop-gpui-kobo.rs"
 required-features = ["kobo"]
 
 [dependencies]
-operation-failure = { path = "../../client/client-protocol/crates/operation-failure" }
+operation-failure = { path = "../../client/operation-failure" }
 app-preferences = { path = "../../client/preferences", features = ["store"] }
 ui-text = { path = "../ui-text" }
 async-channel = "2"
@@ -91,4 +91,4 @@ jni = "0.22.4"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))'.dependencies]
-linux-update-host = { path = "../../client/updates/native-host", optional = true }
+native-update-host = { path = "../../client/updates/native-host", optional = true }

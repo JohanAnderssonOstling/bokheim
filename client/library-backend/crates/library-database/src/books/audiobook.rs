@@ -15,16 +15,13 @@ use library_model::PlaybackMetadata;
 // write call with its own transaction. Callers never hold a connection or
 // transaction across the inspection work that produces the metadata.
 
-pub(crate) use book_model::{AudiobookChapter, AudiobookTrack, BookFormat};
+pub(crate) use book_model::{AudiobookChapter, AudiobookTrack, AudiobookTrackIndex, BookFormat, BookLocation};
 
 /// A verified download already has immutable playback facts keyed by its
 /// content hash. Reuse complete facts without claiming this device inspected
 /// the audio. Missing or inconsistent metadata must still go through inspection.
 #[cfg(feature = "scanner")]
 pub(crate) fn reusable_playback_format(hash: BookId, format: Option<BookFormat>, duration_ms: Option<i64>, toc: Option<&[u8]>, tracks: Option<&[u8]>) -> Option<BookFormat> {
-    use book_model::{AudiobookTrack, audiobook_toc_position, tracks_match_archive};
-    use std::collections::HashSet;
-
     let format = format.filter(|format| matches!(format, BookFormat::M4b | BookFormat::Mp3Folder))?;
     let duration = u64::try_from(duration_ms?).ok().filter(|duration| *duration > 0)?;
     let entries: Vec<BookTocEntry> = stored_document::decode(toc?).ok()?;
@@ -33,26 +30,15 @@ pub(crate) fn reusable_playback_format(hash: BookId, format: Option<BookFormat>,
     }
     let mut previous = None;
     for entry in entries {
-        let start = audiobook_toc_position(&entry.target)?;
+        let start = entry.target.audiobook_position()?;
         if !entry.children.is_empty() || start >= duration || previous.is_some_and(|previous| start <= previous) {
             return None;
         }
         previous = Some(start);
     }
     if format == BookFormat::Mp3Folder {
-        let tracks: Vec<AudiobookTrack> = stored_document::decode(tracks?).ok()?;
-        if !tracks_match_archive(&tracks, hash) {
-            return None;
-        }
-        let mut end = 0;
-        let mut names = HashSet::new();
-        for track in tracks {
-            if track.start_ms != end || !names.insert(track.name) {
-                return None;
-            }
-            end = track.end_ms;
-        }
-        if end != duration {
+        let index: AudiobookTrackIndex = stored_document::decode(tracks?).ok()?;
+        if !index.valid_for(&hash) || index.items.last().map(|track| track.end_ms) != Some(duration) {
             return None;
         }
     }
@@ -62,7 +48,7 @@ pub(crate) fn reusable_playback_format(hash: BookId, format: Option<BookFormat>,
 /// A chapter is an interval; a navigation entry is a point. The end is the next
 /// chapter's start, and the last chapter runs to the end of the audio.
 pub fn chapters_from_navigation(entries: &[BookTocEntry], duration_ms: u64) -> impl Iterator<Item = AudiobookChapter> + '_ {
-    let mut starts = entries.iter().filter_map(|entry| Some((entry.title.as_str(), book_model::audiobook_toc_position(&entry.target)?))).peekable();
+    let mut starts = entries.iter().filter_map(|entry| Some((entry.title.as_str(), entry.target.audiobook_position()?))).peekable();
     let mut position = 0;
     std::iter::from_fn(move || {
         let (title, start_ms) = starts.next()?;
@@ -74,20 +60,10 @@ pub fn chapters_from_navigation(entries: &[BookTocEntry], duration_ms: u64) -> i
 /// The file's chapters as the navigation every format shares: a title and the
 /// offset it opens at, flat, because an M4B chapter list has no nesting.
 pub(crate) fn navigation_from_chapters(chapters: &[AudiobookChapter]) -> Vec<BookTocEntry> {
-    chapters.iter().map(|chapter| BookTocEntry { title: chapter.title.clone(), target: book_model::audiobook_toc_target(chapter.start_ms), children: Vec::new() }).collect()
+    chapters.iter().map(|chapter| BookTocEntry { title: chapter.title.clone(), target: BookLocation::Audiobook(chapter.start_ms), children: Vec::new() }).collect()
 }
 
 impl Database {
-    /// Naming hints only: logical track names and content identity stay intact.
-    /// Uses the book format already captured for the download.
-    pub fn audiobook_download_track_titles(&self, hash: &BookId, format: BookFormat) -> Result<Vec<(String, String)>, DatabaseError> {
-        if format != BookFormat::Mp3Folder {
-            return Ok(Vec::new());
-        }
-        let Some(metadata) = self.audiobook_playback_metadata(hash)? else { return Ok(Vec::new()) };
-        Ok(track_title_hints(*hash, &metadata.chapters, metadata.tracks))
-    }
-
     /// Cached metadata used for playback without inspecting the file again.
     /// Returns `None` until a positive duration has been cached.
     pub fn audiobook_playback_metadata(&self, hash: &BookId) -> Result<Option<PlaybackMetadata>, DatabaseError> {
@@ -95,31 +71,38 @@ impl Database {
             |read| self.connection.audiobook_cached_metadata(hash, read),
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Option<i64>>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, Option<Vec<u8>>>(6)?)),
         )?;
-        let Some((duration_ms, toc, format, title, author, evidence, tracks)) = cached_row else { return Ok(None) };
+        let Some((duration_ms, toc, format, title, author, narrator, tracks)) = cached_row else { return Ok(None) };
         let entries: Vec<BookTocEntry> = stored_document::decode(&toc)?;
-        let narrator = evidence.and_then(|json| serde_json::from_str::<metadata_contract::audible::LookupRequest>(&json).ok()).and_then(|request| request.recording.narrators.into_iter().next());
         Ok(Some(PlaybackMetadata {
-            format: format.and_then(BookFormat::from_code).ok_or_else(|| DatabaseError::message("book has no known format"))?,
+            format: format.and_then(BookFormat::from_code).ok_or_else(|| DatabaseError::from("book has no known format"))?,
             title,
             author,
             narrator,
             duration_ms: duration_ms as u64,
             chapters: chapters_from_navigation(&entries, duration_ms as u64).collect(),
-            tracks: tracks.map(|bytes| stored_document::decode(&bytes)).transpose()?.unwrap_or_default(),
+            tracks: decode_tracks(hash, tracks)?,
         }))
     }
 
-    pub fn audiobook_tracks(&self, hash: &sync_common::BookId) -> Result<Vec<book_model::AudiobookTrack>, DatabaseError> {
+    pub fn audiobook_tracks(&self, hash: &BookId) -> Result<Vec<AudiobookTrack>, DatabaseError> {
         let tracks = first_column::<Vec<u8>>(|read| self.connection.audiobook_track_index_select(hash, read))?;
-        tracks.map(|bytes| stored_document::decode(&bytes)).transpose().map(Option::unwrap_or_default)
+        decode_tracks(hash, tracks)
     }
 }
 
-pub(crate) fn track_title_hints(hash: BookId, chapters: &[AudiobookChapter], tracks: Vec<AudiobookTrack>) -> Vec<(String, String)> {
-    if !book_model::tracks_match_archive(&tracks, hash) {
-        return Vec::new();
+fn decode_tracks(book: &BookId, bytes: Option<Vec<u8>>) -> Result<Vec<AudiobookTrack>, DatabaseError> {
+    let Some(bytes) = bytes else { return Ok(Vec::new()) };
+    let index: AudiobookTrackIndex = stored_document::decode(&bytes)?;
+    if !index.valid_for(book) {
+        return Err(DatabaseError::from("audiobook track index does not match the book"));
     }
-    tracks
+    Ok(index.items)
+}
+
+pub(crate) fn track_title_hints(hash: BookId, chapters: &[AudiobookChapter], tracks: Option<AudiobookTrackIndex>) -> Vec<(String, String)> {
+    let Some(index) = tracks.filter(|index| index.valid_for(&hash)) else { return Vec::new() };
+    index
+        .items
         .into_iter()
         .enumerate()
         .map(|(index, track)| {
@@ -139,14 +122,14 @@ include_sql!("src/books/sql/audiobook.sql");
 #[cfg(all(test, feature = "scanner"))]
 mod tests {
     use super::*;
-    use book_model::{AudiobookTrack, audiobook_toc_target};
+    use book_model::{AudiobookTrack};
 
     #[test]
     fn playback_reuse_requires_complete_metadata_for_the_same_archive() {
-        let hash = BookId::new(&"a".repeat(64));
-        let toc = serde_json::to_string(&vec![BookTocEntry { title: "Chapter".into(), target: audiobook_toc_target(0), children: vec![] }]).unwrap();
-        let track = AudiobookTrack { name: "01.mp3".into(), start_ms: 0, end_ms: 1000, offset: 0, length: 100, archive_hash: Some(hash) };
-        let tracks = serde_json::to_string(&vec![track.clone()]).unwrap();
+        let hash = BookId::from_bytes([0xaa; 32]);
+        let toc = serde_json::to_string(&vec![BookTocEntry { title: "Chapter".into(), target: BookLocation::Audiobook(0), children: vec![] }]).unwrap();
+        let track = AudiobookTrack { name: "01.mp3".into(), start_ms: 0, end_ms: 1000, offset: 0, length: 100 };
+        let tracks = serde_json::to_string(&AudiobookTrackIndex { book_id: hash, items: vec![track.clone()] }).unwrap();
         let reuse = |format, duration, toc, tracks| reusable_playback_format(hash, Some(format), duration, toc, tracks);
         assert_eq!(reuse(BookFormat::Mp3Folder, Some(1000), Some(toc.as_bytes()), Some(tracks.as_bytes())), Some(BookFormat::Mp3Folder));
         assert_eq!(reuse(BookFormat::M4b, Some(1000), Some(toc.as_bytes()), None), Some(BookFormat::M4b));
@@ -159,30 +142,13 @@ mod tests {
         for incomplete_tracks in [None, Some(b"[]".as_slice()), Some(b"invalid".as_slice())] {
             assert_eq!(reuse(BookFormat::Mp3Folder, Some(1000), Some(toc.as_bytes()), incomplete_tracks), None);
         }
-        let mut wrong_archive = track.clone();
-        wrong_archive.archive_hash = Some(BookId::new(&"b".repeat(64)));
-        let wrong_archive = serde_json::to_string(&vec![wrong_archive]).unwrap();
+        let wrong_archive = serde_json::to_string(&AudiobookTrackIndex { book_id: BookId::from_bytes([0xbb; 32]), items: vec![track.clone()] }).unwrap();
         assert_eq!(reuse(BookFormat::Mp3Folder, Some(1000), Some(toc.as_bytes()), Some(wrong_archive.as_bytes())), None);
         assert_eq!(reuse(BookFormat::Mp3Folder, Some(2000), Some(toc.as_bytes()), Some(tracks.as_bytes())), None);
         assert_eq!(reuse(BookFormat::Epub, Some(1000), Some(toc.as_bytes()), Some(tracks.as_bytes())), None);
         let binary_toc = stored_document::encode(&serde_json::from_str::<Vec<BookTocEntry>>(&toc).unwrap()).unwrap();
-        let binary_tracks = stored_document::encode(&vec![track]).unwrap();
+        let binary_tracks = stored_document::encode(&AudiobookTrackIndex { book_id: hash, items: vec![track] }).unwrap();
         assert_eq!(reuse(BookFormat::Mp3Folder, Some(1000), Some(binary_toc.as_slice()), Some(binary_tracks.as_slice())), Some(BookFormat::Mp3Folder));
         assert_eq!(reuse(BookFormat::M4b, Some(1000), Some(binary_toc.as_slice()), None), Some(BookFormat::M4b));
     }
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn audiobook_download_track_titles(hash: &BookId, format: BookFormat) -> Vec<(String, String)>;
-    arguments (BookId, BookFormat,) = (hash.clone(), format,);
-    execute database, arguments => database.audiobook_download_track_titles(&arguments.0, arguments.1);
-
-    fn audiobook_playback_metadata(hash: &BookId) -> Option<PlaybackMetadata>;
-    arguments (BookId,) = (hash.clone(),);
-    execute database, arguments => database.audiobook_playback_metadata(&arguments.0);
-
-    fn audiobook_tracks(hash: &sync_common::BookId) -> Vec<book_model::AudiobookTrack>;
-    arguments (sync_common::BookId,) = (hash.clone(),);
-    execute database, arguments => database.audiobook_tracks(&arguments.0);
 }

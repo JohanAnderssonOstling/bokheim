@@ -1,18 +1,12 @@
 //! EPUB appearance preferences and matching renderer commands.
 
-use crate::invalidation::notify;
-use app_preferences::ReaderPreferencePatch;
-use app_preferences::{
-    FIRST_LINE_INDENT_MAX_EM, FONT_SIZE_MAX, FONT_SIZE_MIN, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, LINE_WIDTH_CH_MAX, LINE_WIDTH_CH_MIN, PARAGRAPH_SPACING_MAX_EM, READER_SPACING_MAX, READER_SPACING_MIN,
-    ReaderFirstLineIndent, ReaderFontFamily, ReaderHyphenation, ReaderTextAlignment, WORD_SPACING_MAX_PERCENT, WORD_SPACING_MIN_PERCENT,
-};
-use gpui::{App, Context, Window};
-use html_view_gpui::ReadingRulerStyle;
-
-use crate::epub::ReaderView;
-use crate::invalidation::Component;
-use crate::settings::{CjkFontChoice, ReaderFontRole, ReaderPreferences, ReaderSettings, SidebarTab};
+use crate::epub::EpubDocument;
+use crate::epub::settings::set_line_width_range;
+use crate::settings::{ReaderPreferences, ReaderSettings};
 use crate::shell::chrome;
+use crate::shell::reader::ReaderView;
+use app_preferences::{ReaderFontFamily, ReaderPreferencePatch};
+use gpui::{App, Context, Window};
 
 /// Keeps glyph ink and logical-to-framebuffer rounding inside the Kobo panel.
 /// Include this guard in both the column plan and the document's padding.
@@ -64,55 +58,13 @@ fn fitted_line_width_range(viewport_width: f64, minimum_gap: f64, desired: u8, m
     let width = width_for(count);
     let next_count = count.saturating_add(1).min(desired.max(1));
     let next_width = width_for(next_count);
-    if next_width >= 1.0 && (next_width - preferred_width).abs() < (width - preferred_width).abs() {
-        (next_count, next_width)
-    } else {
-        (count, width)
-    }
+    if next_width >= 1.0 && (next_width - preferred_width).abs() < (width - preferred_width).abs() { (next_count, next_width) } else { (count, width) }
 }
 
-impl ReaderView {
-    pub(in crate::epub) fn set_reading_ruler(&self, style: ReadingRulerStyle, cx: &mut Context<Self>) {
-        if ReaderSettings::update(cx, |preferences| {
-            if style != ReadingRulerStyle::Off {
-                preferences.reading_ruler_last_style = style;
-            } else if preferences.reading_ruler != ReadingRulerStyle::Off {
-                preferences.reading_ruler_last_style = preferences.reading_ruler;
-            }
-            preferences.reading_ruler = style;
-        }) {
-            cx.notify();
-        }
-    }
-
-    pub(in crate::epub) fn set_reading_ruler_enabled(&self, enabled: bool, cx: &mut Context<Self>) {
-        if (ReaderSettings::preferences(cx).reading_ruler != ReadingRulerStyle::Off) == enabled {
-            return;
-        }
-        let style = if enabled {
-            match ReaderSettings::preferences(cx).reading_ruler_last_style {
-                ReadingRulerStyle::Off => ReadingRulerStyle::Band,
-                style => style,
-            }
-        } else {
-            ReadingRulerStyle::Off
-        };
-        self.set_reading_ruler(style, cx);
-    }
-
-    pub(in crate::epub) fn set_reading_ruler_lines(&self, lines: usize, cx: &mut Context<Self>) {
-        if ReaderSettings::update(cx, |preferences| preferences.reading_ruler_lines = lines.clamp(1, 5)) {
-            cx.notify();
-        }
-    }
-
-    pub(in crate::epub) fn active_sidebar_tab(&self, window: &Window) -> Option<SidebarTab> {
-        if chrome::sidebar_overlays_document(window) { self.sidebar.effective(true) } else { Some(self.sidebar.effective_or_default(true)) }
-    }
-
+impl EpubDocument {
     /// The same horizontal geometry is used when painting and when the user
     /// asks to fit columns, including the sidebar's actual clamped width.
-    pub(in crate::epub) fn horizontal_layout(window: &Window, cx: &App, sidebar_visible: bool) -> (f32, f32, f32) {
+    pub(crate) fn horizontal_layout(window: &Window, cx: &App, sidebar_visible: bool) -> (f32, f32, f32) {
         let sidebar_width = chrome::sidebar_width(sidebar_visible, window, cx);
         // GPUI's client-side window frame reserves space on both sides of the
         // window before laying out the reader. viewport_size includes that
@@ -124,155 +76,29 @@ impl ReaderView {
         (sidebar_width, inset, available_width)
     }
 
-    pub(in crate::epub) fn column_layout(available_width: f64, desired_column_count: u8, cx: &App) -> (u8, f64) {
+    pub(crate) fn column_layout(available_width: f64, cx: &App) -> (u8, f64) {
         let preferences = ReaderSettings::preferences(cx);
         let scale = preferences.synchronized.zoom().max(0.1);
         let viewport_width = available_width.max(1.0) / scale;
         let gap = f64::from(preferences.synchronized.min_column_gap_px()) / scale;
         let (minimum, maximum) = line_width_range_px(preferences);
-        fitted_line_width_range(viewport_width, gap, desired_column_count, minimum, maximum)
+        fitted_line_width_range(viewport_width, gap, u8::MAX, minimum, maximum)
     }
+}
 
-    /// Shared preferences are reconciled by each renderer when it next paints.
-    fn apply_style_override(&self, cx: &mut Context<Self>, update: impl FnOnce(&mut ReaderPreferences)) {
-        if !ReaderSettings::update(cx, update) {
-            return;
-        }
-        notify(cx, Component::ReaderShell, "preferences_changed");
-    }
-
-    pub(in crate::epub) fn adjust_font_size(&self, delta: f32, cx: &mut Context<Self>) {
-        let font_size = (ReaderSettings::preferences(cx).synchronized.font_size_px() + delta).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::FontSizePx(font_size)));
-    }
-
-    pub(in crate::epub) fn set_reader_font_family(&self, font_family: ReaderFontFamily, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| {
+impl ReaderView {
+    pub(crate) fn set_reader_font_family(&self, font_family: ReaderFontFamily, window: &mut Window, cx: &mut Context<Self>) {
+        ReaderSettings::update(cx, |preferences| {
             preferences.apply_preference(ReaderPreferencePatch::FontFamily(font_family));
             preferences.custom_fonts_enabled = false;
         });
-        self.font_picker.update(cx, |picker, cx| picker.hide(cx));
+        self.document.epub().font_picker.update(cx, |picker, cx| picker.hide(window, cx));
     }
 
-    pub(in crate::epub) fn select_custom_fonts(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cjk_font_picker.update(cx, |picker, cx| picker.hide(cx));
-        self.apply_style_override(cx, |preferences| preferences.custom_fonts_enabled = true);
-        self.font_picker.update(cx, |picker, cx| picker.show(window, cx));
-    }
-
-    pub(in crate::epub) fn set_cjk_font_choice(&self, choice: CjkFontChoice, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.cjk_font_choice = choice);
-        self.cjk_font_picker.update(cx, |picker, cx| picker.hide(cx));
-    }
-
-    pub(in crate::epub) fn select_cjk_custom_font(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.font_picker.update(cx, |picker, cx| picker.hide(cx));
-        self.cjk_font_picker.update(cx, |picker, cx| picker.activate_cjk(window, cx));
-    }
-
-    pub(in crate::epub) fn open_cjk_font_picker(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.font_picker.update(cx, |picker, cx| picker.hide(cx));
-        self.cjk_font_picker.update(cx, |picker, cx| picker.show_cjk(window, cx));
-    }
-
-    pub(in crate::epub) fn set_custom_font_family(&self, role: ReaderFontRole, family: String, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.set_custom_font_family(role, family));
-    }
-
-    pub(in crate::epub) fn set_reader_text_alignment(&self, text_alignment: ReaderTextAlignment, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::TextAlignment(text_alignment)));
-    }
-
-    pub(in crate::epub) fn set_line_height(&self, line_height: f32, cx: &mut Context<Self>) {
-        let line_height = line_height.clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX);
-        self.apply_style_override(cx, |preferences| {
-            preferences.apply_preference(ReaderPreferencePatch::OverrideLineHeight(true));
-            preferences.apply_preference(ReaderPreferencePatch::LineHeight(line_height));
-        });
-    }
-
-    pub(in crate::epub) fn adjust_line_height(&self, delta: f32, cx: &mut Context<Self>) {
-        let line_height = ((ReaderSettings::preferences(cx).synchronized.line_height() + delta) * 10.0).round() / 10.0;
-        self.set_line_height(line_height, cx);
-    }
-
-    pub(in crate::epub) fn set_override_line_height(&self, enabled: bool, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::OverrideLineHeight(enabled)));
-    }
-
-    pub(in crate::epub) fn set_override_paragraph_spacing(&self, enabled: bool, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::OverrideParagraphSpacing(enabled)));
-    }
-
-    pub(in crate::epub) fn adjust_paragraph_spacing(&self, delta: f32, cx: &mut Context<Self>) {
-        let value = ((ReaderSettings::preferences(cx).synchronized.paragraph_spacing_em() + delta) * 10.0).round() / 10.0;
-        self.apply_style_override(cx, |preferences| {
-            preferences.apply_preference(ReaderPreferencePatch::OverrideParagraphSpacing(true));
-            preferences.apply_preference(ReaderPreferencePatch::ParagraphSpacingEm(value.clamp(0.0, PARAGRAPH_SPACING_MAX_EM)));
-        });
-    }
-
-    pub(in crate::epub) fn set_first_line_indent(&self, mode: ReaderFirstLineIndent, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::FirstLineIndent(mode)));
-    }
-
-    pub(in crate::epub) fn adjust_first_line_indent(&self, delta: f32, cx: &mut Context<Self>) {
-        let value = ((ReaderSettings::preferences(cx).synchronized.first_line_indent_em() + delta) * 10.0).round() / 10.0;
-        self.apply_style_override(cx, |preferences| {
-            preferences.apply_preference(ReaderPreferencePatch::FirstLineIndent(ReaderFirstLineIndent::Custom));
-            preferences.apply_preference(ReaderPreferencePatch::FirstLineIndentEm(value.clamp(0.0, FIRST_LINE_INDENT_MAX_EM)));
-        });
-    }
-
-    pub(in crate::epub) fn adjust_word_spacing(&self, delta_percent: f32, cx: &mut Context<Self>) {
-        let value = (ReaderSettings::preferences(cx).synchronized.word_spacing_percent() + delta_percent).clamp(WORD_SPACING_MIN_PERCENT, WORD_SPACING_MAX_PERCENT);
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::WordSpacingPercent(value)));
-    }
-
-    pub(in crate::epub) fn set_hyphenation(&self, mode: ReaderHyphenation, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::Hyphenation(mode)));
-    }
-
-    pub(in crate::epub) fn set_font_weight(&self, weight: app_preferences::ReaderFontWeight, cx: &mut Context<Self>) {
-        self.apply_style_override(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::FontWeight(weight)));
-    }
-
-    pub(in crate::epub) fn adjust_column_width(&self, delta: f64, cx: &mut Context<Self>) {
+    pub(crate) fn adjust_column_width(&self, delta: f64, cx: &mut Context<Self>) {
         let current = ReaderSettings::preferences(cx);
         let shift = delta.signum() * 5.0;
-        let minimum = (current.synchronized.min_line_width_ch() + shift).clamp(LINE_WIDTH_CH_MIN, LINE_WIDTH_CH_MAX);
-        let maximum = (current.synchronized.max_line_width_ch() + shift).clamp(minimum, LINE_WIDTH_CH_MAX);
-        self.set_line_width_range((minimum, maximum), cx);
-    }
-
-    pub(in crate::epub) fn set_line_width_range(&self, range: (f64, f64), cx: &mut Context<Self>) {
-        let minimum = range.0.clamp(LINE_WIDTH_CH_MIN, LINE_WIDTH_CH_MAX);
-        let maximum = range.1.clamp(minimum, LINE_WIDTH_CH_MAX);
-        self.apply_style_override(cx, |preferences| {
-            preferences.apply_preference(ReaderPreferencePatch::MinLineWidthCh(minimum));
-            preferences.apply_preference(ReaderPreferencePatch::MaxLineWidthCh(maximum));
-        });
-    }
-
-    pub(in crate::epub) fn set_horizontal_margin(&self, value: f32, cx: &mut Context<Self>) {
-        let value = value.clamp(READER_SPACING_MIN, READER_SPACING_MAX);
-        if ReaderSettings::update(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::HorizontalMarginPx(value))) {
-            notify(cx, Component::ReaderShell, "horizontal_margin_changed");
-        }
-    }
-
-    pub(in crate::epub) fn set_vertical_margin(&self, value: f32, cx: &mut Context<Self>) {
-        let value = value.clamp(READER_SPACING_MIN, READER_SPACING_MAX);
-        if ReaderSettings::update(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::VerticalMarginPx(value))) {
-            notify(cx, Component::ReaderShell, "vertical_margin_changed");
-        }
-    }
-
-    pub(in crate::epub) fn set_min_column_gap(&self, value: f32, cx: &mut Context<Self>) {
-        let value = value.clamp(READER_SPACING_MIN, READER_SPACING_MAX);
-        if ReaderSettings::update(cx, |preferences| preferences.apply_preference(ReaderPreferencePatch::MinColumnGapPx(value))) {
-            notify(cx, Component::ReaderShell, "column_gap_changed");
-        }
+        set_line_width_range((current.synchronized.min_line_width_ch() + shift, current.synchronized.max_line_width_ch() + shift), cx);
     }
 }
 
@@ -321,7 +147,7 @@ mod tests {
 
     impl Render for ReadingPage {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            components::reader_document_body().child(components::reader_content().px(px(self.inset)).child(self.document.clone()))
+            components::reader_document_body().child(components::reader_content().px(px(self.inset)).child(self.document.epub().clone()))
         }
     }
 

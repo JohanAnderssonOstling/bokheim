@@ -1,19 +1,17 @@
 //! Client-owned typed protobuf sync-state format, independent of HTTP.
 //!
-//! Version 34 replaces the generic Serde value tree. Legacy decoding belongs
-//! exclusively to library-cloud-upgrade; normal replicas accept only this version.
+//! Only the current typed storage version is accepted.
 use crate::{BookAddition, BookFacts, BookLifecycleState, DirectoryLifecycleState, EnrichmentResult, LibraryStateEntry, ReadingPositionState};
 use book_model::{
-    record_transport, Annotation, AnnotationAnchor, AnnotationStyle, AudiobookChapter, AudiobookTrack, BookFormat, BookTocDocument, BookTocEntry, ChapterReadStatus, PdfAnnotationAnchor, PdfAnnotationRect, ReadingPosition, RecurringScope,
+    Annotation, AnnotationKind, AnnotationSource, PdfStoredAnnotationKind, AnnotationRecurrence, AnnotationAnchor, AnnotationStyle, AudiobookChapter, AudiobookTrack, AudiobookTrackIndex, BookFormat, BookTocDocument, BookTocEntry, BookLocation, ChapterReadStatus, PdfAnnotationAnchor, NormalizedRect, PdfPageSize, PdfReaderMetadata,
+    ReadProgress, EpubCfi, EpubCfiScope, RecurringScope,
 };
 use content_address::{BookId, ContentHash};
+use library_model::DirId;
 use metadata_contract::audible::{LookupRequest, RecordingEvidence};
-use pdf_view_common::{PdfReaderMetadata, PdfStoredAnnotation, PdfStoredAnnotationKind, PdfStoredPage};
+use metadata_contract::record_transport;
 use prost::Message;
-use sync_common::{
-    http::{self as typed, invalid, limit_exceeded, required, Field, Kind, Schema, WireError},
-    DirId,
-};
+use sync_common::http::{self as typed, Field, Kind, Schema, WireError, invalid, limit_exceeded, required};
 
 use typed::encoding::Encoder;
 
@@ -21,9 +19,8 @@ mod generated;
 mod page_columns;
 use page_columns::PageColumnsProto;
 
-// Version 34 is unreleased; compact page columns are part of its initial schema.
 pub const VERSION: u32 = sync_common::STATE_STORAGE_VERSION;
-const MAX_BYTES: usize = sync_common::MAX_PUSH_BATCH_BYTES;
+const MAX_BYTES: usize = typed::MAX_DECODED_REQUEST_BYTES;
 
 trait Codec: Sized {
     type Proto: Message + Default + Schema;
@@ -42,20 +39,8 @@ trait Codec: Sized {
 pub fn encode(value: &LibraryStateEntry) -> Result<Vec<u8>, WireError> {
     // Bound recursion and traversal before domain validation or buffer allocation.
     let length = value.bounded_len(MAX_BYTES - 16)?;
-    let payload_limit = value.address().payload_byte_limit();
-    if length + 16 > payload_limit {
-        return Err(limit_exceeded(format_args!("state exceeds its sync delivery byte limit: maximum {payload_limit}")));
-    }
     value.validate()?;
-    let mut output = Vec::with_capacity(length + 16);
-    let mut encoder = Encoder::new(&mut output);
-    encoder.varint(1, VERSION.into())?;
-    encoder.message(2, |encoder| value.encode_fields(encoder))?;
-    // Validate the payload without constructing a second owned representation.
-    // The two envelope fields have known lengths.
-    let payload_offset = output.len() - length;
-    typed::validate_message::<<LibraryStateEntry as Codec>::Proto>(&output[payload_offset..], MAX_BYTES)?;
-    Ok(output)
+    typed::encode_envelope::<<LibraryStateEntry as Codec>::Proto>(VERSION, length, |encoder| value.encode_fields(encoder))
 }
 
 pub fn decode(bytes: &[u8]) -> Result<LibraryStateEntry, WireError> {

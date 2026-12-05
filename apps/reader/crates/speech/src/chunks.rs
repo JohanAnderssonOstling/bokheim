@@ -1,10 +1,22 @@
 //! Bounded synthesis chunks keep logical reading items independent of audio buffers.
+use crate::SpeechChunk;
 use segment_parser::{NodeKind, ParseLanguage, SegmentTree, parse_text_with_language, terminal_compatible_abbreviation_periods};
 use segment_rules::char_class::{is_closing_enclosure, is_sentence_terminal};
 use std::ops::Range;
 
 pub const MAX_CHUNK_CHARS: usize = 400;
 pub const FIRST_CHUNK_CHARS: usize = 120;
+
+impl SpeechChunk {
+    /// Select speech from a bounded source window, then let the source resolve
+    /// the selected UTF-8 span into its opaque highlight and continuation handles.
+    pub fn read<W: AsRef<str>>(window: W, max_chars: usize, language: &str, resolve: impl FnOnce(W, Range<usize>) -> Option<(u64, Option<u32>)>) -> Option<Self> {
+        let span = next_chunk_with_language(window.as_ref(), 0, max_chars, language)?;
+        let text = window.as_ref()[span.clone()].to_owned();
+        let (marker, next_cursor) = resolve(window, span)?;
+        Some(Self { text, marker, next_cursor })
+    }
+}
 
 /// Select a sentence or bounded word span from original, unspoken-normalized text.
 /// A reader may supply only `MAX_CHUNK_CHARS + 1` characters of lookahead.

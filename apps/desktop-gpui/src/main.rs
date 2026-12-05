@@ -91,10 +91,6 @@ fn run(activation: ReaderActivation) -> Result<(), String> {
     let activation_sender = instance.activation_sender.clone();
 
     let _instance = instance;
-    #[cfg(target_os = "linux")]
-    let startup_permit = desktop_gpui::linux_updates::trial_pending().then(app::host::defer_background_work);
-    #[cfg(target_os = "windows")]
-    let startup_permit = desktop_gpui::windows_updates::trial_pending().then(app::host::defer_background_work);
     let startup_error = Rc::new(RefCell::new(None));
     let failure = startup_error.clone();
     let application = gpui_platform::application().with_assets(ui_components::Assets);
@@ -124,9 +120,6 @@ fn run(activation: ReaderActivation) -> Result<(), String> {
                 cx.quit();
                 return;
             }
-            if let Some(permit) = startup_permit {
-                permit.release();
-            }
         }
         #[cfg(target_os = "linux")]
         if opened.is_some() {
@@ -135,9 +128,9 @@ fn run(activation: ReaderActivation) -> Result<(), String> {
                 cx.quit();
                 return;
             }
-            if let Some(permit) = startup_permit {
-                permit.release();
-            }
+        }
+        if let Some((_, backend)) = opened {
+            backend.start_background();
         }
     });
     let error = startup_error.borrow_mut().take();

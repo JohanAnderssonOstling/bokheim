@@ -11,7 +11,7 @@ mod linux {
     use library_annotation_export::{export, export_prepared, plan};
     use library_database::{DatabaseClient, ImportCommit};
     use library_files::AssetStore;
-    use library_model::{AnnotationExportConflict, AnnotationExportFormat, AnnotationExportOptions, AnnotationExportOutcome, PublishedStagedBook};
+    use library_model::{AnnotationExportFormat, AnnotationExportOptions, AnnotationExportOutcome, LibraryId, PublishedStagedBook, ROOT_DIR_ID};
     use serde_json::json;
     use std::{
         env,
@@ -21,19 +21,12 @@ mod linux {
         path::Path,
         time::Instant,
     };
-    use sync_common::{LibraryId, ROOT_DIR_ID};
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
     type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
     fn options(folder: &Path) -> AnnotationExportOptions {
-        AnnotationExportOptions {
-            destination: folder.to_owned(),
-            formats: vec![AnnotationExportFormat::Markdown, AnnotationExportFormat::Foliate, AnnotationExportFormat::Readest],
-            install_readers: false,
-            conflict: AnnotationExportConflict::Replace,
-            overrides: vec![],
-        }
+        AnnotationExportOptions { destination: folder.to_owned(), formats: vec![AnnotationExportFormat::Markdown, AnnotationExportFormat::Foliate, AnnotationExportFormat::Readest], install_readers: false }
     }
 
     fn epub(index: usize, annotations: usize) -> Result<Vec<u8>> {
@@ -67,32 +60,34 @@ mod linux {
         fs::create_dir(&root)?;
         let library = LibraryId::new_v4();
         fs::write(folder.join("library-id"), library.to_string())?;
-        let db = DatabaseClient::open(folder.join("metadata.sqlite"))?;
-        db.initialize_library_for(library).await?;
+        let db = DatabaseClient::open(folder.join("metadata.sqlite")).await?;
+        db.run(move |database| database.initialize_library()).await?;
         for index in 0..count {
             let bytes = epub(index, annotations)?;
             let checksum = ContentHash::from(blake3::hash(&bytes));
-            let book = BookId::for_local_content(checksum);
+            let book = BookId::from_initial_content(checksum);
             let file_name = format!("Book {index:05}.epub");
             fs::write(root.join(&file_name), &bytes)?;
-            db.commit_import(ImportCommit {
+            let owned_import = ImportCommit {
                 source_identity: None,
                 byte_checksum: Some(checksum),
                 audiobook_content_hash: None,
                 parent_id: ROOT_DIR_ID,
-                file_name: file_name.clone(),
                 format: BookFormat::Epub,
                 book_id: book,
                 size_bytes: bytes.len() as u64,
                 inspection_version: 1,
                 inspection: Some(InspectedBook { metadata: BookRecord { metadata: BookDetails { title: format!("Book {index:05}"), ..Default::default() }, description: String::new() }, pdf: None, audiobook: None, toc: vec![] }),
-                published: PublishedStagedBook { name: file_name.clone(), relative_path: format!("/{file_name}"), published: true, fingerprint: Some(1) },
+                published: PublishedStagedBook { physical_size_bytes: None, name: file_name.clone(), relative_path: format!("/{file_name}"), published: true, fingerprint: Some(1) },
                 request_thumbnail: false,
                 restore_paths: vec![],
-            })
-            .await?;
+            };
+            db.run(move |database| database.commit_import(owned_import, None, None)).await?;
             let incoming = (0..annotations)
                 .map(|number| Annotation {
+                    kind: book_model::AnnotationKind::Passage,
+                    source: book_model::AnnotationSource::User,
+                    recurrence: None,
                     id: format!("memory-{index}-{number}"),
                     book_id: book,
                     anchor: AnnotationAnchor::epub_publication_cfi(format!("epubcfi(/6/2!/4/{},/1:0,/1:246)", (number + 1) * 2)),
@@ -108,10 +103,11 @@ mod linux {
                 })
                 .collect::<Vec<_>>();
             for annotation in &incoming {
-                db.upsert_annotation(annotation).await?;
+                let owned_value = (*annotation).clone();
+                db.run(move |database| database.upsert_annotation(&owned_value)).await?;
             }
         }
-        let assets = AssetStore::open(root.to_str().ok_or("non-UTF8 fixture path")?)?;
+        let assets = AssetStore::open(root.to_str().ok_or("non-UTF8 fixture path")?, &root.join(".bokheim/private-assets"))?;
         let report = export(&db, &assets, library, options(&folder.join("exports"))).await?;
         ensure_written(&report.results)?;
         fs::write(folder.join("fixture.json"), serde_json::to_vec_pretty(&json!({"books":count, "annotations_per_book":annotations, "quote_bytes":246, "note_bytes":126}))?)?;
@@ -145,9 +141,9 @@ mod linux {
 
     async fn run(folder: &Path, mode: &str) -> Result<()> {
         let library = fs::read_to_string(folder.join("library-id"))?.trim().parse()?;
-        let db = DatabaseClient::open(folder.join("metadata.sqlite"))?;
+        let db = DatabaseClient::open(folder.join("metadata.sqlite")).await?;
         let root = folder.join("library");
-        let assets = AssetStore::open(root.to_str().ok_or("non-UTF8 fixture path")?)?;
+        let assets = AssetStore::open(root.to_str().ok_or("non-UTF8 fixture path")?, &root.join(".bokheim/private-assets"))?;
         let mut options = options(&folder.join("exports"));
         match mode {
             "first" => options.destination = folder.join(format!("first-{}", std::process::id())),
@@ -159,8 +155,9 @@ mod linux {
         let start = Instant::now();
         let report = if mode == "single" {
             // Measure a single-book snapshot and prepared export.
-            let ids = db.annotation_export_book_ids().await?;
-            let mut books = db.annotation_export_books(&ids[..1]).await?;
+            let ids = db.run(move |database| database.annotation_export_book_ids()).await?;
+            let owned_selected = (&ids[..1]).to_vec();
+            let mut books = db.run(move |database| database.annotation_export_books(&owned_selected)).await?;
             let plan = plan(library, &books, &options)?;
             export_prepared(&db, &assets, library, options, &mut books, plan).await?
         } else {

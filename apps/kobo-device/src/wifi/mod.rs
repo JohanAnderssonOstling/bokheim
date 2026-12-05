@@ -16,7 +16,20 @@ use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-pub use operation_failure::WifiFailure;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiFailure {
+    /// A WPA password must be 8 to 63 printable ASCII characters.
+    InvalidPassword,
+    AuthenticationFailed,
+    UnsupportedSecurity,
+    NetworkGone,
+    InvalidNetworkName,
+    ScanTimedOut,
+    NoAddress,
+    ConnectTimedOut,
+    Sleeping,
+    PowerControlUnavailable,
+}
 
 /// A failed Wi-Fi operation: what the user can do about it, when known, and
 /// a diagnostic for logs. Diagnostics never contain credentials.
@@ -46,11 +59,6 @@ impl std::fmt::Display for WifiError {
     }
 }
 impl std::error::Error for WifiError {}
-impl operation_failure::Classified for WifiError {
-    fn failure(&self) -> Option<operation_failure::Failure> {
-        self.failure.map(operation_failure::Failure::Wifi)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Security {
@@ -111,28 +119,9 @@ enum Job {
 }
 static WORKER: OnceLock<std::result::Result<Sender, String>> = OnceLock::new();
 static SNAPSHOTS: OnceLock<watch::Sender<Snapshot>> = OnceLock::new();
-static CONNECTIVITY: OnceLock<watch::Sender<bool>> = OnceLock::new();
-
-fn connectivity() -> &'static watch::Sender<bool> {
-    CONNECTIVITY.get_or_init(|| watch::channel(false).0)
-}
-
-pub fn subscribe_connectivity() -> Result<watch::Receiver<bool>> {
-    let receiver = connectivity().subscribe();
-    worker()?;
-    Ok(receiver)
-}
 
 fn publish(snapshot: &Snapshot) {
     publish_snapshot(snapshots(), snapshot);
-    let online = snapshot.phase == Phase::Connected;
-    connectivity().send_if_modified(|previous| {
-        if *previous == online {
-            return false;
-        }
-        *previous = online;
-        true
-    });
 }
 
 fn snapshots() -> &'static watch::Sender<Snapshot> {
@@ -162,18 +151,6 @@ pub(crate) fn radio_changed() {
     if let Some(Ok(worker)) = WORKER.get() {
         let _ = worker.send(Job::Refresh);
     }
-}
-
-/// Automatic network work waits for device events instead of retrying offline.
-pub async fn wait_for_connection() -> Result<()> {
-    wait_for_connection_changes(subscribe()?).await
-}
-
-async fn wait_for_connection_changes(mut changes: watch::Receiver<Snapshot>) -> Result<()> {
-    while changes.borrow_and_update().phase != Phase::Connected {
-        changes.changed().await.map_err(|_| "Wi-Fi status worker stopped")?;
-    }
-    Ok(())
 }
 
 fn worker() -> Result<&'static Sender> {

@@ -1,5 +1,5 @@
 //! Classification-only authority evidence, independent of an ISBN or OL identity.
-use crate::{AuthoritySubjectMatch, ClassificationEvidence, ClassificationMethod, ClassificationProvider, ClassificationScheme, ClassificationSource, EditionIdentityQuery, RichWorkMetadataMatch};
+use crate::{AuthoritySubjectMatch, ClassificationEvidence, ClassificationMethod, ClassificationProvider, ClassificationScheme, EditionIdentityQuery, EvidenceScope, RichWorkMetadataMatch};
 pub const OPEN_LIBRARY_WORK_PROVIDER: &str = "openlibrary_work";
 
 pub fn classification_record(query: &EditionIdentityQuery, matched: &AuthoritySubjectMatch) -> Option<RichWorkMetadataMatch> {
@@ -34,7 +34,7 @@ pub fn classification_record(query: &EditionIdentityQuery, matched: &AuthoritySu
         return None;
     }
     for c in &mut classifications {
-        c.source = ClassificationSource::Work;
+        c.source = EvidenceScope::Work;
         let supplied = &c.evidence;
         let ids = matched
             .record_ids

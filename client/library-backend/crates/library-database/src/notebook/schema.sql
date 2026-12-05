@@ -6,13 +6,12 @@ CREATE TABLE IF NOT EXISTS notebook_annotation (
     search_text TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     toc_ordinal INTEGER,
-    progress REAL,
-    external INTEGER NOT NULL
+    progress REAL
 );
 CREATE INDEX IF NOT EXISTS notebook_annotation_book ON notebook_annotation(book_row_id, created_at DESC, id);
 CREATE INDEX IF NOT EXISTS notebook_annotation_location ON notebook_annotation(book_row_id, toc_ordinal, progress, id);
 CREATE TRIGGER IF NOT EXISTS notebook_annotation_removed AFTER DELETE ON annotation
-BEGIN DELETE FROM notebook_annotation WHERE id=OLD.id AND external=0; END;
+BEGIN DELETE FROM notebook_annotation WHERE id=OLD.id; END;
 
 -- Only annotation changes expire the Notebook selection; cover and job writes do not.
 CREATE TABLE IF NOT EXISTS notebook_revision (
@@ -27,5 +26,5 @@ BEGIN UPDATE notebook_revision SET revision=revision+1 WHERE singleton=1; END;
 CREATE TRIGGER IF NOT EXISTS notebook_revision_update AFTER UPDATE ON notebook_annotation
 WHEN OLD.body IS NOT NEW.body OR OLD.book_row_id IS NOT NEW.book_row_id
     OR OLD.search_text IS NOT NEW.search_text OR OLD.created_at IS NOT NEW.created_at
-    OR OLD.toc_ordinal IS NOT NEW.toc_ordinal OR OLD.progress IS NOT NEW.progress OR OLD.external IS NOT NEW.external
+    OR OLD.toc_ordinal IS NOT NEW.toc_ordinal OR OLD.progress IS NOT NEW.progress
 BEGIN UPDATE notebook_revision SET revision=revision+1 WHERE singleton=1; END;

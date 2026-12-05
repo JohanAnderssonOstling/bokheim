@@ -1,72 +1,9 @@
 //! Language choices shared by library and catalog browsing. Preserve stored
 //! metadata codes while treating two- and three-letter aliases as one choice.
-use ui_text::text;
+use ui_components::LANGUAGES;
 
 use library_model::LibraryLanguageCount;
 use std::collections::{BTreeMap, HashSet};
-
-const LANGUAGES: &[(&str, &str, &[&str])] = &[
-    ("en", text!(common::english), &["eng"]),
-    ("sv", text!(common::swedish), &["swe"]),
-    ("no", text!(browse::norwegian), &["nor"]),
-    ("nb", text!(common::norwegian_bokmal), &["nob"]),
-    ("nn", text!(common::norwegian_nynorsk), &["nno"]),
-    ("da", text!(common::danish), &["dan"]),
-    ("de", text!(common::german), &["deu", "ger"]),
-    ("fr", text!(common::french), &["fra", "fre"]),
-    ("es", text!(common::spanish), &["spa"]),
-    ("it", text!(common::italian), &["ita"]),
-    ("nl", text!(common::dutch), &["nld", "dut"]),
-    ("pt", text!(common::portuguese), &["por"]),
-    ("pl", text!(common::polish), &["pol"]),
-    ("he", text!(common::hebrew), &["heb"]),
-    ("ja", text!(common::japanese), &["jpn"]),
-    ("el", text!(common::greek), &["ell", "gre"]),
-    ("tl", text!(common::tagalog), &["tgl"]),
-    ("bg", text!(common::bulgarian), &["bul"]),
-    ("ta", text!(common::tamil), &["tam"]),
-    ("zh", text!(common::chinese), &["zho", "chi"]),
-    ("se", text!(browse::northern_sami), &["sme"]),
-    ("fi", text!(common::finnish), &["fin"]),
-    ("is", text!(common::icelandic), &["isl", "ice"]),
-    ("ru", text!(common::russian), &["rus"]),
-    ("uk", text!(common::ukrainian), &["ukr"]),
-    ("ar", text!(common::arabic), &["ara"]),
-    ("hi", text!(common::hindi), &["hin"]),
-    ("la", text!(common::latin), &["lat"]),
-    ("af", text!(reader::afrikaans), &["afr"]),
-    ("sq", text!(reader::albanian), &["sqi", "alb"]),
-    ("hy", text!(reader::armenian), &["hye", "arm"]),
-    ("bn", text!(reader::bengali), &["ben"]),
-    ("ca", text!(reader::catalan), &["cat"]),
-    ("hr", text!(reader::croatian), &["hrv"]),
-    ("cs", text!(reader::czech), &["ces", "cze"]),
-    ("et", text!(reader::estonian), &["est"]),
-    ("ka", text!(reader::georgian), &["kat", "geo"]),
-    ("hu", text!(reader::hungarian), &["hun"]),
-    ("id", text!(reader::indonesian), &["ind"]),
-    ("ga", text!(reader::irish), &["gle"]),
-    ("ko", text!(reader::korean), &["kor"]),
-    ("lv", text!(reader::latvian), &["lav"]),
-    ("lt", text!(reader::lithuanian), &["lit"]),
-    ("ms", text!(reader::malay), &["msa", "may"]),
-    ("fa", text!(reader::persian), &["fas", "per"]),
-    ("ro", text!(reader::romanian), &["ron", "rum"]),
-    ("sr", text!(reader::serbian), &["srp"]),
-    ("sk", text!(reader::slovak), &["slk", "slo"]),
-    ("sl", text!(reader::slovenian), &["slv"]),
-    ("sw", text!(reader::swahili), &["swa"]),
-    ("th", text!(reader::thai), &["tha"]),
-    ("tr", text!(reader::turkish), &["tur"]),
-    ("ur", text!(reader::urdu), &["urd"]),
-    ("vi", text!(reader::vietnamese), &["vie"]),
-    ("cy", text!(reader::welsh), &["cym", "wel"]),
-    ("ang", text!(browse::old_english), &[]),
-    ("smi", text!(browse::sami_languages), &[]),
-    ("mul", text!(browse::multiple_languages), &[]),
-    ("und", text!(browse::unspecified_language), &[]),
-    ("zxx", text!(browse::no_linguistic_content), &[]),
-];
 
 fn canonical(code: &str) -> String {
     let code = code.trim().split(['-', '_', '.', '@']).next().unwrap_or_default().to_ascii_lowercase();
@@ -84,12 +21,7 @@ pub(super) fn choices(counts: &[LibraryLanguageCount]) -> Vec<(String, String, u
     let mut choices = languages
         .into_iter()
         .map(|(code, count)| {
-            let label = LANGUAGES
-                .iter()
-                .find(|(primary, _, _)| *primary == code)
-                .map(|(_, label, _)| *label)
-                .or_else(|| ui_components::LANGUAGE_NAMES.iter().find(|(key, _)| *key == code).map(|(_, label)| *label))
-                .map_or_else(|| code.clone(), str::to_owned);
+            let label = LANGUAGES.iter().find(|(primary, _, _)| *primary == code).map_or_else(|| code.clone(), |(_, label, _)| (*label).to_owned());
             (code, label, count)
         })
         .collect::<Vec<_>>();

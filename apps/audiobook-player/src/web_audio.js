@@ -2,7 +2,7 @@ let active = null;
 
 // Browser audio owns the clock; UI repaint timers never drive playback.
 export class BrowserAudio {
-    constructor(url, artwork, metadata, initial, save, direct = null, renew = null) {
+    constructor(url, artwork, metadata, initial, save, changed = null, direct = null, renew = null) {
         if (active) active.dispose();
         active = this;
         this.audio = new Audio();
@@ -39,6 +39,7 @@ export class BrowserAudio {
         this.error = null;
         this.lastSaved = null;
         this.save = save;
+        this.changed = changed;
         this.handlers = [];
         this.media = globalThis.navigator?.mediaSession;
         this.listen('loadedmetadata', () => {
@@ -50,11 +51,11 @@ export class BrowserAudio {
             // A no-op seek need not produce a seeked event.
             if (!this.audio.seeking) { this.seekPending = false; this.update(this.saveOnLoad); this.saveOnLoad = false; }
         });
-        this.listen('waiting', () => { this.waiting = true; });
+        this.listen('waiting', () => { this.waiting = true; this.changed?.(); });
         this.listen('pause', () => {
             // Reaching the end fires pause before ended. Keep the play request
             // until ended has had a chance to advance to the next track.
-            if (!this.recovery && !this.switching && !this.audio.ended) { this.wantsPlay = false; }
+            if (!this.recovery && !this.switching && !this.audio.ended && this.wantsPlay) { this.wantsPlay = false; this.changed?.(); }
         });
         this.listen('playing', () => { this.waiting = false; this.recoveryAttempts = 0; });
         this.listen('seeked', () => {
@@ -68,7 +69,7 @@ export class BrowserAudio {
         for (const event of ['pause', 'ended']) this.listen(event, () => this.update(true));
         this.listen('ended', () => {
             if (!this.wantsPlay) return;
-            if (this.trackIndex + 1 >= this.tracks.length) { this.wantsPlay = false; return; }
+            if (this.trackIndex + 1 >= this.tracks.length) { this.wantsPlay = false; this.changed?.(); return; }
             const next = this.trackIndex + 1;
             this.switchTrack(next, this.tracks[next].start_ms / 1000);
         });
@@ -97,7 +98,7 @@ export class BrowserAudio {
         if (this.media) {
             if (globalThis.MediaMetadata) this.media.metadata = new MediaMetadata(metadata);
             const actions = {
-                play: () => this.play(), pause: () => this.pause(),
+                play: () => { this.play(); this.changed?.(); }, pause: () => { this.pause(); this.changed?.(); },
                 seekbackward: () => this.seek(this.position() - 15),
                 seekforward: () => this.seek(this.position() + 30),
                 seekto: details => this.seek(details.seekTime),
@@ -142,6 +143,7 @@ export class BrowserAudio {
     }
     lastConfirmedPosition() { return this.lastConfirmed; }
     buffering() { return !this.disposed && this.waiting && this.playing(); }
+    playbackRequested() { return this.wantsPlay; }
     playing() { return !!(this.recovery && this.wantsPlay) || (!this.audio.paused && !this.audio.ended); }
     rate() { return this.audio.playbackRate; }
     play() {
@@ -169,6 +171,7 @@ export class BrowserAudio {
             this.wantsPlay = false;
 
             this.error = error;
+            this.changed?.();
         });
     }
     revokeDirect(url) {
@@ -216,9 +219,8 @@ export class BrowserAudio {
             if (!recovery.signal.aborted) throw Error('Playback connection was lost. Tap Play to retry.');
         } catch (error) {
             if (!recovery.signal.aborted && !this.disposed) { this.wantsPlay = false; this.error = error; this.waiting = false; }
-        } finally { if (this.recovery === recovery) this.recovery = null; }
+        } finally { if (this.recovery === recovery) this.recovery = null; this.changed?.(); }
     }
-    toggle() { if (this.playing()) this.pause(); else this.play(); }
     pause() { if (!this.disposed) { ++this.playGeneration; this.wantsPlay = false; this.cancelRecovery(); this.audio.pause(); } }
     seek(position) {
         if (!Number.isFinite(position) || this.disposed) return;
@@ -241,6 +243,7 @@ export class BrowserAudio {
     takeError() { const error = this.error; this.error = null; return error; }
     failed() { return !this.recovery && this.audio.error != null; }
     update(force) {
+        this.changed?.();
         if (this.disposed || !this.ready) return;
         const position = this.confirmedPosition();
         if (position === undefined) return;
@@ -262,6 +265,7 @@ export class BrowserAudio {
         if (this.disposed) return;
         this.update(true);
         this.disposed = true;
+        this.changed = null;
         this.wantsPlay = false;
 
         this.cancelRecovery();

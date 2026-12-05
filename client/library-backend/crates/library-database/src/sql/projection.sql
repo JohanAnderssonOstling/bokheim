@@ -1,42 +1,24 @@
 -- Project canonical state into book, directory and reader tables.
 
--- name: projection_dirty_addresses ?
-SELECT state_kind,state_key,state_subkey FROM sync_projection_dirty;
-
--- name: projection_dirty_books ?
-SELECT DISTINCT COALESCE(v.book_key,CASE WHEN d.state_kind IN ('book_projection','book_add') THEN d.state_key END),d.state_kind
-        FROM sync_projection_dirty d LEFT JOIN sync_state_version v USING(state_kind,state_key,state_subkey)
-        WHERE v.book_key IS NOT NULL OR d.state_kind IN ('book_projection','book_add') ORDER BY 1;
-
 -- name: projection_book_state ?
 -- param: book_key: &SqlParam<'_>
 -- param: full: bool
 -- param: changed_kinds: &str
+-- param: annotations: &str
 SELECT body,changed_at FROM sync_state_version
 WHERE book_key=:book_key AND body IS NOT NULL
   AND (:full OR state_kind='book_lifecycle' OR (state_kind IN (SELECT value FROM json_each(:changed_kinds))
-    AND (state_kind!='annotation' OR EXISTS(SELECT 1 FROM sync_projection_dirty d
-        WHERE d.state_kind=sync_state_version.state_kind AND d.state_key=sync_state_version.state_key AND d.state_subkey=sync_state_version.state_subkey))));
+    AND (state_kind!='annotation' OR state_key IN (SELECT value FROM json_each(:annotations)))));
 
 -- name: projection_directory_state ?
-SELECT v.body FROM sync_projection_dirty d JOIN sync_state_version v USING(state_kind,state_key,state_subkey) WHERE d.state_kind IN ('directory_name','directory_parent','directory_lifecycle') AND v.body IS NOT NULL ORDER BY d.state_kind,d.state_key;
-
--- name: projection_clear_dirty !
-DELETE FROM sync_projection_dirty;
-
--- name: projection_queue_purged_directory_files !
--- param: dir_id: &SqlParam<'_>
-INSERT OR IGNORE INTO local_file_work(operation,content_hash,relative_path)
-         SELECT 'remove',content_hash,relative_path FROM local_file_projection WHERE dir_id=:dir_id;
+-- param: changes: &str
+SELECT v.body FROM json_each(:changes) d JOIN sync_state_version v
+ON v.state_kind=json_extract(d.value,'$[0]') AND v.state_key=json_extract(d.value,'$[1]') AND v.state_subkey=json_extract(d.value,'$[2]')
+WHERE v.body IS NOT NULL ORDER BY v.state_kind,v.state_key;
 
 -- name: projection_remove_directory !
 -- param: id: &SqlParam<'_>
 DELETE FROM dir WHERE id=:id AND id!='00000000-0000-0000-0000-000000000000';
-
--- name: projection_directory_path_retained ->
--- param: dir_id: &SqlParam<'_>
--- param: arg_2: &SqlParam<'_>
-SELECT EXISTS(SELECT 1 FROM local_directory_projection WHERE dir_id=:dir_id AND ltrim(relative_path,'/')=:arg_2);
 
 -- name: projection_book_exists ->
 -- param: content_hash: &SqlParam<'_>
@@ -45,17 +27,6 @@ SELECT EXISTS(SELECT 1 FROM book WHERE content_hash=:content_hash);
 -- name: projection_book_deleted ->
 -- param: content_hash: &SqlParam<'_>
 SELECT deleted_at IS NOT NULL FROM book WHERE content_hash=:content_hash;
-
--- name: projection_book_format ->
--- param: content_hash: &BookId
-SELECT (SELECT format FROM book WHERE content_hash=:content_hash);
-
--- name: projection_set_book_facts !
--- param: content_hash: &BookId
--- param: format: Option<i64>
--- param: added_at: Option<i64>
-UPDATE book SET format=:format,added_at=:added_at
-WHERE content_hash=:content_hash AND (format,added_at) IS NOT (:format,:added_at);
 
 -- name: projection_set_book_lifecycle !
 -- param: content_hash: &BookId
@@ -66,7 +37,7 @@ WHERE content_hash=:content_hash AND (deleted_at,trash_origin_dir_id) IS NOT (:d
 
 -- name: projection_set_book_reading !
 -- param: content_hash: &BookId
--- param: position: Option<&str>
+-- param: position: Option<&[u8]>
 -- param: progress: f32
 -- param: read_at: Option<i64>
 UPDATE book SET read_pos=:position,read_progress=:progress,read_at=:read_at
@@ -83,11 +54,6 @@ INSERT INTO book_transfer(content_hash,cover_state) VALUES(:arg_1,'pending') ON 
 -- name: projection_clear_deleted_downloads !
 -- param: content_hash: &SqlParam<'_>
 UPDATE book_dir SET is_downloaded=0 WHERE book_row_id=(SELECT row_id FROM book WHERE content_hash=:content_hash) AND is_downloaded!=0;
-
--- name: projection_clear_title !
--- param: content_hash: &SqlParam<'_>
--- param: search_title: &SqlParam<'_>
-UPDATE book SET title=NULL,subtitle=NULL,search_title=:search_title WHERE content_hash=:content_hash;
 
 -- name: projection_clear_description !
 -- param: content_hash: &SqlParam<'_>
@@ -112,17 +78,13 @@ DELETE FROM book_dir WHERE book_row_id=(SELECT row_id FROM book WHERE content_ha
 -- param: content_hash: &SqlParam<'_>
 SELECT file_name FROM book_dir WHERE dir_id=:dir_id AND deleted_at IS NULL AND book_row_id!=(SELECT row_id FROM book WHERE content_hash=:content_hash);
 
--- name: projection_clear_recording !
+-- name: projection_clear_narrator !
 -- param: content_hash: &SqlParam<'_>
-UPDATE book_local_state SET recording_json=NULL WHERE content_hash=:content_hash AND recording_json IS NOT NULL;
+UPDATE book_local_state SET narrator=NULL WHERE content_hash=:content_hash AND narrator IS NOT NULL;
 
 -- name: projection_clear_pdf_metadata !
 -- param: content_hash: &SqlParam<'_>
 DELETE FROM pdf_reader_metadata WHERE content_hash=:content_hash;
-
--- name: projection_clear_languages !
--- param: book_row_id: &SqlParam<'_>
-DELETE FROM book_language WHERE book_row_id=:book_row_id;
 
 -- name: projection_upsert_placement !
 -- param: arg_1: &SqlParam<'_>
@@ -134,8 +96,9 @@ INSERT INTO book_dir(dir_id,book_row_id,file_name,local_hash)
 
 -- name: projection_trim_dirty_annotations !
 -- param: content_hash: &SqlParam<'_>
+-- param: annotations: &str
 DELETE FROM annotation WHERE id IN (
-    SELECT d.state_key FROM sync_projection_dirty d
-    LEFT JOIN sync_state_version v USING(state_kind,state_key,state_subkey)
-    WHERE d.state_kind='annotation' AND v.body IS NULL
+    SELECT d.value FROM json_each(:annotations) d
+    LEFT JOIN sync_state_version v ON v.state_kind='annotation' AND v.state_key=d.value AND v.state_subkey=''
+    WHERE v.body IS NULL
 ) AND book_row_id=(SELECT row_id FROM book WHERE content_hash=:content_hash);

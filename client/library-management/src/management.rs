@@ -1,27 +1,28 @@
 //! Library lifecycle and storage policy.
-use crate::executor::{BackendExecutor, BackendOutput, BackendSend};
+use crate::executor::{BackendOutput, BackendSend};
 use crate::library::{LibraryHandle, LibraryOpenOptions};
-use crate::{BackendError, LibraryId};
+use crate::{LibraryId, ManagementError};
 use account_client::{Session, Url};
-use client_platform_runtime::storage_queue;
-use client_protocol::Failure;
+use account_contract::LibraryStorage;
 use cpu_contract::CpuHost;
-use library_registry::{CloudStorageReset, LibraryEntry, LibraryRegistry};
+#[cfg(not(target_arch = "wasm32"))]
+use library_registry::LibraryRootRecovery;
+use library_registry::{CloudStorageReset, LibraryConfiguration, LibraryEntry, LibraryRegistry};
 use library_services::account::LibraryAccount;
 use library_services::interest::{InterestLease, NotificationInterest};
+use operation_failure::{Failure, OperationError};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use sync_common::storage::LibraryStorage;
 use tokio::sync::watch;
 
 mod account;
+mod background;
 mod client;
 mod folder_error;
 mod lifecycle;
 mod locations;
 #[cfg(not(target_arch = "wasm32"))]
 mod root_recovery;
-mod storage_copy;
 pub use folder_error::{LibraryFolderError, LibraryFolderStep};
 #[cfg(not(target_arch = "wasm32"))]
 mod library_move;
@@ -29,25 +30,23 @@ mod quota;
 mod registration;
 pub use account::LibraryListState;
 mod statistics;
-pub use client::{ManagementClient, NotificationLease};
-pub use statistics::{LocalLibraryStorageUsage, StorageCopyJournal};
+pub use client::{CreatedLibraries, LibraryCreation, ManagementClient, NotificationLease};
+pub use statistics::LocalLibraryStorageUsage;
 
 /// Host capabilities; library creation does not depend on an application object.
 pub struct LibraryServiceConfig {
     pub registry: LibraryRegistry,
     #[cfg(not(target_arch = "wasm32"))]
     pub preference_storage_root: std::path::PathBuf,
-    pub executor: BackendExecutor,
     pub cpu: Arc<dyn CpuHost>,
     pub account: LibraryAccount,
     pub notification_interest: NotificationInterest,
     pub sync_server: Url,
     pub metadata_server: String,
     pub library_list_changed: watch::Sender<()>,
-    pub account_wake: watch::Sender<()>,
     pub cloud_quota_lock: Arc<tokio::sync::Mutex<()>>,
     pub library_location_lock: Arc<tokio::sync::Mutex<()>>,
-    pub storage_copy_lock: Arc<tokio::sync::Mutex<()>>,
+    pub storage_change_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub root_failures: async_channel::Sender<LibraryId>,
 }
@@ -68,53 +67,57 @@ impl Drop for LibraryService {
 
 impl LibraryService {
     pub fn new(config: LibraryServiceConfig) -> Arc<Self> {
-        let service = Arc::new(Self { config, handles: Mutex::new(Some(HashMap::new())), opening: tokio::sync::Mutex::new(()) });
-        #[cfg(not(target_arch = "wasm32"))]
-        service.start_library_move_cleanups();
-        service
+        Arc::new(Self { config, handles: Mutex::new(Some(HashMap::new())), opening: tokio::sync::Mutex::new(()) })
     }
 
     /// Resolve an already-open library at a transport or workflow boundary.
-    pub fn handle(&self, id: &LibraryId) -> Result<LibraryHandle, BackendError> {
-        self.try_handle(id).ok_or_else(|| BackendError::message(format!("library {id} is not open")))
+    pub fn handle(&self, id: &LibraryId) -> Result<LibraryHandle, ManagementError> {
+        self.try_handle(id).ok_or_else(|| ManagementError::from(format!("library {id} is not open")))
     }
 
     pub(crate) fn try_handle(&self, id: &LibraryId) -> Option<LibraryHandle> {
-        self.handles.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(id).cloned()
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(id).filter(|handle| !handle.is_closed()).cloned()
     }
 
     pub(crate) fn open_handles(&self) -> Vec<LibraryHandle> {
-        self.handles.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|handles| handles.values().cloned().collect()).unwrap_or_default()
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|handles| handles.values().filter(|handle| !handle.is_closed()).cloned().collect()).unwrap_or_default()
     }
 
-    // Construction never holds the map lock or blocks handle lookups.
-    pub(crate) async fn open_handle(self: &Arc<Self>, options: LibraryOpenOptions, reset_token: Option<CloudStorageReset>) -> Result<bool, BackendError> {
-        let _opening = self.opening.lock().await;
-        let id = options.id;
-        {
-            let handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
-            let handles = handles.as_ref().ok_or_else(|| BackendError::message("library service has shut down"))?;
-            if handles.contains_key(&id) {
-                return Ok(false);
-            }
+    // The caller holds `opening` across root changes and construction. Handle
+    // lookups stay available, but closed handles cannot accept new clients.
+    async fn open_handle(self: &Arc<Self>, id: LibraryId, reset_local_presence: bool) -> Result<(), ManagementError> {
+        if self.handles.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
+            return Err(ManagementError::from("library service has shut down"));
         }
-        let handle = LibraryHandle::open(options, &self.config.executor).await?;
+        if self.try_handle(&id).is_some() {
+            return Ok(());
+        }
+        let (options, reset_token) = self.open_options(id).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let options = LibraryOpenOptions { reset_local_presence: reset_local_presence || options.reset_local_presence, ..options };
+        #[cfg(target_arch = "wasm32")]
+        let _ = reset_local_presence;
+        let handle = LibraryHandle::open(options).await?;
         self.run(move |service| {
             // Finalize the applied reset and publish in the same storage command
             // as the access check. A failed acknowledgement leaves no live handle.
             service.entry_on_storage(&id)?;
             let mut handles = service.handles.lock().unwrap_or_else(PoisonError::into_inner);
-            let handles = handles.as_mut().ok_or_else(|| BackendError::message("library service has shut down"))?;
+            let handles = handles.as_mut().ok_or_else(|| ManagementError::from("library service has shut down"))?;
             // Shutdown cannot interleave with acknowledgement and publication.
             if let Some(token) = reset_token {
-                service.config.registry.acknowledge_cloud_storage_reset(&id, token).map_err(BackendError::operation)?;
+                service.config.registry.acknowledge_cloud_storage_reset(&id, token)?;
             }
             handles.insert(id, handle);
-            Ok(true)
+            Ok(())
         })
         .await?;
-        self.config.account_wake.send_replace(());
-        Ok(true)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.config.registry.access(move |registry| registry.remember_library_root(&id)).await?;
+        if let Some(library) = self.try_handle(&id) {
+            library.initialize_background();
+        }
+        Ok(())
     }
 
     pub fn retire(&self, id: &LibraryId) {
@@ -133,82 +136,85 @@ impl LibraryService {
         }
     }
 
-    pub(crate) async fn run<T: BackendOutput + Send>(self: &Arc<Self>, operation: impl FnOnce(Arc<Self>) -> Result<T, BackendError> + BackendSend + Send + 'static) -> Result<T, BackendError> {
+    pub(crate) async fn run<T: BackendOutput + Send>(self: &Arc<Self>, operation: impl FnOnce(Arc<Self>) -> Result<T, ManagementError> + BackendSend + Send + 'static) -> Result<T, ManagementError> {
         let service = self.clone();
-        storage_queue::run(move || operation(service)).await.map_err(BackendError::message)?
+        self.config.registry.access(move |_| Ok(operation(service))).await?
     }
 
     pub fn list_changes(&self) -> watch::Receiver<()> {
         self.config.library_list_changed.subscribe()
     }
 
-    pub fn notification_interest(&self, browsing: bool) -> InterestLease {
-        self.config.notification_interest.view(browsing)
+    pub fn notification_interest(&self) -> InterestLease {
+        self.config.notification_interest.view()
     }
 
-    pub async fn current_account(self: &Arc<Self>) -> Result<Option<Session>, BackendError> {
+    pub async fn current_account(self: &Arc<Self>) -> Result<Option<Session>, ManagementError> {
         self.run(move |service| service.current_account_on_storage()).await
     }
 
-    pub(crate) fn current_account_on_storage(&self) -> Result<Option<Session>, BackendError> {
-        self.config.account.current().map_err(crate::account::account_error)
+    pub(crate) fn current_account_on_storage(&self) -> Result<Option<Session>, ManagementError> {
+        self.config.account.current().map_err(ManagementError::from)
     }
 
-    pub async fn account_identity(self: &Arc<Self>) -> Result<Option<String>, BackendError> {
+    pub async fn account_identity(self: &Arc<Self>) -> Result<Option<String>, ManagementError> {
         self.run(move |service| service.account_identity_on_storage()).await
     }
 
-    pub(crate) fn account_identity_on_storage(&self) -> Result<Option<String>, BackendError> {
+    pub(crate) fn account_identity_on_storage(&self) -> Result<Option<String>, ManagementError> {
         Ok(self.current_account_on_storage()?.as_ref().map(Session::identity))
     }
 
-    pub(crate) fn bind_to_current_account_on_storage(&self, id: &LibraryId) -> Result<(), BackendError> {
-        if self.config.registry.device_only(id).map_err(BackendError::operation)? {
-            return Ok(());
-        }
-        if let Some(account) = self.account_identity_on_storage()? {
-            self.config.registry.bind_library_account(id, &account).map_err(BackendError::operation)?;
+    pub(crate) fn update_library_owner_on_storage(&self, id: &LibraryId) -> Result<(), ManagementError> {
+        if let Some(library) = self.try_handle(id) {
+            let owner = match self.config.registry.configuration(id)? {
+                LibraryConfiguration::Account { owner, .. } => Some(owner),
+                _ => None,
+            };
+            library.set_account_owner(owner);
         }
         Ok(())
     }
 
-    fn library_account(&self, id: LibraryId) -> LibraryAccount {
-        let registry = self.config.registry.clone();
-        self.config.account.clone().with_authorization(move |session| {
-            if registry.device_only(&id).map_err(|error| std::io::Error::other(error))? {
-                return Ok(false);
+    pub(crate) fn bind_to_current_account_on_storage(&self, id: &LibraryId) -> Result<(), ManagementError> {
+        if !self.config.registry.device_only(id)? {
+            if let Some(account) = self.account_identity_on_storage()? {
+                self.config.registry.bind_library_account(id, &account)?;
             }
-            let account = session.identity();
-            if !registry.accessible_to_account(&id, Some(&account)).map_err(|error| std::io::Error::other(error))? {
-                return Ok(false);
-            }
-            registry.bind_library_account(&id, &account).map_err(|error| std::io::Error::other(error))?;
-            Ok(true)
-        })
+        }
+        self.update_library_owner_on_storage(id)
     }
 
-    pub async fn list(self: &Arc<Self>) -> Result<Vec<LibraryEntry>, BackendError> {
+    pub(crate) fn bind_unowned_libraries_on_storage(&self, account: &str) -> Result<(), ManagementError> {
+        self.config.registry.bind_unowned_libraries(account)?;
+        for library in self.open_handles() {
+            self.update_library_owner_on_storage(library.id())?;
+        }
+        Ok(())
+    }
+
+    pub async fn list(self: &Arc<Self>) -> Result<Vec<LibraryEntry>, ManagementError> {
         self.run(move |service| service.list_on_storage()).await
     }
 
-    pub(crate) fn list_on_storage(&self) -> Result<Vec<LibraryEntry>, BackendError> {
-        self.config.registry.entries_for_account(self.account_identity_on_storage()?.as_deref()).map_err(BackendError::operation)
+    pub(crate) fn list_on_storage(&self) -> Result<Vec<LibraryEntry>, ManagementError> {
+        self.config.registry.entries_for_account(self.account_identity_on_storage()?.as_deref()).map_err(ManagementError::from)
     }
 
-    pub async fn entry(self: &Arc<Self>, library_id: &LibraryId) -> Result<LibraryEntry, BackendError> {
+    pub async fn entry(self: &Arc<Self>, library_id: &LibraryId) -> Result<LibraryEntry, ManagementError> {
         let library_id = *library_id;
         self.run(move |service| service.entry_on_storage(&library_id)).await
     }
 
-    pub(crate) fn entry_on_storage(&self, library_id: &LibraryId) -> Result<LibraryEntry, BackendError> {
-        if !self.config.registry.accessible_to_account(library_id, self.account_identity_on_storage()?.as_deref()).map_err(BackendError::operation)? {
-            return Err(BackendError::classified(Failure::SignInRequired, "sign in to the account that owns this library"));
+    pub(crate) fn entry_on_storage(&self, library_id: &LibraryId) -> Result<LibraryEntry, ManagementError> {
+        if !self.config.registry.accessible_to_account(library_id, self.account_identity_on_storage()?.as_deref())? {
+            return Err(ManagementError::from(OperationError::classified(Failure::SignInRequired, "sign in to the account that owns this library")));
         }
-        self.config.registry.entry(library_id).map_err(BackendError::operation)?.ok_or_else(|| BackendError::message(format!("library not found: {library_id}")))
+        self.config.registry.entry(library_id)?.ok_or_else(|| ManagementError::from(format!("library not found: {library_id}")))
     }
 
     /// Startup isolates unavailable libraries so other libraries can still open.
-    pub async fn open_registered(self: &Arc<Self>) -> Result<(), BackendError> {
+    pub async fn open_registered(self: &Arc<Self>) -> Result<(), ManagementError> {
         for entry in self.list().await? {
             if self.try_handle(entry.library_id()).is_some() {
                 continue;
@@ -220,22 +226,22 @@ impl LibraryService {
         Ok(())
     }
 
-    pub async fn create_with_asset_storage(self: &Arc<Self>, name: String, asset_storage_enabled: bool) -> Result<LibraryEntry, BackendError> {
+    pub async fn create_with_asset_storage(self: &Arc<Self>, name: String, asset_storage_enabled: bool) -> Result<LibraryEntry, ManagementError> {
         let entry = self.register_with_asset_storage(&name, None, asset_storage_enabled).await?;
         self.finish_created(entry).await
     }
 
     /// Register first so a caller adding folders can report registration and open failures separately.
-    pub async fn register_with_asset_storage(self: &Arc<Self>, name: &str, locator: Option<String>, asset_storage_enabled: bool) -> Result<LibraryEntry, BackendError> {
+    pub async fn register_with_asset_storage(self: &Arc<Self>, name: &str, locator: Option<String>, asset_storage_enabled: bool) -> Result<LibraryEntry, ManagementError> {
         let storage = if asset_storage_enabled { LibraryStorage::Bokheim } else { LibraryStorage::Local };
         let name = name.to_owned();
         self.run(move |this| {
-            let previous = this.config.registry.entries().map_err(BackendError::operation)?;
+            let previous = this.config.registry.entries()?;
             let device_only = !storage.uses_bokheim_assets();
             let library_root = if locator.is_none() { this.effective_library_root()? } else { this.config.registry.default_library_root().to_owned() };
-            let entry = this.config.registry.create_with_storage_root(&name, locator, storage, &library_root).map_err(BackendError::operation)?;
-            if device_only && !this.config.registry.has_account(entry.library_id()).map_err(BackendError::operation)? {
-                this.config.registry.make_device_only(entry.library_id()).map_err(BackendError::operation)?;
+            let entry = this.config.registry.create_with_storage_root(&name, locator, storage, &library_root)?;
+            if device_only && !this.config.registry.has_account(entry.library_id())? {
+                this.config.registry.make_device_only(entry.library_id())?;
             }
             this.bind_to_current_account_on_storage(entry.library_id())?;
             if previous.iter().any(|old| old.library_id() == entry.library_id() && old.storage_locator() != entry.storage_locator()) {
@@ -247,7 +253,7 @@ impl LibraryService {
     }
 
     /// The check and creation share one storage command to avoid duplicate import destinations.
-    pub async fn ensure_import_library(self: &Arc<Self>) -> Result<LibraryEntry, BackendError> {
+    pub async fn ensure_import_library(self: &Arc<Self>) -> Result<LibraryEntry, ManagementError> {
         let _location = self.config.library_location_lock.lock().await;
         for entry in self.list().await? {
             if self.try_handle(entry.library_id()).is_some() || self.open(entry.library_id()).await.is_ok() {
@@ -259,48 +265,42 @@ impl LibraryService {
         self.finish_created(entry).await
     }
 
-    pub async fn finish_created(self: &Arc<Self>, entry: LibraryEntry) -> Result<LibraryEntry, BackendError> {
+    pub async fn finish_created(self: &Arc<Self>, entry: LibraryEntry) -> Result<LibraryEntry, ManagementError> {
         self.open(entry.library_id()).await?;
         self.config.library_list_changed.send_replace(());
-        self.config.account_wake.send_replace(());
+        if let Err(error) = self.publish_library_changes(*entry.library_id()).await {
+            log::warn!("library creation has pending account changes: {error}");
+        }
+        if let Some(library) = self.try_handle(entry.library_id()) {
+            library.request_remote_refresh();
+        }
         Ok(entry)
     }
 
-    pub async fn rename_library(self: &Arc<Self>, library_id: &LibraryId, name: &str) -> Result<(), BackendError> {
+    pub async fn rename_library(self: &Arc<Self>, library_id: &LibraryId, name: &str) -> Result<(), ManagementError> {
         let library_id = *library_id;
         let name = name.to_owned();
         self.run(move |this| {
             // Require an existing library; renaming must never recreate a deleted one.
             this.entry_on_storage(&library_id)?;
-            this.config.registry.rename_library(&library_id, &name).map_err(BackendError::operation)?;
+            this.config.registry.rename_library(&library_id, &name)?;
             this.config.library_list_changed.send_replace(());
-            this.config.account_wake.send_replace(());
             Ok(())
         })
-        .await
+        .await?;
+        if let Err(error) = self.publish_library_changes(library_id).await {
+            log::warn!("library rename will resume in the next sync: {error}");
+        }
+        if let Some(library) = self.try_handle(&library_id) {
+            library.request_remote_refresh();
+        }
+        Ok(())
     }
 
-    pub async fn open(self: &Arc<Self>, library_id: &LibraryId) -> Result<(), BackendError> {
+    pub async fn open(self: &Arc<Self>, library_id: &LibraryId) -> Result<(), ManagementError> {
         let library_id = *library_id;
-        let result = async {
-            let (options, reset_token) = self
-                .run(move |this| {
-                    this.entry_on_storage(&library_id)?;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let recovered = matches!(this.config.registry.recover_library_root(&library_id, &this.effective_library_root()?).map_err(BackendError::operation)?, library_registry::LibraryRootRecovery::Recovered(_));
-                    let (options, reset_token) = this.open_options_on_storage(library_id)?;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let options = LibraryOpenOptions { reset_local_presence: recovered, ..options };
-                    Ok((options, reset_token))
-                })
-                .await?;
-            if self.open_handle(options, reset_token).await? {
-                #[cfg(not(target_arch = "wasm32"))]
-                self.config.registry.access(move |registry| registry.remember_library_root(&library_id)).await.map_err(BackendError::operation)?;
-            }
-            Ok(())
-        }
-        .await;
+        let _opening = self.opening.lock().await;
+        let result = self.open_handle(library_id, false).await;
         #[cfg(not(target_arch = "wasm32"))]
         if result.is_err() {
             let _ = self.config.root_failures.try_send(library_id);
@@ -308,37 +308,54 @@ impl LibraryService {
         result
     }
 
-    /// Resolve registry policy and host services for opening a library.
-    pub async fn open_options(self: &Arc<Self>, library_id: LibraryId) -> Result<(LibraryOpenOptions, Option<CloudStorageReset>), BackendError> {
-        self.run(move |service| service.open_options_on_storage(library_id)).await
-    }
-
-    pub(crate) fn open_options_on_storage(self: &Arc<Self>, library_id: LibraryId) -> Result<(LibraryOpenOptions, Option<CloudStorageReset>), BackendError> {
-        if matches!(self.config.registry.configuration(&library_id).map_err(BackendError::operation)?, library_registry::LibraryConfiguration::LegacyExternal { .. }) {
-            return Err(BackendError::message("this library uses cloud-folder storage that this app version cannot open"));
-        }
-        let reset_token = self.config.registry.cloud_storage_reset(&library_id).map_err(BackendError::operation)?;
-        let storage = self.config.registry.storage(&library_id).map_err(BackendError::operation)?;
-        let entry = self.entry_on_storage(&library_id)?;
-        let library_path = entry.storage_locator();
-        Ok((
-            LibraryOpenOptions {
-                id: library_id,
-                root: library_path.to_owned(),
-                database_locator: self.config.registry.library_database_locator(&library_id, library_path),
-                default_sync_server_url: self.current_account_on_storage()?.map(|session| session.server_url().clone()).unwrap_or_else(|| self.config.sync_server.clone()),
-                metadata_server_url: self.config.metadata_server.clone(),
-                storage,
-                reset_cloud_presence: reset_token.is_some(),
-                #[cfg(not(target_arch = "wasm32"))]
-                reset_local_presence: false,
-                account: self.library_account(library_id),
-                cpu: self.config.cpu.clone(),
-                notification_interest: self.config.notification_interest.clone(),
-                #[cfg(not(target_arch = "wasm32"))]
-                root_failures: Some(self.config.root_failures.clone()),
-            },
-            reset_token,
-        ))
+    /// Resolve account access, folder recovery, and storage policy in one registry command.
+    pub async fn open_options(self: &Arc<Self>, library_id: LibraryId) -> Result<(LibraryOpenOptions, Option<CloudStorageReset>), ManagementError> {
+        self.run(move |service| {
+            let session = service.current_account_on_storage()?;
+            let mut configuration = service.config.registry.configuration(&library_id)?;
+            if !configuration.accessible_to_account(session.as_ref().map(Session::identity).as_deref()) {
+                return Err(ManagementError::from(OperationError::classified(Failure::SignInRequired, "sign in to the account that owns this library")));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let (entry, recovered) = match service.config.registry.recover_library_root(&library_id, &service.effective_library_root()?)? {
+                LibraryRootRecovery::Unchanged(entry) => (entry, false),
+                LibraryRootRecovery::Recovered(entry) => (entry, true),
+            };
+            #[cfg(target_arch = "wasm32")]
+            let entry = service.config.registry.entry(&library_id)?.ok_or_else(|| ManagementError::from(format!("library not found: {library_id}")))?;
+            if !configuration.device_only() {
+                if let Some(session) = &session {
+                    configuration = service.config.registry.bind_library_account(&library_id, &session.identity())?;
+                }
+            }
+            let reset_token = service.config.registry.cloud_storage_reset(&library_id)?;
+            let storage = configuration.storage();
+            let owner = match configuration {
+                LibraryConfiguration::Account { owner, .. } => Some(owner),
+                _ => None,
+            };
+            let library_path = entry.storage_locator();
+            Ok((
+                LibraryOpenOptions {
+                    id: library_id,
+                    root: library_path.to_owned(),
+                    database_locator: service.config.registry.library_database_locator(&library_id, library_path),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    assets_locator: service.config.registry.library_assets_locator(&library_id),
+                    default_sync_server_url: session.map(|session| session.server_url().clone()).unwrap_or_else(|| service.config.sync_server.clone()),
+                    metadata_server_url: service.config.metadata_server.clone(),
+                    storage,
+                    reset_cloud_presence: reset_token.is_some(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    reset_local_presence: recovered,
+                    account: service.config.account.clone().with_owner(owner),
+                    cpu: service.config.cpu.clone(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    root_failures: Some(service.config.root_failures.clone()),
+                },
+                reset_token,
+            ))
+        })
+        .await
     }
 }

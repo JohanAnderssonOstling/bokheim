@@ -5,15 +5,7 @@ use gpui::{black, canvas};
 use pdf_reader_core::PageTextGeometry;
 use std::ops::Range;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ReadingRulerStyle {
-    Band,
-    Focus,
-    Underline,
-    #[default]
-    #[serde(other)]
-    Off,
-}
+pub use reader_types::ReadingRulerStyle;
 
 #[derive(Clone, Copy, Debug)]
 struct RulerAnchor {
@@ -152,9 +144,9 @@ impl PdfView {
     }
 
     fn visible_ruler_lines(&self) -> Vec<VisibleLine> {
-        let slots = self.screen_slots(self.available_width);
+        let slots = self.screen_slots(self.viewport.width);
         let mut lines = Vec::new();
-        let viewport = Bounds::new(point(px(0.0), px(0.0)), size(px(self.available_width), px(self.flow_column_height())));
+        let viewport = Bounds::new(point(px(0.0), px(0.0)), size(px(self.viewport.width), px(self.flow_column_height())));
         let base = self.flow_base_index();
         // A partially scrolled viewport may also contain the following stream.
         for (slot, &(left, width)) in slots.iter().enumerate() {
@@ -170,7 +162,7 @@ impl PdfView {
                         let count = (height / 24.0).ceil().max(1.0) as usize;
                         for index in 0..count {
                             let y = index as f32 * 24.0;
-                            let rect = NormalizedRect::new(0.0, y / height, 1.0, 24.0f32.min(height - y) / height);
+                            let rect = NormalizedRect::clamped(0.0, y / height, 1.0, 24.0f32.min(height - y) / height);
                             let bounds = normalized_bounds(rect, column_bounds);
                             if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
                                 let page_y = column.column_point_to_page((0.0, rect.top())).1;
@@ -224,7 +216,7 @@ impl PdfView {
             ReadingRulerStyle::Focus => {
                 let column = lines[index].column;
                 let band = Bounds::new(point(column.left(), band.top()), size(column.size.width, band.size.height));
-                focus_mask(band, size(px(self.available_width), px(self.flow_column_height()))).into_iter().map(|bounds| (bounds, black().opacity(0.55))).collect()
+                focus_mask(band, size(px(self.viewport.width), px(self.flow_column_height()))).into_iter().map(|bounds| (bounds, black().opacity(0.55))).collect()
             }
         }
     }
@@ -239,7 +231,7 @@ impl PdfView {
             return;
         }
         let revision = self.navigation_revision;
-        self.reveal_annotation(anchor.page, NormalizedRect::new(0.0, anchor.page_y, 1.0, 0.001), cx);
+        self.reveal_annotation(anchor.page, NormalizedRect::clamped(0.0, anchor.page_y, 1.0, 0.001), cx);
         self.navigation_revision = revision;
     }
 }
@@ -291,12 +283,12 @@ mod tests {
     #[test]
     fn source_lines_keep_columns_and_control_boundaries() {
         let geometry = PageTextGeometry::new([
-            TextCharacter::new(0, 'A', NormalizedRect::new(0.1, 0.1, 0.02, 0.02)),
-            TextCharacter::new(1, 'B', NormalizedRect::new(0.12, 0.1, 0.02, 0.02)),
-            TextCharacter::new(2, '\n', NormalizedRect::new(0.0, 0.0, 0.0, 0.0)),
-            TextCharacter::new(3, 'C', NormalizedRect::new(0.1, 0.2, 0.02, 0.02)),
-            TextCharacter::new(4, 'D', NormalizedRect::new(0.6, 0.1, 0.02, 0.02)),
-            TextCharacter::new(5, 'E', NormalizedRect::new(0.6, 0.2, 0.02, 0.02)),
+            TextCharacter::new(0, 'A', NormalizedRect::clamped(0.1, 0.1, 0.02, 0.02)),
+            TextCharacter::new(1, 'B', NormalizedRect::clamped(0.12, 0.1, 0.02, 0.02)),
+            TextCharacter::new(2, '\n', NormalizedRect::clamped(0.0, 0.0, 0.0, 0.0)),
+            TextCharacter::new(3, 'C', NormalizedRect::clamped(0.1, 0.2, 0.02, 0.02)),
+            TextCharacter::new(4, 'D', NormalizedRect::clamped(0.6, 0.1, 0.02, 0.02)),
+            TextCharacter::new(5, 'E', NormalizedRect::clamped(0.6, 0.2, 0.02, 0.02)),
         ]);
         let lines = text_lines(&geometry);
         assert_eq!(lines.len(), 4);
@@ -316,7 +308,7 @@ mod tests {
                 raster_crop: page.raster_crop,
                 page_crop: page.page_crop,
             };
-            copy.ruler_lines = (0..6).map(|index| TextLine { characters: index * 10..index * 10 + 5, bounds: NormalizedRect::new(0.1, 0.1 + index as f32 * 0.1, 0.8, 0.03), region: 0 }).collect::<Vec<_>>().into();
+            copy.ruler_lines = (0..6).map(|index| TextLine { characters: index * 10..index * 10 + 5, bounds: NormalizedRect::clamped(0.1, 0.1 + index as f32 * 0.1, 0.8, 0.03), region: 0 }).collect::<Vec<_>>().into();
             *page = Arc::new(copy);
         }
     }
@@ -327,9 +319,9 @@ mod tests {
         view.update(cx, |view, cx| {
             install_lines(view);
             let revision = view.navigation_revision;
-            let geometry = PageTextGeometry::new([TextCharacter::new(0, 'A', NormalizedRect::new(0.1, 0.1, 0.1, 0.1))]);
+            let geometry = PageTextGeometry::new([TextCharacter::new(0, 'A', NormalizedRect::clamped(0.1, 0.1, 0.1, 0.1))]);
             let selection = Arc::new(geometry.select((0.12, 0.12), (0.18, 0.18)).unwrap());
-            view.selection = vec![SelectedPdfPage { page_index: 0, selection: selection.clone(), crop: NormalizedRect::new(0.0, 0.0, 1.0, 1.0) }];
+            view.selection = vec![SelectedPdfPage { page_index: 0, selection: selection.clone(), crop: NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0) }];
             assert!(!view.step_reading_ruler(true, cx));
             view.set_reading_ruler(ReadingRulerStyle::Band, 2, rgb(0x466853).into(), cx);
             let first = view.prepare_reading_ruler();
@@ -391,14 +383,16 @@ mod tests {
 
     #[gpui::test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn resizing_keeps_the_ruler_passage_visible_instead_of_resetting_to_the_first_line(cx: &mut TestAppContext) {
+    async fn resizing_keeps_the_ruler_passage_visible_instead_of_resetting_to_the_first_line(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         let session = PdfDocumentSession::from_bytes("ruler-reflow", include_bytes!("../../../../../../shared/pdf-reader-core/tests/fixtures/cover-annotations.pdf").to_vec()).unwrap();
+        let session = Arc::new(session);
         let (view, cx) = super::super::tests::setup(cx);
         view.update(cx, |view, cx| {
-            view.info = Some(session.info().clone());
+            view.session = Some(session);
             view.trim_margins = false;
             view.zoom_mode = PdfZoomMode::FitWidth { columns: 2 };
-            view.page_geometry.insert(PageGeometryKey { page_index: 0, trim_margins: false }, PdfPageGeometry { crop: NormalizedRect::new(0.0, 0.0, 1.0, 1.0), break_avoidance: Arc::from([]) });
+            view.page_geometry.insert(PageGeometryKey { page_index: 0, trim_margins: false }, PdfPageGeometry { crop: NormalizedRect::clamped(0.0, 0.0, 1.0, 1.0), break_avoidance: Arc::from([]) });
             view.set_available_size(600.0, 200.0, cx);
             install_lines(view);
             view.set_reading_ruler(ReadingRulerStyle::Band, 1, rgb(0x466853).into(), cx);

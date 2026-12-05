@@ -7,7 +7,6 @@ use std::sync::Arc;
 pub struct FontCatalog {
     pub families: Vec<String>,
     pub filtered: Vec<usize>,
-    pub cursor: usize,
     pub loaded: bool,
     pub loading: bool,
     pub(super) waiting_for_registration: bool,
@@ -32,7 +31,6 @@ impl FontCatalog {
         self.waiting_for_registration = false;
     }
     pub fn filter(&mut self, query: &str) {
-        self.cursor = 0;
         let query = query.to_lowercase();
         self.filtered = self.families.iter().enumerate().filter_map(|(index, family)| family.to_lowercase().contains(&query).then_some(index)).collect();
     }

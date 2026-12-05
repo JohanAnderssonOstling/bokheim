@@ -1,10 +1,10 @@
 //! Shared PostgreSQL connection and explicit schema setup/upgrades.
 
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
-use sync_common::{STATE_STORAGE_VERSION, SyncGeneration};
+use sync_common::SyncGeneration;
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,44 +102,20 @@ pub async fn migrate(database: &PostgresDatabase) -> Result<(), sqlx::Error> {
     for file in SCHEMA_FILES {
         sqlx::raw_sql(file).execute(&mut *transaction).await?;
     }
-    // This is an empty database, so no historical payloads need converting.
-    sqlx::raw_sql("CREATE TABLE sync_payload_migration (singleton boolean PRIMARY KEY CHECK(singleton), version bigint NOT NULL)").execute(&mut *transaction).await?;
-    sqlx::query("INSERT INTO sync_payload_migration(singleton,version) VALUES(true,$1)").bind(i64::from(STATE_STORAGE_VERSION)).execute(&mut *transaction).await?;
     transaction.commit().await
 }
 
-/// Whether startup must finish a supported historical upgrade before serving.
-/// Current installations avoid launching the data upgrader or scanning state.
+/// Whether startup must apply a supported relational schema upgrade.
 pub async fn needs_upgrade(database: &PostgresDatabase) -> Result<bool, sqlx::Error> {
     let version: i32 = sqlx::query_scalar("SELECT version FROM bokheim_schema_version").fetch_one(database.pool()).await?;
     match version {
-        SCHEMA_VERSION => needs_payload_upgrade(database).await,
-        14 | 17 | 18 | 19 | 20 | 21 | 22 => Ok(true),
-        _ => Err(sqlx::Error::Protocol(format!("unsupported sync schema version {version}; expected 14, 17, 18, 19, 20, 21, 22 or {SCHEMA_VERSION}"))),
+        SCHEMA_VERSION => Ok(false),
+        20 | 21 | 22 => Ok(true),
+        _ => Err(sqlx::Error::Protocol(format!("unsupported sync schema version {version}; expected 20, 21, 22 or {SCHEMA_VERSION}"))),
     }
-}
-
-/// Check the independently committed payload migration, without scanning opaque state.
-pub async fn needs_payload_upgrade(database: &PostgresDatabase) -> Result<bool, sqlx::Error> {
-    let exists: bool = sqlx::query_scalar("SELECT to_regclass('sync_payload_migration') IS NOT NULL").fetch_one(database.pool()).await?;
-    if !exists {
-        return Ok(true);
-    }
-    let version: Option<i64> = sqlx::query_scalar("SELECT version FROM sync_payload_migration WHERE singleton=true").fetch_optional(database.pool()).await?;
-    if version.is_some_and(|version| version > i64::from(STATE_STORAGE_VERSION)) {
-        return Err(sqlx::Error::Protocol("stored payload migration is newer than this server release".into()));
-    }
-    Ok(version != Some(i64::from(STATE_STORAGE_VERSION)))
-}
-
-/// Only historical schemas need the client-domain data migration executable.
-pub async fn needs_cloud_upgrade(database: &PostgresDatabase) -> Result<bool, sqlx::Error> {
-    let version: i32 = sqlx::query_scalar("SELECT version FROM bokheim_schema_version").fetch_one(database.pool()).await?;
-    Ok(matches!(version, 14 | 17 | 18 | 19))
 }
 
 /// Atomic relational step used by startup and explicit maintenance commands.
-/// Older cloud schemas first pass through the separate cloud-data upgrader.
 pub async fn upgrade_schema(database: &PostgresDatabase) -> Result<(), sqlx::Error> {
     let mut transaction = database.pool().begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('bokheim-schema-upgrade'))").execute(&mut *transaction).await?;
@@ -163,22 +139,7 @@ pub async fn upgrade_schema(database: &PostgresDatabase) -> Result<(), sqlx::Err
             .execute(&mut *transaction)
             .await?;
         }
-        // The separate client-domain tool completes 19 → 20 after this step.
-        19 => {}
-        17 | 18 => {
-            if version == 17 {
-                sqlx::raw_sql(include_str!("../schema/05_billing.sql")).execute(&mut *transaction).await?;
-            }
-            sqlx::raw_sql(include_str!("../schema/06_scheduled_billing.sql")).execute(&mut *transaction).await?;
-            sqlx::raw_sql(
-                "ALTER TABLE bokheim_schema_version DROP CONSTRAINT bokheim_schema_version_version_check;
-                 UPDATE bokheim_schema_version SET version=19;
-                 ALTER TABLE bokheim_schema_version ADD CONSTRAINT bokheim_schema_version_version_check CHECK (version=19);",
-            )
-            .execute(&mut *transaction)
-            .await?;
-        }
-        _ => return Err(sqlx::Error::Protocol(format!("unsupported sync schema upgrade from {version}; expected 17, 18, 19, 20, 21, 22 or {SCHEMA_VERSION}"))),
+        _ => return Err(sqlx::Error::Protocol(format!("unsupported sync schema upgrade from {version}; expected 20, 21, 22 or {SCHEMA_VERSION}"))),
     }
     transaction.commit().await
 }
@@ -188,9 +149,6 @@ pub async fn verify_schema(database: &PostgresDatabase) -> Result<(), sqlx::Erro
     let version: i32 = sqlx::query_scalar("SELECT version FROM bokheim_schema_version").fetch_one(database.pool()).await?;
     if version != SCHEMA_VERSION {
         return Err(sqlx::Error::Protocol(format!("unsupported sync schema version {version}; expected {SCHEMA_VERSION}")));
-    }
-    if needs_payload_upgrade(database).await? {
-        return Err(sqlx::Error::Protocol("stored payload migration is incomplete; run sync-server upgrade before serving".into()));
     }
     Ok(())
 }

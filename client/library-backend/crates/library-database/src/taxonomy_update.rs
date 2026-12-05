@@ -29,7 +29,7 @@ impl Database {
                 for id in rows {
                     let subjects = query_rows(|callback| tx.taxonomy_book_subjects(&id, callback), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)))?
                         .into_iter()
-                        .map(|(name, source, authority, code)| BookSubject::new(None, name, source, authority, code).map_err(DatabaseError::operation))
+                        .map(|(name, source, authority, code)| BookSubject::new(None, name, source, authority, code).map_err(DatabaseError::from))
                         .collect::<Result<Vec<_>, DatabaseError>>()?;
                     let metadata = BookMetadata { subjects, ..BookMetadata::default() };
                     let projected = project_book(&metadata)?;
@@ -46,18 +46,17 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sync_common::BookId;
+    use content_address::BookId;
     use subject_projection::{CATALOG_CONCEPT_SOURCE, UNIFIED_SYSTEM_ID};
 
     #[test]
     fn serving_session_defers_stale_subjects_until_maintenance() {
         let db = Database::open(":memory:").unwrap();
-        let library = sync_common::LibraryId::new_v4();
-        db.initialize_library_for_deferred_taxonomy(library).unwrap();
+        db.initialize_library_deferred_taxonomy().unwrap();
         db.connection.fixtures_insert_book_3(&BookId::from_bytes([0xaa; 32])).unwrap();
         db.connection.fixtures_insert_book_unified_concept().unwrap();
         db.connection.fixtures_update_library_local_state_taxonomy_revision().unwrap();
-        db.initialize_library_for_deferred_taxonomy(library).unwrap();
+        db.initialize_library_deferred_taxonomy().unwrap();
         assert_eq!(db.connection.fixtures_read_book_unified_concept_count(|row| row.get::<_, i64>(0)).unwrap(), 1);
         db.refresh_taxonomy_assignments().unwrap();
         assert_eq!(db.connection.fixtures_read_book_unified_concept_count(|row| row.get::<_, i64>(0)).unwrap(), 0);
@@ -116,10 +115,3 @@ mod tests {
 include_sqlite_sql::include_sql!("src/sql/taxonomy.sql");
 #[cfg(test)]
 use crate::sql_fixtures::FixturesSql;
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn refresh_taxonomy_assignments() -> ();
-    arguments () = ();
-    execute database, arguments => database.refresh_taxonomy_assignments();
-}

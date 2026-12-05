@@ -1,43 +1,79 @@
-//! Browser book capabilities and media URLs with their owning leases.
+//! Browser readers are built directly and retain their local resources.
 use super::browser::BookLease;
 use super::*;
-use crate::library::{browser_audiobook, DirectPlayback};
-use book_access::RemoteFileError;
-use client_platform_web::web_storage::FileReader;
-use library_model::PlaybackMetadata;
+use crate::library::{LibraryHandle, PlaybackLocation, browser_audiobook};
+use book_access::{FetchFuture, remote_file};
+use client_platform_web::{range_reader::ReaderLease, transport::resources::AsyncCallback, web_storage::FileReader};
+use operation_failure::OperationError;
 use remote_book_access::direct_audio_source;
-use std::future::Future;
-pub(crate) type Opened = (ResolvedBookData, BookLease);
 
-pub(super) async fn local(library: &LibraryResources, storage: &LibraryState, hash: BookId, info: &LocalBookInfo) -> Result<Option<Opened>, BackendError> {
-    let Some(file) = storage.assets().playback_reader(&hash).await.map_err(BackendError::operation)? else { return Ok(None) };
+pub(super) async fn local(handle: &LibraryHandle, storage: &AssetStore, hash: BookId, info: &LocalBookInfo) -> Result<Option<ResolvedBook>, LibraryError> {
+    let Some(file) = storage.playback_reader(&hash).await? else { return Ok(None) };
     if matches!(info.format, BookFormat::M4b | BookFormat::Mp3Folder) {
-        let metadata = storage.database().audiobook_playback_metadata(&hash).await?;
-        return audio(metadata, Some(file), direct_audio_source(library.sync.http_client(), &library.account, library.id, hash)).await.map(Some);
+        return audio(handle, hash, Some(file)).await.map(Some);
     }
-    let pdf_metadata = match file.book_id().await.map_err(BackendError::operation)? {
-        Some(_book_id) => storage.database().pdf_metadata(&hash).await?,
-        None => None,
+    let library = &handle.owner.resources;
+    let metadata = if info.format == BookFormat::Pdf && file.book_id().await?.is_some() { library.database.run(move |database| database.pdf_metadata(&hash)).await? } else { None };
+    let (length, reader) = crate::executor::run_blocking(move || ReaderLease::new(file)).await??;
+    let lease = Arc::new(handle.retain_book(BookLease::Local(reader))?);
+    let fetch = move |offset, length| -> FetchFuture<'static, Result<Vec<u8>, OperationError>> { Box::pin(lease.clone().read(offset, length)) };
+    let book = if info.format == BookFormat::Pdf {
+        ResolvedBook::Pdf(PdfBook { reader: remote_file::browser_reader(length, Vec::new(), fetch)?, metadata })
+    } else {
+        ResolvedBook::Document(DocumentBook::from_async_source(DocumentFormat::try_from(info.format)?, AsyncBookSource::browser(length, Vec::new(), fetch)?))
     };
-    use crate::library::book::browser::SOURCES;
-    let (source, lease) = client_platform_runtime::executor::run_blocking(move || client_platform_web::range_reader::register(file)).await.map_err(BackendError::operation)?.map_err(BackendError::operation)?;
-    let capability = source.capability.clone();
-    SOURCES.lock().expect("browser book sources").insert(capability.clone(), (library.id, lease));
-    let source = BookSource::Local { capability: source.capability, length: source.length };
-    let lease = BookLease::Local(capability);
-    Ok(Some((ResolvedBookData { pdf_metadata, format: info.format, source }, lease)))
+    Ok(Some(book))
 }
-pub(super) async fn remote(library: &LibraryResources, storage: &LibraryState, hash: BookId, info: &LocalBookInfo) -> Result<Opened, BackendError> {
+
+pub(super) async fn remote(handle: &LibraryHandle, _storage: &AssetStore, hash: BookId, info: &LocalBookInfo) -> Result<ResolvedBook, LibraryError> {
     if matches!(info.format, BookFormat::M4b | BookFormat::Mp3Folder) {
-        let metadata = storage.database().audiobook_playback_metadata(&hash).await?;
-        return audio(metadata, None, direct_audio_source(library.sync.http_client(), &library.account, library.id, hash)).await;
+        return audio(handle, hash, None).await;
     }
-    Ok((library.remote_book_source(storage, hash, info.format).await?, BookLease::None))
+    let library = &handle.owner.resources;
+    if info.format == BookFormat::Pdf {
+        let (source, prefix) = describe_remote_file(&library.http_client, &library.account, library.id, hash).await?;
+        let length = source.length;
+        let fetch = remote_file::browser_bundle_fetch(batch_fetch(handle.clone(), source))?;
+        let reader = book_access::pdf_bundle::open(length, prefix, fetch).map_err(|error| OperationError::from_classified(&error))?;
+        return Ok(ResolvedBook::Pdf(PdfBook { reader, metadata: library.database.run(move |database| database.pdf_metadata(&hash)).await? }));
+    }
+    let format = DocumentFormat::try_from(info.format)?;
+    let source = handle.remote_document_source(hash, format, true).await?;
+    Ok(ResolvedBook::Document(DocumentBook::from_remote_source(format, source)))
 }
-async fn audio(metadata: Option<PlaybackMetadata>, file: Option<FileReader>, remote: impl Future<Output = Result<DirectPlayback, RemoteFileError>>) -> Result<Opened, BackendError> {
-    let (source, lease) = browser_audiobook::prepare(metadata, file, remote).await?;
-    let format = source.metadata.format;
-    Ok((ResolvedBookData { pdf_metadata: None, format, source: BookSource::Audiobook(source) }, BookLease::Audiobook(lease)))
+
+pub(super) fn range_fetch(library: LibraryHandle, source: book_access::RemoteFile) -> impl Fn(u64, usize) -> FetchFuture<'static, Result<Vec<u8>, OperationError>> {
+    move |offset, length| {
+        let library = library.clone();
+        let source = source.clone();
+        Box::pin(async move { library.read_file_range(source, offset, length).await.map_err(|error| OperationError::from_classified(&error)) })
+    }
+}
+
+pub(super) fn batch_fetch(library: LibraryHandle, source: book_access::RemoteFile) -> impl Fn(Vec<(u64, usize)>) -> FetchFuture<'static, Result<Vec<u8>, OperationError>> {
+    move |ranges| {
+        let library = library.clone();
+        let source = source.clone();
+        Box::pin(async move { library.read_file_ranges(source, ranges).await.map_err(|error| OperationError::from_classified(&error)) })
+    }
+}
+
+async fn audio(handle: &LibraryHandle, hash: BookId, file: Option<FileReader>) -> Result<ResolvedBook, LibraryError> {
+    let library = &handle.owner.resources;
+    let metadata = library.database.run(move |database| database.audiobook_playback_metadata(&hash)).await?;
+    let (source, lease) = browser_audiobook::prepare(hash, metadata, file, direct_audio_source(&library.http_client, &library.account, library.id, hash)).await?;
+    let lease = lease.map(|lease| handle.retain_book(BookLease::Audiobook(lease))).transpose()?;
+    let renew = matches!(&source.location, PlaybackLocation::Direct(_)).then(|| {
+        let library = handle.clone();
+        AsyncCallback::new(move || {
+            let library = library.clone();
+            async move {
+                let direct = library.renew_remote_audio(hash).await.map_err(|error| OperationError::from_classified(&error).into_js())?;
+                client_platform_web::audiobook::playback_config(&direct).map_err(|error| error.context("Invalid direct playback configuration").into_js())
+            }
+        })
+    });
+    Ok(ResolvedBook::Audiobook(AudiobookBook { source, renew, _lease: lease }))
 }
 
 pub type AudiobookBook = browser_audiobook::BrowserAudiobook;

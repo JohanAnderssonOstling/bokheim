@@ -8,7 +8,7 @@ pub(crate) fn taxonomy(connection: &Connection) -> Result<Option<String>, Databa
     if installed { crate::taxonomy_update::revision(connection).map(Some) } else { Ok(None) }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Revision {
     pub visibility: i64,
     pub subjects: i64,
@@ -60,7 +60,6 @@ pub(crate) fn install(connection: &Connection) -> Result<(), DatabaseError> {
         ("placements", "book_dir", "folders", "book_row_id,dir_id,file_name,deleted_at", true),
         ("files", "local_file_projection", "availability", "content_hash", true),
         ("folders", "dir", "folders", "id,parent_id,name,deleted_at", true),
-        ("download_request", "book_transfer", "availability", "book_download", false),
     ] {
         let assignments = domains.split(',').map(|domain| format!("{domain}={domain}+1")).collect::<Vec<_>>().join(",");
         let update = format!("UPDATE browse_revision SET {assignments} WHERE singleton=1;");
@@ -75,10 +74,6 @@ pub(crate) fn install(connection: &Connection) -> Result<(), DatabaseError> {
     for (event, record) in [("INSERT", "NEW"), ("DELETE", "OLD")] {
         connection.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS browse_upload_size_{} AFTER {event} ON book_transfer WHEN {record}.upload_size IS NOT NULL BEGIN UPDATE browse_revision SET metadata=metadata+1 WHERE singleton=1; END;",
-            event.to_ascii_lowercase()
-        ))?;
-        connection.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS browse_download_request_{} AFTER {event} ON book_transfer WHEN {record}.book_download IS NOT NULL BEGIN UPDATE browse_revision SET availability=availability+1 WHERE singleton=1; END;",
             event.to_ascii_lowercase()
         ))?;
     }

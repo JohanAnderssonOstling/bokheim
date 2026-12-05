@@ -978,7 +978,7 @@ impl EpubPackage {
                             if attr.key.as_ref().ends_with(b"src")
                                 && let Some(entry) = stack.last_mut()
                             {
-                                entry.target = String::from_utf8_lossy(&attr.value).into_owned();
+                                entry.target = String::from_utf8_lossy(&attr.value).into_owned().into();
                             }
                         }
                     }
@@ -988,7 +988,7 @@ impl EpubPackage {
                         if attr.key.as_ref().ends_with(b"src")
                             && let Some(entry) = stack.last_mut()
                         {
-                            entry.target = String::from_utf8_lossy(&attr.value).into_owned();
+                            entry.target = String::from_utf8_lossy(&attr.value).into_owned().into();
                         }
                     }
                 }
@@ -1027,7 +1027,7 @@ impl EpubPackage {
 
 fn resolve_toc_links(base_path: &str, entries: &mut [BookTocEntry]) {
     for entry in entries {
-        entry.target = root_href(resolve_toc_href(base_path, entry.target.as_str()));
+        if let Some(href) = entry.target.document() { entry.target = root_href(resolve_toc_href(base_path, href)).into(); }
         resolve_toc_links(base_path, &mut entry.children);
     }
 }

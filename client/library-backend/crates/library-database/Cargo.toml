@@ -10,10 +10,10 @@ autotests = false
 scanner = []
 
 [dependencies]
+account-contract = { path = "../../../../shared/account-contract" }
 description-storage = { path = "../../../../shared/description-storage" }
 blake3 = "1"
 content-address = { path = "../../../../shared/content-address", features = ["sqlite"] }
-client-protocol = { path = "../../../client-protocol" }
 book-model = { path = "../../../../shared/book-model" }
 client-platform-runtime = { path = "../../../platforms/runtime" }
 device-sqlite = { path = "../../../platforms/sqlite" }
@@ -23,7 +23,6 @@ sync-common = { path = "../../../../shared/sync-common", default-features = fals
 subject-projection = { path = "../../../../shared/subject-projection" }
 metadata-contract = { path = "../../../../shared/metadata-contract" }
 book-inspection-contract = { path = "../../../../shared/book-inspection-contract" }
-pdf-view-common = { path = "../../../../shared/pdf-view-common" }
 rusqlite = { version = "0.40.0", features = ["backup", "bundled", "functions", "limits"] }
 include-sqlite-sql = { version = "0.2.2", path = "../../../../vendor/include-sqlite-sql" }
 log = "0.4"

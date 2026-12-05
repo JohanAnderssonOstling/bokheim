@@ -1,11 +1,9 @@
-//! Pure PDF reader preference and progress projections.
+//! PDF reader construction and preferences.
 
-use ui_text::text;
-
+use crate::settings::{PdfZoomModePreference, ReaderPreferences, ReaderSettings, library_interaction_style};
 use app_preferences::ReaderPreferencePatch;
-use pdf_view_gpui::{MAX_VISIBLE_PAGE_COUNT, MIN_VISIBLE_PAGE_COUNT, PdfZoomMode};
-
-use crate::settings::{PdfZoomModePreference, ReaderPreferences};
+use gpui::{App, AppContext, Context, Entity, Window};
+use pdf_view_gpui::{MAX_VISIBLE_PAGE_COUNT, MIN_VISIBLE_PAGE_COUNT, PdfPreparation, PdfView, PdfZoomMode};
 
 pub(super) fn stored_zoom_mode(preferences: &ReaderPreferences) -> PdfZoomMode {
     match preferences.synchronized.pdf_zoom_mode() {
@@ -15,8 +13,16 @@ pub(super) fn stored_zoom_mode(preferences: &ReaderPreferences) -> PdfZoomMode {
     }
 }
 
-pub(super) fn store_zoom_mode(zoom_mode: PdfZoomMode, preferences: &mut ReaderPreferences) {
-    match zoom_mode {
+pub(crate) fn apply_preferences(pdf: &mut PdfView, cx: &mut Context<PdfView>) {
+    let preferences = ReaderSettings::preferences(cx);
+    let zoom_mode = stored_zoom_mode(preferences);
+    let trim_margins = preferences.synchronized.pdf_trim_margins();
+    pdf.set_zoom_mode(zoom_mode, cx);
+    pdf.set_trim_margins(trim_margins, cx);
+}
+
+pub(crate) fn store_zoom_mode(zoom_mode: PdfZoomMode, cx: &mut App) {
+    ReaderSettings::update(cx, |preferences| match zoom_mode {
         PdfZoomMode::FitWidth { columns } => {
             preferences.apply_preference(ReaderPreferencePatch::PdfZoomMode(PdfZoomModePreference::FitWidth));
             preferences.apply_preference(ReaderPreferencePatch::PdfPageCount(columns as u8));
@@ -26,17 +32,15 @@ pub(super) fn store_zoom_mode(zoom_mode: PdfZoomMode, preferences: &mut ReaderPr
             preferences.apply_preference(ReaderPreferencePatch::PdfZoom(zoom));
         }
         PdfZoomMode::FitHeight => preferences.apply_preference(ReaderPreferencePatch::PdfZoomMode(PdfZoomModePreference::FitHeight)),
-    }
+    });
 }
 
-pub(super) fn page_indicator(visible_page_range: Option<(usize, usize)>, page_count: usize) -> String {
-    let Some((first, last)) = visible_page_range else {
-        return format!("0/{page_count}");
-    };
-    if first == last { format!("{}/{page_count}", first + 1) } else { format!(text!(reader::page_count), first + 1, last + 1, page_count = page_count) }
-}
-
-pub(super) fn progress(visible_page_range: Option<(usize, usize)>, page_count: usize) -> (f32, String) {
-    let percent = visible_page_range.map_or(0.0, |(_, last)| crate::shell::persistence::StoredPosition::pdf_page(last, 0.0, page_count).percent());
-    ((percent / 100.0).clamp(0.0, 1.0), format!("{percent:.0}%"))
+pub(crate) fn create_document(preparation: PdfPreparation, initial_page: usize, window: &mut Window, cx: &mut App) -> Entity<PdfView> {
+    let interaction_style = library_interaction_style(cx);
+    cx.new(|cx| {
+        let mut pdf = PdfView::from_preparation(preparation, initial_page, window, cx);
+        pdf.set_interaction_style(interaction_style, cx);
+        apply_preferences(&mut pdf, cx);
+        pdf
+    })
 }

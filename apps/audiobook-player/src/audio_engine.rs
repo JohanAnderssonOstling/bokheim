@@ -1,5 +1,5 @@
 use crate::PlaybackError;
-use ui_text::text;
+use audio_playback::PlaybackBackend;
 
 use crate::{OpeningTiming, lock_state};
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,11 +23,14 @@ use std::time::Duration;
 #[cfg(any(feature = "kobo", test))]
 use std::time::Instant;
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+#[cfg(not(feature = "kobo"))]
+use audio_playback::{Output, open_default};
+use audio_playback::{PcmBlock, PcmSource, QueueObserver};
+#[cfg(any(feature = "kobo", test))]
+use crossbeam_channel::TryRecvError;
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use rodio::Decoder;
 use rodio::source::Source;
-#[cfg(not(feature = "kobo"))]
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 use wsola::TimeStretch;
 
 use crate::ReadSeek;
@@ -69,21 +72,17 @@ enum DecoderRequestOutcome {
     Stop,
 }
 
-struct AudioChunk {
-    generation: u64,
-    tempo: f32,
-    samples: Vec<f32>,
-}
+type AudioChunk = PcmBlock<(u64, f32)>;
 
 struct SharedState {
+    updates: (async_channel::Sender<()>, async_channel::Receiver<()>),
     buffering: AtomicBool,
     output_lost: AtomicBool,
     stream_control: Option<AudioStreamControl>,
     decoder_stopped: AtomicBool,
     resume_blocks: usize,
     generation: AtomicU64,
-    position: Mutex<PositionState>,
-    confirmed_position: Mutex<PositionState>,
+    position: Mutex<PlaybackPosition>,
     decoder_end_generation: AtomicU64,
     playback_finished_generation: AtomicU64,
     error: Mutex<Option<PlaybackError>>,
@@ -95,42 +94,63 @@ struct PositionState {
     micros: u64,
 }
 
+struct PlaybackPosition {
+    current: PositionState,
+    confirmed: PositionState,
+}
+
 impl SharedState {
+    fn notify(&self) {
+        let _ = self.updates.0.try_send(());
+    }
+
+    fn set_buffering(&self, buffering: bool) {
+        if self.buffering.swap(buffering, Ordering::AcqRel) != buffering {
+            self.notify();
+        }
+    }
+
     fn position_micros(&self) -> u64 {
-        lock_state(&self.position).micros
+        lock_state(&self.position).current.micros
     }
 
     fn confirmed_position_micros(&self) -> Option<u64> {
         let position = lock_state(&self.position);
-        let confirmed = *lock_state(&self.confirmed_position);
-        (position.generation == confirmed.generation).then_some(confirmed.micros)
+        (position.current.generation == position.confirmed.generation).then_some(position.confirmed.micros)
     }
 
     fn set_position_if_generation(&self, generation: u64, micros: u64) -> bool {
         let mut position = lock_state(&self.position);
-        if position.generation != generation {
+        if position.current.generation != generation {
             return false;
         }
-        position.micros = micros;
-        *lock_state(&self.confirmed_position) = PositionState { generation, micros };
+        let changed = position.current.micros / 250_000 != micros / 250_000;
+        position.current.micros = micros;
+        position.confirmed = position.current;
+        drop(position);
+        if changed {
+            self.notify();
+        }
         true
     }
 
     fn confirm_seek(&self, generation: u64, position: Duration) {
-        *lock_state(&self.confirmed_position) = PositionState { generation, micros: position.as_micros() as u64 };
+        lock_state(&self.position).confirmed = PositionState { generation, micros: position.as_micros() as u64 };
+        self.notify();
     }
 
     fn reject_seek_if_current(&self, generation: u64, error: PlaybackError) -> bool {
         let mut position = lock_state(&self.position);
-        let confirmed = *lock_state(&self.confirmed_position);
+        let confirmed = position.confirmed;
         if self.generation.compare_exchange(generation, confirmed.generation, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        if position.generation == generation {
-            *position = confirmed;
+        if position.current.generation == generation {
+            position.current = confirmed;
         }
         drop(position);
         *lock_state(&self.error) = Some(error);
+        self.notify();
         true
     }
 
@@ -142,11 +162,8 @@ impl SharedState {
 pub struct AudioEngine {
     #[cfg(feature = "kobo")]
     recovery: Mutex<Option<OutputRecovery>>,
-    stream_control: Option<AudioStreamControl>,
     #[cfg(not(feature = "kobo"))]
-    _output: MixerDeviceSink,
-    #[cfg(not(feature = "kobo"))]
-    player: Player,
+    output: Output,
     #[cfg(feature = "kobo")]
     output: KoboOutput,
     #[cfg(feature = "kobo")]
@@ -167,56 +184,46 @@ impl AudioEngine {
         let sample_rate = decoder.sample_rate();
 
         #[cfg(not(feature = "kobo"))]
-        let output = DeviceSinkBuilder::open_default_sink().map_err(PlaybackError::operation)?;
-        #[cfg(not(feature = "kobo"))]
-        let player = Player::connect_new(output.mixer());
-        #[cfg(not(feature = "kobo"))]
-        player.pause();
+        let output = open_default()?;
         // UI seeks must never block behind decoder work. The worker drains all
         // pending requests before decoding its next block, so bursts naturally
         // converge on the most recent seek.
         let (request_tx, request_rx) = unbounded();
         let (audio_tx, audio_rx) = bounded(BUFFERED_BLOCKS);
         let state = Arc::new(SharedState {
+            updates: async_channel::bounded(1),
             buffering: AtomicBool::new(false),
             output_lost: AtomicBool::new(false),
             stream_control: stream_control.clone(),
             decoder_stopped: AtomicBool::new(false),
             resume_blocks: if stream_control.is_some() { 6 } else { 1 },
             generation: AtomicU64::new(0),
-            position: Mutex::new(PositionState { generation: 0, micros: 0 }),
-            confirmed_position: Mutex::new(PositionState { generation: 0, micros: 0 }),
+            position: Mutex::new(PlaybackPosition { current: PositionState { generation: 0, micros: 0 }, confirmed: PositionState { generation: 0, micros: 0 } }),
             decoder_end_generation: AtomicU64::new(NO_GENERATION),
             playback_finished_generation: AtomicU64::new(NO_GENERATION),
             error: Mutex::new(None),
         });
         let worker_state = state.clone();
         let decoder_state = state.clone();
-        let decoder_stream = stream_control.clone();
         let worker = thread::Builder::new()
             .name("m4b-decode-wsola".into())
             .spawn(move || {
-                if let Err(error) = decode_worker(decoder, channels, sample_rate, request_rx, audio_tx, decoder_state, decoder_stream) {
+                if let Err(error) = decode_worker(decoder, channels, sample_rate, request_rx, audio_tx, decoder_state) {
                     *lock_state(&worker_state.error) = Some(error);
                 }
                 worker_state.decoder_stopped.store(true, Ordering::Release);
+                worker_state.notify();
             })
             .map_err(PlaybackError::operation)?;
 
         #[cfg(not(feature = "kobo"))]
-        player.append(WorkerSource::new(audio_rx, state.clone(), channels, sample_rate, duration));
+        output.append(audio_source(audio_rx, state.clone(), channels, sample_rate, duration));
         #[cfg(feature = "kobo")]
         let output = KoboOutput::spawn(audio_rx.clone(), state.clone(), channels, sample_rate, duration)?;
 
         Ok(Self {
             #[cfg(feature = "kobo")]
             recovery: Mutex::new(None),
-            stream_control,
-            #[cfg(not(feature = "kobo"))]
-            _output: output,
-            #[cfg(not(feature = "kobo"))]
-            player,
-            #[cfg(feature = "kobo")]
             output,
             #[cfg(feature = "kobo")]
             retry_output: (audio_rx, channels, sample_rate),
@@ -227,22 +234,18 @@ impl AudioEngine {
         })
     }
 
-    pub fn play(&self) {
-        #[cfg(feature = "kobo")]
-        if self.output.stop.load(Ordering::Acquire) {
-            if let Err(error) = self.begin_output_recovery() {
-                *lock_state(&self.state.error) = Some(error);
-            }
-            return;
-        }
-        self.state.output_lost.store(false, Ordering::Release);
-        if let Some(control) = &self.stream_control {
-            control.set_paused(false);
-        }
+    pub fn playback_requested(&self) -> bool {
         #[cfg(not(feature = "kobo"))]
-        self.player.play();
+        let requested = !self.output.is_paused();
         #[cfg(feature = "kobo")]
-        self.output.play();
+        {
+            if lock_state(&self.recovery).is_some() {
+                return true;
+            }
+        }
+        #[cfg(feature = "kobo")]
+        let requested = self.output.is_playing();
+        requested && !self.state.playback_finished() && !self.state.output_lost.load(Ordering::Acquire)
     }
 
     pub fn position(&self) -> Duration {
@@ -254,26 +257,12 @@ impl AudioEngine {
         if lock_state(&self.recovery).is_some() {
             return true;
         }
-        if !self.state.buffering.load(Ordering::Acquire) {
-            return false;
-        }
-        // Not `is_playing()`: right after a seek the sink is legitimately
-        // empty until the decoder's fresh samples arrive, which made
-        // `is_playing()` — and so buffering, defined in terms of it — read
-        // false for exactly the window buffering describes, leaving the
-        // transport stuck showing "paused" while genuinely refilling.
-        #[cfg(not(feature = "kobo"))]
-        {
-            !self.player.is_paused() && !self.state.playback_finished()
-        }
-        #[cfg(feature = "kobo")]
-        {
-            self.output.is_playing() && !self.state.playback_finished()
-        }
+        // A seek can temporarily empty the queue while playback remains requested.
+        self.state.buffering.load(Ordering::Acquire) && self.playback_requested()
     }
 
-    pub fn take_output_lost(&self) -> bool {
-        self.state.output_lost.swap(false, Ordering::AcqRel)
+    pub fn events(&self) -> async_channel::Receiver<()> {
+        self.state.updates.1.clone()
     }
 
     pub fn confirmed_position(&self) -> Option<Duration> {
@@ -281,25 +270,13 @@ impl AudioEngine {
     }
 
     pub fn last_confirmed_position(&self) -> Duration {
-        Duration::from_micros(lock_state(&self.state.confirmed_position).micros)
-    }
-
-    pub fn pause(&self) {
-        #[cfg(feature = "kobo")]
-        lock_state(&self.recovery).take();
-        if let Some(control) = &self.stream_control {
-            control.set_paused(true);
-        }
-        #[cfg(not(feature = "kobo"))]
-        self.player.pause();
-        #[cfg(feature = "kobo")]
-        self.output.stop();
+        Duration::from_micros(lock_state(&self.state.position).confirmed.micros)
     }
 
     pub fn is_playing(&self) -> bool {
         #[cfg(not(feature = "kobo"))]
         {
-            !self.player.is_paused() && !self.state.playback_finished() && !self.player.empty()
+            self.playback_requested() && !self.output.empty()
         }
         #[cfg(feature = "kobo")]
         {
@@ -311,41 +288,14 @@ impl AudioEngine {
         self.state.playback_finished()
     }
 
-    pub fn toggle(&mut self) -> Result<(), PlaybackError> {
-        #[cfg(feature = "kobo")]
-        if self.state.playback_finished() || self.output.stop.load(Ordering::Acquire) || self.output.thread.as_ref().is_some_and(|thread| thread.is_finished()) {
-            self.begin_output_recovery()?;
-            return Ok(());
-        }
-        if self.state.playback_finished() {
-            self.seek_to(Duration::ZERO)?;
-            self.play();
-            return Ok(());
-        }
-        #[cfg(not(feature = "kobo"))]
-        if self.player.is_paused() {
-            self.player.play();
-        } else {
-            self.player.pause();
-        }
-        #[cfg(feature = "kobo")]
-        self.output.toggle();
-        if let Some(control) = &self.stream_control {
-            control.set_paused(!self.is_playing());
-        }
-        if self.is_playing() {
-            self.state.output_lost.store(false, Ordering::Release);
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "kobo")]
     fn begin_output_recovery(&self) -> Result<(), PlaybackError> {
         let (receiver, channels, sample_rate) = &self.retry_output;
         let (receiver, state, channels, sample_rate, duration) = (receiver.clone(), self.state.clone(), *channels, *sample_rate, self.duration);
-        let recovery = OutputRecovery::start(move |cancelled| KoboOutput::spawn_cancellable(receiver, state, channels, sample_rate, duration, || cancelled.load(Ordering::Acquire)))?;
+        let updates = self.state.updates.0.clone();
+        let recovery = OutputRecovery::start(updates, move |cancelled| KoboOutput::spawn_cancellable(receiver, state, channels, sample_rate, duration, || cancelled.load(Ordering::Acquire)))?;
         self.state.output_lost.store(false, Ordering::Release);
-        if let Some(control) = &self.stream_control {
+        if let Some(control) = &self.state.stream_control {
             control.set_paused(true);
         }
         *lock_state(&self.recovery) = Some(recovery);
@@ -362,11 +312,10 @@ impl AudioEngine {
         // still be draining aplay, or about to observe the end-of-book flag.
         self.output = output;
         self.seek_to(position)?;
-        self.play();
-        Ok(())
+        self.set_playing(true)
     }
 
-    /// Called by the session refresh; command execution never runs on the UI thread.
+    /// Finish an output recovery after its completion notification.
     pub fn refresh_output(&mut self) {
         #[cfg(feature = "kobo")]
         {
@@ -403,13 +352,6 @@ impl AudioEngine {
         self.request_tx.send(DecoderRequest::Tempo(tempo)).map_err(|_| PlaybackError::from("audio decoder stopped"))
     }
 
-    pub fn set_volume(&self, volume: f32) {
-        #[cfg(not(feature = "kobo"))]
-        self.player.set_volume(volume);
-        #[cfg(feature = "kobo")]
-        self.output.set_volume(volume);
-    }
-
     pub fn take_error(&self) -> Option<PlaybackError> {
         self.state.error.lock().ok()?.take()
     }
@@ -433,9 +375,9 @@ fn request_seek(state: &SharedState, request_tx: &Sender<DecoderRequest>, positi
     let mut current_position = lock_state(&state.position);
     let previous_generation = state.generation.load(Ordering::Acquire);
     let generation = previous_generation.checked_add(1).filter(|generation| *generation != NO_GENERATION).ok_or_else(|| "audio seek generation exhausted".to_owned())?;
-    let previous_position = *current_position;
+    let previous_position = current_position.current;
     state.generation.store(generation, Ordering::Release);
-    *current_position = PositionState { generation, micros: position.as_micros() as u64 };
+    current_position.current = PositionState { generation, micros: position.as_micros() as u64 };
     drop(current_position);
     if let Some(control) = &state.stream_control {
         control.request_seek(generation);
@@ -447,8 +389,8 @@ fn request_seek(state: &SharedState, request_tx: &Sender<DecoderRequest>, positi
     let mut current = lock_state(&state.position);
     if state.generation.load(Ordering::Acquire) == generation {
         state.generation.store(previous_generation, Ordering::Release);
-        if current.generation == generation {
-            *current = previous_position;
+        if current.current.generation == generation {
+            current.current = previous_position;
         }
     }
     Err(PlaybackError::from("audio decoder stopped"))
@@ -481,12 +423,12 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         #[cfg(feature = "kobo")]
         lock_state(&self.recovery).take();
-        if let Some(control) = &self.stream_control {
+        if let Some(control) = &self.state.stream_control {
             control.cancel();
         }
         let _ = self.request_tx.send(DecoderRequest::Stop);
         #[cfg(not(feature = "kobo"))]
-        self.player.stop();
+        self.output.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -513,13 +455,12 @@ struct DecoderWorker {
     request_rx: Receiver<DecoderRequest>,
     audio_tx: Sender<AudioChunk>,
     state: Arc<SharedState>,
-    stream: Option<AudioStreamControl>,
 }
 
-fn decode_worker(decoder: AudioDecoder, channels: NonZeroU16, sample_rate: NonZeroU32, request_rx: Receiver<DecoderRequest>, audio_tx: Sender<AudioChunk>, state: Arc<SharedState>, stream: Option<AudioStreamControl>) -> Result<(), PlaybackError> {
+fn decode_worker(decoder: AudioDecoder, channels: NonZeroU16, sample_rate: NonZeroU32, request_rx: Receiver<DecoderRequest>, audio_tx: Sender<AudioChunk>, state: Arc<SharedState>) -> Result<(), PlaybackError> {
     let stretch = TimeStretch::new(sample_rate.get(), channels.get()).map_err(PlaybackError::operation)?;
     let aligned_block = BLOCK_SAMPLES / channels.get() as usize * channels.get() as usize;
-    DecoderWorker { decoder, stretch, tempo: 1.0, generation: 0, channels, aligned_block, request_rx, audio_tx, state, stream }.run()
+    DecoderWorker { decoder, stretch, tempo: 1.0, generation: 0, channels, aligned_block, request_rx, audio_tx, state }.run()
 }
 
 impl DecoderWorker {
@@ -559,7 +500,7 @@ impl DecoderWorker {
         loop {
             // A seek can invalidate I/O just before its command is enqueued. Wait
             // for that command rather than spinning the decoder on WouldBlock.
-            let first = if self.stream.as_ref().is_some_and(|control| control.is_interrupted()) {
+            let first = if self.state.stream_control.as_ref().is_some_and(|control| control.is_interrupted()) {
                 match self.request_rx.recv() {
                     Ok(request) => Some(request),
                     Err(_) => break,
@@ -576,7 +517,7 @@ impl DecoderWorker {
             // demuxer errors from which a later call can recover. A single empty
             // read therefore must not send playback to the end of the book.
             let input = read_decoder_block(&mut self.decoder, self.aligned_block);
-            if let Some(control) = &self.stream {
+            if let Some(control) = &self.state.stream_control {
                 if control.is_cancelled() {
                     break;
                 }
@@ -602,7 +543,7 @@ impl DecoderWorker {
             };
 
             if !samples.is_empty() {
-                let chunk = AudioChunk { generation: self.generation, tempo: self.tempo, samples };
+                let chunk = AudioChunk { marker: (self.generation, self.tempo), samples: Arc::new(samples), silence: 0 };
                 match self.send_chunk(chunk) {
                     DecoderRequestOutcome::Stop => return Ok(()),
                     DecoderRequestOutcome::Seeked => continue,
@@ -646,121 +587,52 @@ fn is_realtime_tempo(tempo: f32) -> bool {
     (tempo - 1.0).abs() <= REALTIME_TEMPO_EPSILON
 }
 
-struct WorkerSource {
-    audio_rx: Receiver<AudioChunk>,
+fn audio_source(audio_rx: Receiver<AudioChunk>, state: Arc<SharedState>, channels: NonZeroU16, sample_rate: NonZeroU32, duration: Duration) -> PcmSource<AudioProgress> {
+    PcmSource::queued(audio_rx, AudioProgress { state, generation: None, channels, position_us: 0.0, sample_rate, duration }, channels, sample_rate, duration)
+}
+
+struct AudioProgress {
     state: Arc<SharedState>,
-    current: Vec<f32>,
-    index: usize,
-    current_generation: Option<u64>,
-    chunk_tempo: f32,
+    generation: Option<u64>,
     channels: NonZeroU16,
+    position_us: f64,
     sample_rate: NonZeroU32,
-    total_duration: Duration,
-    frames_since_update: u32,
-    source_position_us: f64,
-    disconnected: bool,
+    duration: Duration,
 }
 
-impl WorkerSource {
-    fn new(audio_rx: Receiver<AudioChunk>, state: Arc<SharedState>, channels: NonZeroU16, sample_rate: NonZeroU32, total_duration: Duration) -> Self {
-        Self { audio_rx, state, current: Vec::new(), index: 0, current_generation: None, chunk_tempo: 1.0, channels, sample_rate, total_duration, frames_since_update: 0, source_position_us: 0.0, disconnected: false }
+impl QueueObserver for AudioProgress {
+    type Marker = (u64, f32);
+    fn accepts(&self, &(generation, _): &Self::Marker) -> bool {
+        generation == self.state.generation.load(Ordering::Acquire)
     }
-
-    fn next_chunk(&mut self) {
-        loop {
-            match self.audio_rx.try_recv() {
-                Ok(chunk) if chunk.generation == self.state.generation.load(Ordering::Acquire) => {
-                    self.state.buffering.store(false, Ordering::Release);
-                    if self.current_generation != Some(chunk.generation) {
-                        self.source_position_us = self.state.position_micros() as f64;
-                        self.frames_since_update = 0;
-                    }
-                    self.current = chunk.samples;
-                    self.index = 0;
-                    self.current_generation = Some(chunk.generation);
-                    self.chunk_tempo = chunk.tempo;
-                    return;
-                }
-                Ok(_) => continue,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    self.disconnected = true;
-                    return;
-                }
-            }
+    fn ready(&self, queued: usize) -> bool {
+        !self.state.buffering.load(Ordering::Acquire) || queued >= self.state.resume_blocks || self.state.decoder_end_generation.load(Ordering::Acquire) != NO_GENERATION || self.state.decoder_stopped.load(Ordering::Acquire)
+    }
+    fn started(&mut self, &(generation, _): &Self::Marker) {
+        self.state.set_buffering(false);
+        if self.generation != Some(generation) {
+            self.position_us = self.state.position_micros() as f64;
+            self.generation = Some(generation);
         }
     }
-}
-
-impl Iterator for WorkerSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // A seek changes the generation before the decoder has produced audio
-        // at the new position. Drop the currently-playing old chunk immediately
-        // so that it cannot overwrite the requested position in SharedState.
-        if self.current_generation.is_some_and(|generation| generation != self.state.generation.load(Ordering::Acquire)) {
-            self.current.clear();
-            self.index = 0;
-        }
-        if self.index >= self.current.len() {
-            // Refill a remote stream before leaving buffering. Short tails and
-            // terminal decoder failures must still drain whatever is queued.
-            if self.state.buffering.load(Ordering::Acquire)
-                && self.audio_rx.len() < self.state.resume_blocks
-                && self.state.decoder_end_generation.load(Ordering::Acquire) == NO_GENERATION
-                && !self.state.decoder_stopped.load(Ordering::Acquire)
-                && self.state.resume_blocks > 1
-            {
-                return Some(0.0);
-            }
-            self.next_chunk();
-        }
-        if self.index >= self.current.len() {
-            if self.disconnected {
-                self.state.buffering.store(false, Ordering::Release);
-                return None;
-            }
-            let end_generation = self.state.decoder_end_generation.load(Ordering::Acquire);
-            self.state.buffering.store(end_generation == NO_GENERATION, Ordering::Release);
-            if end_generation != NO_GENERATION && self.state.set_position_if_generation(end_generation, self.total_duration.as_micros() as u64) {
-                self.state.playback_finished_generation.store(end_generation, Ordering::Release);
-            }
-            return Some(0.0);
-        }
-
-        let sample = self.current[self.index];
-        self.index += 1;
-        if self.index.is_multiple_of(self.channels.get() as usize) {
-            self.source_position_us += self.chunk_tempo as f64 * 1_000_000.0 / self.sample_rate.get() as f64;
-            self.frames_since_update += 1;
-            if self.frames_since_update >= 256 {
-                if let Some(generation) = self.current_generation {
-                    let position = (self.source_position_us as u64).min(self.total_duration.as_micros() as u64);
-                    self.state.set_position_if_generation(generation, position);
-                }
-                self.frames_since_update = 0;
-            }
-        }
-        Some(sample)
+    fn consumed(&mut self, &(generation, tempo): &Self::Marker, samples: usize) {
+        self.position_us += samples as f64 * f64::from(tempo) * 1_000_000.0 / f64::from(self.channels.get()) / f64::from(self.sample_rate.get());
+        self.state.set_position_if_generation(generation, (self.position_us as u64).min(self.duration.as_micros() as u64));
     }
-}
-
-impl Source for WorkerSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> NonZeroU16 {
-        self.channels
-    }
-
-    fn sample_rate(&self) -> NonZeroU32 {
-        self.sample_rate
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        Some(self.total_duration)
+    fn idle(&mut self, disconnected: bool) -> bool {
+        if disconnected {
+            self.state.set_buffering(false);
+            return false;
+        }
+        let end = self.state.decoder_end_generation.load(Ordering::Acquire);
+        self.state.set_buffering(end == NO_GENERATION);
+        if end != NO_GENERATION && self.state.set_position_if_generation(end, self.duration.as_micros() as u64) && self.state.playback_finished_generation.swap(end, Ordering::AcqRel) != end {
+            if let Some(control) = &self.state.stream_control {
+                control.set_paused(true);
+            }
+            self.state.notify();
+        }
+        true
     }
 }
 
@@ -772,7 +644,7 @@ struct OutputRecovery {
 
 #[cfg(feature = "kobo")]
 impl OutputRecovery {
-    fn start(work: impl FnOnce(Arc<AtomicBool>) -> Result<KoboOutput, PlaybackError> + Send + 'static) -> Result<Self, PlaybackError> {
+    fn start(updates: async_channel::Sender<()>, work: impl FnOnce(Arc<AtomicBool>) -> Result<KoboOutput, PlaybackError> + Send + 'static) -> Result<Self, PlaybackError> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let token = cancelled.clone();
         let (result, receiver) = bounded(1);
@@ -782,6 +654,7 @@ impl OutputRecovery {
                 let output = work(token.clone());
                 if !token.load(Ordering::Acquire) {
                     let _ = result.send(output);
+                    let _ = updates.try_send(());
                 }
             })
             .map_err(|error| PlaybackError::operation(error).context("Could not start audio recovery"))?;
@@ -858,7 +731,7 @@ impl KoboOutput {
         let thread = thread::Builder::new()
             .name("kobo-bluealsa-output".into())
             .spawn(move || {
-                let mut source = WorkerSource::new(audio_rx, state.clone(), channels, sample_rate, duration);
+                let mut source = audio_source(audio_rx, state.clone(), channels, sample_rate, duration);
                 let mut bytes = Vec::with_capacity(4096);
                 let mut prebuffered = false;
                 let mut first_write = true;
@@ -876,14 +749,14 @@ impl KoboOutput {
                     if !prebuffered {
                         let _prebuffer_timing = OpeningTiming::new("prebuffer");
                         // Do not start feeding ALSA until the decoder has built a
-                        // small cushion. Without this, WorkerSource emits silence
+                        // small cushion. Without this, the PCM queue emits silence
                         // while the first compressed blocks are being decoded.
                         let deadline = Instant::now() + KOBO_PREBUFFER_TIMEOUT;
-                        while source.audio_rx.len() < KOBO_PREBUFFER_BLOCKS && !thread_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                        while source.queued_blocks() < KOBO_PREBUFFER_BLOCKS && !thread_stop.load(Ordering::Acquire) && Instant::now() < deadline {
                             thread::sleep(Duration::from_millis(10));
                         }
                         prebuffered = true;
-                        eprintln!("AUDIOBOOK_TIMING phase=prebuffer queued_blocks={} target_blocks={KOBO_PREBUFFER_BLOCKS} timed_out={}", source.audio_rx.len(), Instant::now() >= deadline);
+                        eprintln!("AUDIOBOOK_TIMING phase=prebuffer queued_blocks={} target_blocks={KOBO_PREBUFFER_BLOCKS} timed_out={}", source.queued_blocks(), Instant::now() >= deadline);
                     }
                     let Some(sample) = source.next() else { break };
                     let volume = f32::from_bits(thread_volume.load(Ordering::Acquire) as u32).clamp(0.0, 1.0);
@@ -894,6 +767,7 @@ impl KoboOutput {
                         if input.write_all(&bytes).is_err() {
                             if !thread_stop.load(Ordering::Acquire) {
                                 state.output_lost.store(true, Ordering::Release);
+                                state.notify();
                                 if let Some(control) = &state.stream_control {
                                     control.set_paused(true);
                                 }
@@ -918,12 +792,14 @@ impl KoboOutput {
                 let stderr = stderr.and_then(|reader| reader.join().ok()).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()).unwrap_or_default();
                 if !thread_stop.load(Ordering::Acquire) && !state.playback_finished() && status.is_some_and(|status| !status.success()) {
                     state.output_lost.store(true, Ordering::Release);
+                    state.notify();
                     if let Some(control) = &state.stream_control {
                         control.set_paused(true);
                     }
                     let detail = if stderr.is_empty() { "aplay exited without a diagnostic".to_owned() } else { stderr };
                     log::warn!("Kobo audio output stopped: {detail}");
                     *lock_state(&state.error) = Some(PlaybackError::new(detail));
+                    state.notify();
                 }
             })
             .map_err(|error| PlaybackError::operation(error).context("Could not start Kobo audio output thread"))?;
@@ -935,13 +811,6 @@ impl KoboOutput {
         let _guard = lock_state(gate);
         self.playing.store(true, Ordering::Release);
         changed.notify_all();
-    }
-    fn toggle(&self) {
-        if self.is_playing() {
-            self.stop();
-        } else {
-            self.play();
-        }
     }
     fn stop(&self) {
         {
@@ -1128,7 +997,7 @@ mod tests {
         Arc::get_mut(&mut state).unwrap().stream_control = Some(control.clone());
         let (samples, receiver) = bounded(BUFFERED_BLOCKS);
         for _ in 0..8 {
-            samples.send(AudioChunk { generation: 0, tempo: 1.0, samples: vec![0.0; BLOCK_SAMPLES] }).unwrap();
+            samples.send(AudioChunk { marker: (0, 1.0), samples: Arc::new(vec![0.0; BLOCK_SAMPLES]), silence: 0 }).unwrap();
         }
         let channels = NonZeroU16::new(1).unwrap();
         let rate = NonZeroU32::new(22050).unwrap();
@@ -1146,7 +1015,7 @@ mod tests {
         assert!(control.is_paused());
         assert!(state.error.lock().unwrap().is_none(), "headphone loss must not show a decoding error");
         let (request_tx, requests) = unbounded();
-        let mut engine = AudioEngine { recovery: Mutex::new(None), stream_control: Some(control.clone()), output, retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
+        let mut engine = AudioEngine { recovery: Mutex::new(None), output, retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
         let confirmed = engine.last_confirmed_position();
         let replacement = KoboOutput::from_child(child("exec cat >/dev/null"), receiver, state.clone(), channels, rate, duration).unwrap();
         assert!(!replacement.is_playing(), "a reconnected output must not start by itself");
@@ -1157,7 +1026,7 @@ mod tests {
         assert_eq!(state.generation.load(Ordering::Acquire), 1, "retry must invalidate the old PCM queue");
         assert!(engine.is_playing());
         assert!(!control.is_paused());
-        assert!(!engine.take_output_lost());
+        assert!(!engine.state.output_lost.load(Ordering::Acquire));
         drop(engine);
         drop(samples);
     }
@@ -1205,14 +1074,13 @@ mod tests {
             KoboOutput::from_child(child, receiver, state, channels, rate, duration).unwrap()
         };
         let (request_tx, requests) = unbounded();
-        let mut engine =
-            AudioEngine { recovery: Mutex::new(None), stream_control: None, output: output(receiver.clone(), state.clone()), retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
+        let mut engine = AudioEngine { recovery: Mutex::new(None), output: output(receiver.clone(), state.clone()), retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
         let (deliver, result) = bounded(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         *engine.recovery.lock().unwrap() = Some(OutputRecovery { cancelled: cancelled.clone(), result });
         assert!(engine.is_buffering());
         assert!(!engine.is_playing());
-        engine.pause();
+        let _ = engine.set_playing(false);
         assert!(cancelled.load(Ordering::Acquire));
         assert!(!engine.is_buffering());
         assert!(deliver.send(Ok(output(receiver.clone(), state.clone()))).is_err());
@@ -1241,7 +1109,7 @@ mod tests {
         let state = test_state(0, 0);
         let (samples, receiver) = bounded(BUFFERED_BLOCKS);
         for _ in 0..BUFFERED_BLOCKS {
-            samples.send(AudioChunk { generation: 0, tempo: 1.0, samples: vec![0.0; BLOCK_SAMPLES] }).unwrap();
+            samples.send(AudioChunk { marker: (0, 1.0), samples: Arc::new(vec![0.0; BLOCK_SAMPLES]), silence: 0 }).unwrap();
         }
         let child = Command::new("/bin/sh").args(["-c", "exec sleep 30"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         let output = KoboOutput::from_child(child, receiver, state.clone(), NonZeroU16::new(1).unwrap(), NonZeroU32::new(22050).unwrap(), Duration::from_secs(100)).unwrap();
@@ -1284,7 +1152,7 @@ mod tests {
             KoboOutput::from_child(child, receiver.clone(), state.clone(), channels, rate, duration).unwrap()
         };
         let (request_tx, requests) = unbounded();
-        let mut engine = AudioEngine { recovery: Mutex::new(None), stream_control: None, output: output(), retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
+        let mut engine = AudioEngine { recovery: Mutex::new(None), output: output(), retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
         assert!(!engine.output.thread.as_ref().unwrap().is_finished());
         engine.restart_output(output()).unwrap();
         assert!(matches!(requests.recv().unwrap(), DecoderRequest::Seek { position: Duration::ZERO, generation: 1 }));
@@ -1305,8 +1173,8 @@ mod tests {
             KoboOutput::from_child(child, receiver.clone(), state.clone(), channels, rate, duration).unwrap()
         };
         let (request_tx, requests) = unbounded();
-        let mut engine = AudioEngine { recovery: Mutex::new(None), stream_control: None, output: output(), retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
-        engine.pause();
+        let mut engine = AudioEngine { recovery: Mutex::new(None), output: output(), retry_output: (receiver.clone(), channels, rate), request_tx, worker: None, state: state.clone(), duration };
+        let _ = engine.set_playing(false);
         assert!(engine.output.stop.load(Ordering::Acquire));
         assert!(!engine.output.child.lock().unwrap().wait().unwrap().success());
         assert!(!engine.is_playing());
@@ -1315,27 +1183,27 @@ mod tests {
         engine.restart_output(output()).unwrap();
         assert!(matches!(requests.recv().unwrap(), DecoderRequest::Seek { position, generation: 1 } if position == Duration::from_secs(42)));
         assert!(engine.is_playing());
-        engine.pause();
+        let _ = engine.set_playing(false);
     }
 
     fn test_state(generation: u64, position_us: u64) -> Arc<SharedState> {
         Arc::new(SharedState {
+            updates: async_channel::bounded(1),
             buffering: AtomicBool::new(false),
             output_lost: AtomicBool::new(false),
             stream_control: None,
             decoder_stopped: AtomicBool::new(false),
             resume_blocks: 1,
             generation: AtomicU64::new(generation),
-            position: Mutex::new(PositionState { generation, micros: position_us }),
-            confirmed_position: Mutex::new(PositionState { generation, micros: position_us }),
+            position: Mutex::new(PlaybackPosition { current: PositionState { generation, micros: position_us }, confirmed: PositionState { generation, micros: position_us } }),
             decoder_end_generation: AtomicU64::new(NO_GENERATION),
             playback_finished_generation: AtomicU64::new(NO_GENERATION),
             error: Mutex::new(None),
         })
     }
 
-    fn test_source(audio_rx: Receiver<AudioChunk>, state: Arc<SharedState>, channels: u16, sample_rate: u32) -> WorkerSource {
-        WorkerSource::new(audio_rx, state, NonZeroU16::new(channels).unwrap(), NonZeroU32::new(sample_rate).unwrap(), Duration::from_secs(100))
+    fn test_source(audio_rx: Receiver<AudioChunk>, state: Arc<SharedState>, channels: u16, sample_rate: u32) -> PcmSource<AudioProgress> {
+        audio_source(audio_rx, state, NonZeroU16::new(channels).unwrap(), NonZeroU32::new(sample_rate).unwrap(), Duration::from_secs(100))
     }
 
     /// Exercises the actual MP4 demuxer and MP3 decoder without an audio device.
@@ -1399,9 +1267,8 @@ mod tests {
         let (request_tx, request_rx) = unbounded();
         let (audio_tx, audio_rx) = bounded(128);
         let worker_state = state.clone();
-        let worker_control = control.clone();
         stall.store(true, Ordering::Release);
-        let worker = thread::spawn(move || decode_worker(decoder, channels, sample_rate, request_rx, audio_tx, worker_state, Some(worker_control)));
+        let worker = thread::spawn(move || decode_worker(decoder, channels, sample_rate, request_rx, audio_tx, worker_state));
         let blocked = waiting.recv_timeout(Duration::from_secs(3));
         if blocked.is_err() {
             control.cancel();
@@ -1414,7 +1281,7 @@ mod tests {
         let mut resumed = None;
         while seek_started.elapsed() < Duration::from_secs(3) {
             match audio_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(chunk) if chunk.generation == 1 && !chunk.samples.is_empty() => {
+                Ok(chunk) if chunk.marker.0 == 1 && !chunk.samples.is_empty() => {
                     resumed = Some(chunk.samples);
                     break;
                 }
@@ -1431,7 +1298,7 @@ mod tests {
         let mut reference = open_decoder(Box::new(Cursor::new(std::fs::read(path).unwrap()))).unwrap();
         reference.try_seek(Duration::from_secs(15)).unwrap();
         let expected = read_decoder_block(&mut reference, BLOCK_SAMPLES / channels.get() as usize * channels.get() as usize);
-        assert_eq!(resumed, expected, "recovered PCM must match an uninterrupted seek to the same position");
+        assert_eq!(resumed.as_slice(), expected.as_slice(), "recovered PCM must match an uninterrupted seek to the same position");
     }
 
     #[test]
@@ -1443,11 +1310,11 @@ mod tests {
         assert_eq!(source.next(), Some(0.0));
         assert!(state.buffering.load(Ordering::Acquire));
         for _ in 0..5 {
-            audio_tx.send(AudioChunk { generation: 0, tempo: 1.0, samples: vec![0.5; 256] }).unwrap();
+            audio_tx.send(AudioChunk { marker: (0, 1.0), samples: Arc::new(vec![0.5; 256]), silence: 0 }).unwrap();
             assert_eq!(source.next(), Some(0.0));
             assert_eq!(state.position_micros(), 42_000_000);
         }
-        audio_tx.send(AudioChunk { generation: 0, tempo: 1.0, samples: vec![0.5; 256] }).unwrap();
+        audio_tx.send(AudioChunk { marker: (0, 1.0), samples: Arc::new(vec![0.5; 256]), silence: 0 }).unwrap();
         assert_eq!(source.next(), Some(0.5));
         assert!(!state.buffering.load(Ordering::Acquire));
     }
@@ -1459,7 +1326,7 @@ mod tests {
         Arc::get_mut(&mut state).unwrap().resume_blocks = 6;
         let mut source = test_source(audio_rx, state.clone(), 1, 256);
         assert_eq!(source.next(), Some(0.0));
-        audio_tx.send(AudioChunk { generation: 0, tempo: 1.0, samples: vec![0.5; 256] }).unwrap();
+        audio_tx.send(AudioChunk { marker: (0, 1.0), samples: Arc::new(vec![0.5; 256]), silence: 0 }).unwrap();
         drop(audio_tx);
         state.decoder_stopped.store(true, Ordering::Release);
         for _ in 0..256 {
@@ -1529,7 +1396,7 @@ mod tests {
         let (_audio_tx, audio_rx) = bounded(1);
         let state = test_state(0, 0);
         state.decoder_end_generation.store(0, Ordering::Release);
-        let mut source = WorkerSource::new(audio_rx, state.clone(), NonZeroU16::new(1).unwrap(), NonZeroU32::new(48_000).unwrap(), Duration::ZERO);
+        let mut source = audio_source(audio_rx, state.clone(), NonZeroU16::new(1).unwrap(), NonZeroU32::new(48_000).unwrap(), Duration::ZERO);
 
         assert_eq!(source.next(), Some(0.0));
         assert_eq!(state.position_micros(), 0);
@@ -1539,7 +1406,7 @@ mod tests {
     #[test]
     fn generation_change_resets_partial_position_accounting() {
         let (audio_tx, audio_rx) = bounded(2);
-        audio_tx.send(AudioChunk { generation: 0, tempo: 1.0, samples: vec![0.5; 255] }).unwrap();
+        audio_tx.send(AudioChunk { marker: (0, 1.0), samples: Arc::new(vec![0.5; 255]), silence: 0 }).unwrap();
         let state = test_state(0, 0);
         let mut source = test_source(audio_rx, state.clone(), 1, 256);
         for _ in 0..255 {
@@ -1547,8 +1414,8 @@ mod tests {
         }
 
         state.generation.store(1, Ordering::Release);
-        *state.position.lock().unwrap() = PositionState { generation: 1, micros: 10_000_000 };
-        audio_tx.send(AudioChunk { generation: 1, tempo: 1.0, samples: vec![0.75; 256] }).unwrap();
+        state.position.lock().unwrap().current = PositionState { generation: 1, micros: 10_000_000 };
+        audio_tx.send(AudioChunk { marker: (1, 1.0), samples: Arc::new(vec![0.75; 256]), silence: 0 }).unwrap();
         for _ in 0..256 {
             assert_eq!(source.next(), Some(0.75));
         }
@@ -1559,7 +1426,7 @@ mod tests {
     #[test]
     fn stale_chunks_followed_by_disconnect_end_cleanly() {
         let (audio_tx, audio_rx) = bounded(2);
-        audio_tx.send(AudioChunk { generation: 2, tempo: 1.0, samples: vec![0.25; 8] }).unwrap();
+        audio_tx.send(AudioChunk { marker: (2, 1.0), samples: Arc::new(vec![0.25; 8]), silence: 0 }).unwrap();
         drop(audio_tx);
         let state = test_state(3, 7_000_000);
         let mut source = test_source(audio_rx, state.clone(), 1, 1);
@@ -1589,5 +1456,39 @@ mod tests {
 
             assert_eq!(read_decoder_block(&mut decoder, 16), [0.25, 0.5]);
         }
+    }
+}
+
+impl PlaybackBackend for AudioEngine {
+    fn set_playing(&self, playing: bool) -> Result<(), PlaybackError> {
+        #[cfg(feature = "kobo")]
+        if playing && (self.state.playback_finished() || self.output.stop.load(Ordering::Acquire) || self.output.thread.as_ref().is_some_and(|thread| thread.is_finished())) {
+            return self.begin_output_recovery();
+        }
+        if playing && self.state.playback_finished() {
+            self.seek_to(Duration::ZERO)?;
+        }
+        if let Some(control) = &self.state.stream_control {
+            control.set_paused(!playing);
+        }
+        if playing {
+            self.state.output_lost.store(false, Ordering::Release);
+            #[cfg(not(feature = "kobo"))]
+            self.output.play()?;
+            #[cfg(feature = "kobo")]
+            self.output.play();
+        } else {
+            #[cfg(feature = "kobo")]
+            {
+                lock_state(&self.recovery).take();
+                self.output.stop();
+            }
+            #[cfg(not(feature = "kobo"))]
+            self.output.pause();
+        }
+        Ok(())
+    }
+    fn set_gain(&self, volume: f32) {
+        self.output.set_volume(volume);
     }
 }

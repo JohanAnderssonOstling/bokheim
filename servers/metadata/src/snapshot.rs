@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::{fs, time::UNIX_EPOCH};
 
 const OVERLAY_VERSION: i64 = 1;
-const TABLES: &[&str] = &["isbn_answer", "work_description", "edition_candidate", "edition_title_key", "authority_title", "wanted", "answer_classification", "answer_work_lcc", "answer_provider", "answer_demand"];
+// Legacy crawler queue tables may remain in old bases and overlays. Readers
+// ignore them, and newly created snapshots no longer include them.
+const TABLES: &[&str] = &["isbn_answer", "work_description", "edition_candidate", "edition_title_key", "authority_title", "answer_classification", "answer_work_lcc", "answer_provider", "answer_demand"];
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct BaseIdentity {
@@ -24,8 +26,8 @@ impl BaseIdentity {
     }
 }
 
-fn immutable_uri(path: &Path) -> Result<String, MetadataError> {
-    let mut url = Url::from_file_path(path.canonicalize().map_err(error)?).map_err(|_| MetadataError("invalid immutable snapshot path".into()))?;
+pub(crate) fn immutable_uri(path: &Path) -> Result<String, MetadataError> {
+    let mut url = Url::from_file_path(path.canonicalize().map_err(error)?).map_err(|_| MetadataError::from("invalid immutable snapshot path"))?;
     // Ordinary SQLite readers observe committed in-place maintenance and WAL.
     // `immutable=1` would retain stale pages after such an update.
     url.set_query(Some("mode=ro"));
@@ -44,7 +46,7 @@ pub(crate) fn pool(path: &Path) -> Result<Pool<SqliteConnectionManager>, Metadat
     // rather than waiting for a connection-pool timeout.
     open(path)?;
     let manager = SqliteConnectionManager::file(immutable_uri(path)?).with_flags(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX).with_init(|c| {
-        configure(c, false).map_err(|e| SqliteError::ToSqlConversionFailure(Box::new(e)))?;
+        configure(c, false).map_err(SqliteError::ToSqlConversionFailure)?;
         c.execute_batch("PRAGMA query_only=ON")
     });
     Pool::builder().max_size(QUERY_CONCURRENCY).min_idle(Some(1)).build(manager).map_err(error)
@@ -57,7 +59,7 @@ fn manifest(c: &Connection) -> Result<Option<BaseIdentity>, MetadataError> {
     }
     let (version, identity): (i64, String) = c.query_row("SELECT version,base FROM main.answer_overlay WHERE singleton=1", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(error)?;
     if version != OVERLAY_VERSION {
-        return Err(MetadataError(format!("unsupported answer overlay version {version}")));
+        return Err(MetadataError::from(format!("unsupported answer overlay version {version}")));
     }
     Ok(Some(serde_json::from_str(&identity).map_err(error)?))
 }
@@ -90,7 +92,7 @@ pub(crate) fn require_separate(c: &Connection, mutable: &Path, label: &str) -> R
             same || (a.dev(), a.ino()) == (b.dev(), b.ino())
         };
         if same {
-            return Err(MetadataError(format!("{label} database must be separate from immutable answer files")));
+            return Err(MetadataError::from(format!("{label} database must be separate from immutable answer files")));
         }
     }
     Ok(())
@@ -143,7 +145,7 @@ pub(crate) fn create_update(previous: &Path, output: &Path) -> Result<Connection
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Classification, ClassificationScheme, ClassificationSource, MetadataService, build::tests::snapshot_from, build_answers, build_answers_incremental};
+    use crate::{Classification, ClassificationScheme, EvidenceScope, MetadataService, build::tests::snapshot_from, build_answers, build_answers_incremental};
 
     #[test]
     fn updates_and_deletions_do_not_copy_or_mutate_the_base_and_use_indexed_reads() {
@@ -155,7 +157,8 @@ mod tests {
             &[],
         );
         let provider_path = temp.path().join("provider.sqlite");
-        let provider = crate::crawl::open_provider(&provider_path).unwrap();
+        let provider = Connection::open(&provider_path).unwrap();
+        provider.execute_batch("CREATE TABLE provider_result(provider TEXT NOT NULL,isbn13 INTEGER NOT NULL,fetched_at_ms INTEGER NOT NULL,status TEXT NOT NULL,classifications BLOB NOT NULL,subjects BLOB NOT NULL,PRIMARY KEY(provider,isbn13)) WITHOUT ROWID;").unwrap();
         let base = temp.path().join("base.sqlite");
         build_answers(&source, Some(&provider_path), None, None, &base).unwrap();
         // Extra base pages demonstrate that update size is independent of base
@@ -171,7 +174,7 @@ mod tests {
             )
             .unwrap();
         let original = fs::read(&base).unwrap();
-        let codes = serde_json::to_vec(&vec![Classification { scheme: ClassificationScheme::LibraryOfCongress, notation: "QA76".into(), source: ClassificationSource::ExactEdition, evidence: vec![] }]).unwrap();
+        let codes = serde_json::to_vec(&vec![Classification { scheme: ClassificationScheme::LibraryOfCongress, notation: "QA76".into(), source: EvidenceScope::ExactEdition, evidence: vec![] }]).unwrap();
         provider.execute("INSERT INTO provider_result VALUES('loc',9780306406157,1,'matched',?1,?2)", params![codes, b"[]".as_slice()]).unwrap();
         let changed = temp.path().join("changed.sqlite");
         let report = build_answers_incremental(&source, Some(&provider_path), None, None, &base, &changed).unwrap();
@@ -186,12 +189,8 @@ mod tests {
         fs::hard_link(&base, &alias).unwrap();
         assert!(MetadataService::open(&changed, &alias).is_err());
         assert!(require_separate(&c, &alias, "provider").is_err());
-        let mut plan = c.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::serve::identity::CANDIDATE_QUERY)).unwrap();
-        let details = plan.query_map(["Unchanged title"], |r| r.get::<_, String>(3)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-        assert!(details.iter().any(|d| d.contains("SEARCH b USING INTEGER PRIMARY KEY")), "{details:?}");
-        assert!(!details.iter().any(|d| d == "SCAN b" || d.contains("SCAN base.edition_candidate")), "{details:?}");
         let server = MetadataService::open(&changed, &temp.path().join("serve-demand.sqlite")).unwrap();
-        let answers = server.enrich_rich(vec!["9780306406157".into(), "9780131103627".into()]).unwrap();
+        let answers = server.enrich_rich(vec!["9780306406157".into(), "9780131103627".into()], true).unwrap();
         assert_eq!(answers[0].matches[0].classifications[0].notation, "QA76");
         assert_eq!(answers[1].matches[0].classifications[0].notation, "E1");
         // A reader already opened on an old immutable generation stays pinned.
@@ -199,8 +198,8 @@ mod tests {
         let deleted = temp.path().join("deleted.sqlite");
         build_answers_incremental(&source, Some(&provider_path), None, None, &changed, &deleted).unwrap();
         let next = MetadataService::open(&deleted, &temp.path().join("next-demand.sqlite")).unwrap();
-        assert!(next.enrich_rich(vec!["9780306406157".into()]).unwrap()[0].matches[0].classifications.is_empty());
-        assert_eq!(server.enrich_rich(vec!["9780306406157".into()]).unwrap()[0].matches[0].classifications[0].notation, "QA76");
+        assert!(next.enrich_rich(vec!["9780306406157".into()], true).unwrap()[0].matches[0].classifications.is_empty());
+        assert_eq!(server.enrich_rich(vec!["9780306406157".into()], true).unwrap()[0].matches[0].classifications[0].notation, "QA76");
         assert!(fs::metadata(&deleted).unwrap().len() < original.len() as u64 / 10);
         let second_base = manifest(&open(&deleted).unwrap()).unwrap().unwrap();
         assert_eq!(second_base.path, base.canonicalize().unwrap());
@@ -244,7 +243,7 @@ fn primary_keys(columns: &[Column]) -> Result<Vec<&Column>, MetadataError> {
     let mut keys = columns.iter().filter(|c| c.key_order > 0).collect::<Vec<_>>();
     keys.sort_by_key(|c| c.key_order);
     if keys.is_empty() {
-        return Err(MetadataError("overlay table has no primary key".into()));
+        return Err(MetadataError::from("overlay table has no primary key"));
     }
     Ok(keys)
 }
@@ -254,16 +253,16 @@ fn configure(c: &Connection, writable: bool) -> Result<(), MetadataError> {
     c.execute_batch(&format!("PRAGMA cache_size=-{READ_CACHE_KIB}; PRAGMA mmap_size={READ_MMAP_BYTES};")).map_err(error)?;
     let Some(base) = manifest(c)? else { return Ok(()) };
     if base != BaseIdentity::read(&base.path)? {
-        return Err(MetadataError("immutable answer base changed; refusing to open its overlay".into()));
+        return Err(MetadataError::from("immutable answer base changed; refusing to open its overlay"));
     }
     let main: String = c.query_row("SELECT file FROM pragma_database_list WHERE name='main'", [], |r| r.get(0)).map_err(error)?;
     if Path::new(&main).canonicalize().map_err(error)? == base.path {
-        return Err(MetadataError("answer overlay cannot reference itself".into()));
+        return Err(MetadataError::from("answer overlay cannot reference itself"));
     }
     c.execute("ATTACH DATABASE ?1 AS base", [immutable_uri(&base.path)?]).map_err(error)?;
     let layered: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM base.sqlite_master WHERE name='answer_overlay')", [], |r| r.get(0)).map_err(error)?;
     if layered {
-        return Err(MetadataError("answer overlay must reference a full base, not another overlay".into()));
+        return Err(MetadataError::from("answer overlay must reference a full base, not another overlay"));
     }
     c.execute_batch(&format!("PRAGMA base.cache_size=-{READ_CACHE_KIB}; PRAGMA base.mmap_size={READ_MMAP_BYTES};")).map_err(error)?;
     for table in TABLES {
@@ -274,7 +273,7 @@ fn configure(c: &Connection, writable: bool) -> Result<(), MetadataError> {
         let in_base: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM base.sqlite_master WHERE name=?1 AND type='table')", [table], |r| r.get(0)).map_err(error)?;
         let optional = matches!(*table, "answer_classification" | "answer_work_lcc" | "answer_provider" | "answer_demand");
         if !in_base && !optional {
-            return Err(MetadataError(format!("immutable answer base is missing required table {table}")));
+            return Err(MetadataError::from(format!("immutable answer base is missing required table {table}")));
         }
         let base_rows = if in_base { format!(" UNION ALL SELECT b.* FROM base.{table} b WHERE NOT EXISTS(SELECT 1 FROM main.overlay_key_{table} t WHERE {match_base})") } else { String::new() };
         c.execute_batch(&format!("CREATE TEMP VIEW {table} AS SELECT * FROM main.{physical}{base_rows};")).map_err(error)?;

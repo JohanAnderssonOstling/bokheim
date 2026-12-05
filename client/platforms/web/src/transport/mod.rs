@@ -1,33 +1,11 @@
 //! Browser worker transport. Payloads are opaque; callers own application policy.
 use operation_failure::OperationError;
 pub mod cpu;
-pub mod cpu_client;
 pub mod endpoint;
-pub mod port;
-pub use port::Port;
 pub type BytesFuture = futures_util::future::LocalBoxFuture<'static, Result<Vec<u8>, OperationError>>;
 
-use js_sys::{Array, ArrayBuffer, Object, Reflect};
-use wasm_bindgen::{JsCast, JsValue};
-use web_sys::MessagePort;
-
-pub fn failure(error: &str) -> JsValue {
-    let message = Object::new();
-    Reflect::set(&message, &"kind".into(), &"failed".into()).expect("plain object field");
-    Reflect::set(&message, &"error".into(), &error.into()).expect("plain object field");
-    message.into()
-}
-
-/// Transfer owned buffers instead of copying book bytes between workers.
-pub fn forward(port: &MessagePort, data: &JsValue) -> Result<(), JsValue> {
-    let transfer = Array::new();
-    if data.is_instance_of::<ArrayBuffer>() {
-        transfer.push(data);
-    } else if ArrayBuffer::is_view(data) {
-        transfer.push(&Reflect::get(data, &"buffer".into())?);
-    }
-    port.post_message_with_transferable(data, &transfer)
-}
+use js_sys::{Array, Object, Reflect};
+use wasm_bindgen::JsValue;
 
 pub fn field(value: &JsValue, name: &str) -> JsValue {
     Reflect::get(value, &name.into()).unwrap_or(JsValue::UNDEFINED)
@@ -39,11 +17,6 @@ pub fn object(fields: &[(&str, JsValue)]) -> JsValue {
         Reflect::set(&object, &(*name).into(), value).expect("plain object field");
     }
     object.into()
-}
-
-/// The common byte/error envelope used by CPU and sync storage replies.
-pub fn read_byte_reply(message: &JsValue) -> Result<Vec<u8>, OperationError> {
-    protocol::byte_result(message).unwrap_or_else(|error| Err(error.into()))
 }
 
 pub fn byte_reply(fields: &[(&str, JsValue)], result: Result<Vec<u8>, OperationError>) -> (JsValue, Array) {
@@ -79,4 +52,3 @@ pub mod socket;
 pub mod upload;
 
 pub mod protocol;
-pub mod request;

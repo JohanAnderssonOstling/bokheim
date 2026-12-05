@@ -3,11 +3,11 @@ use library_database::{
     Database, catalog,
     rusqlite::{Connection, OptionalExtension, params},
 };
-use library_model::{BrowseBookSort, BrowseChipSort, BrowseLocation, BrowsePageRequest, LibraryBrowseQuery, LibraryFileTypeFilter};
+use library_model::{BrowseBookSort, BrowseChipSort, BrowseEntry, BrowseLocation, LibraryBrowseQuery, LibraryFileTypeFilter};
 use std::path::{Path, PathBuf};
 
 #[test]
-fn catalog_first_pages_and_arrow_pages_match_complete_sections() {
+fn catalog_complete_sections_preserve_filters_and_revisions() {
     let taxonomy = Connection::open_with_flags(subject_projection::bundled::path().unwrap(), library_database::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let concepts =
         taxonomy.prepare("SELECT concept_id FROM unified_concept_route WHERE parent_route_id=0 AND route_id!=0 ORDER BY route_id LIMIT 2").unwrap().query_map([], |row| row.get::<_, i64>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
@@ -64,7 +64,7 @@ fn catalog_first_pages_and_arrow_pages_match_complete_sections() {
         assert_eq!(catalog::entry(library_model::CardKey([6; 32])).unwrap().unwrap().audiobook_duration_ms, None);
         let writer = library_writer(&path);
         writer.execute("INSERT INTO book(row_id,content_hash,title,format) VALUES(1,?1,'Held',1)", [[2_u8; 32].as_slice()]).unwrap();
-        writer.execute("INSERT INTO book_dir(dir_id,book_row_id,file_name,local_hash,is_downloaded) VALUES(?1,1,'held.epub',NULL,1)", [sync_common::ROOT_DIR_ID.to_string()]).unwrap();
+        writer.execute("INSERT INTO book_dir(dir_id,book_row_id,file_name,local_hash,is_downloaded) VALUES(?1,1,'held.epub',NULL,1)", [library_model::ROOT_DIR_ID.to_string()]).unwrap();
         drop(writer);
         let mut heading_query = LibraryBrowseQuery {
             location: BrowseLocation::CatalogAuthor(None),
@@ -75,11 +75,8 @@ fn catalog_first_pages_and_arrow_pages_match_complete_sections() {
             book_sort: BrowseBookSort::Alphabetical,
             hide_finished: false,
         };
-        let initial_headings = db.browse_page(&heading_query, false, BrowsePageRequest::default()).unwrap();
-        assert_eq!(initial_headings.contents.children.len(), 24);
-        assert_eq!(initial_headings.sections.len(), 24);
-        assert_eq!(initial_headings.page.as_ref().unwrap().section_ids.len(), 24);
-        assert_eq!(initial_headings.page.unwrap().heading_count(), 38);
+        let initial_headings = db.browse(&heading_query).unwrap();
+        assert_eq!(initial_headings.entries.len(), 38);
         // A multilingual edition requires every one of its languages to be
         // selected. Additional selected languages still allow monolingual books.
         for location in [BrowseLocation::Catalog(0), BrowseLocation::CatalogAuthor(None)] {
@@ -93,117 +90,26 @@ fn catalog_first_pages_and_arrow_pages_match_complete_sections() {
                 (vec!["fr"], vec![]),
             ] {
                 let query = LibraryBrowseQuery { location, languages: languages.into_iter().map(str::to_owned).collect(), ..heading_query.clone() };
-                let full = db.browse(&query, false).unwrap();
-                let mut actual = full.contents.books.iter().chain(full.sections.iter().flat_map(|section| &section.books)).map(|card| card.key().0[0]).collect::<Vec<_>>();
+                let mut actual = db.catalog_selection_books(&[query.clone()]).unwrap().into_iter().map(|card| card.key().0[0]).collect::<Vec<_>>();
                 actual.sort_unstable();
                 actual.dedup();
                 assert_eq!(actual, expected, "{location:?}: {:?}", query.languages);
             }
         }
-        for search in ["", "writer", "writer 3", "missing"] {
-            heading_query.search = search.into();
-            let complete = db.browse(&heading_query, false).unwrap();
-            let first = db.browse_page(&heading_query, false, BrowsePageRequest::default()).unwrap();
-            assert_eq!(first.page.as_ref().unwrap().heading_count(), complete.contents.children.len());
-            assert_eq!(first.contents.children, complete.contents.children[..complete.contents.children.len().min(24)]);
-            let mut names = Vec::new();
-            for offset in (0..complete.contents.children.len()).step_by(24) {
-                let page = db.browse_page(&heading_query, false, BrowsePageRequest { section_offset: offset, section_limit: 24, book_offset: 0, book_limit: 0 }).unwrap();
-                assert_eq!(page.page.as_ref().unwrap().headings, first.page.as_ref().unwrap().headings);
-                names.extend(page.contents.children);
-            }
-            assert_eq!(names, complete.contents.children);
-        }
-        for location in [BrowseLocation::Catalog(0), BrowseLocation::CatalogAuthor(None)] {
-            for sort in [BrowseBookSort::DefaultOrder, BrowseBookSort::Alphabetical] {
-                for languages in [vec![], vec!["en".to_owned()], vec!["sv".to_owned()], vec!["en".to_owned(), "eng".to_owned(), "sv".to_owned(), "swe".to_owned()]] {
-                    for file_types in [vec![], vec![LibraryFileTypeFilter::Book], vec![LibraryFileTypeFilter::Audiobook]] {
-                        let mut query = LibraryBrowseQuery { location, search: String::new(), file_types, languages: languages.clone(), chip_sort: BrowseChipSort::Alphabetical, book_sort: sort, hide_finished: false };
-                        let full = db.browse(&query, false).unwrap();
-                        for card in full.contents.books.iter().chain(full.sections.iter().flat_map(|section| &section.books)) {
-                            let expected_duration = (card.key() == audio_key).then_some(27_789_000);
-                            assert_eq!(card.audiobook_duration_ms, expected_duration);
-                        }
-                        let mut window_full = full.clone();
-                        for section in &mut window_full.sections {
-                            section.book_count = Some(section.books.len());
-                            section.books.truncate(library_model::BROWSE_SECTION_BOOK_LIMIT);
-                        }
-                        let mut panels = Vec::new();
-                        for offset in 0..window_full.sections.len() {
-                            let page = db.browse_page(&query, false, BrowsePageRequest { section_offset: offset, section_limit: 1, book_offset: 0, book_limit: 0 }).unwrap();
-                            let revision = page.page.as_ref().unwrap().result_revision.clone().unwrap();
-                            let continuation = db.browse_result_page(&query, false, &revision, BrowsePageRequest { section_offset: offset, section_limit: 1, book_offset: 0, book_limit: 0 }).unwrap().unwrap();
-                            assert_eq!(continuation.contents.books, page.contents.books);
-                            if matches!(location, BrowseLocation::CatalogAuthor(None)) {
-                                assert_eq!(continuation.contents.children, page.contents.children);
-                            } else {
-                                assert!(continuation.contents.children.is_empty(), "continuations reuse installed subject navigation");
-                            }
-                            assert!(continuation.language_counts.is_empty());
-                            assert!(continuation.format_counts.is_empty());
-                            assert_eq!(continuation.sections, page.sections);
-                            let state = page.page.unwrap();
-                            if matches!(location, BrowseLocation::CatalogAuthor(None)) {
-                                assert_eq!(state.heading_count(), full.contents.children.len());
-                                assert_eq!(state.section_ids, vec![window_full.sections[offset].parent.id]);
-                                assert_eq!(page.contents.children, full.contents.children[offset..offset + 1]);
-                            } else {
-                                assert_eq!(state.section_ids, window_full.sections.iter().map(|section| section.parent.id).collect::<Vec<_>>());
-                                assert_eq!(page.contents.children, full.contents.children);
-                            }
-                            assert_eq!(page.language_counts, full.language_counts);
-                            assert_eq!(page.sections.len(), 1);
-                            panels.extend(page.sections);
-                        }
-                        assert_eq!(panels, window_full.sections);
-                        let result = db.browse_page(&query, false, BrowsePageRequest::default()).unwrap();
-                        let result_revision = result.page.as_ref().unwrap().result_revision.as_ref().unwrap();
-                        for section in &result.sections {
-                            let all = window_full.sections.iter().find(|found| found.parent.id == section.parent.id).unwrap();
-                            let cards = db.browse_result_books(&query, false, result_revision, section.parent.id, 0, 2).unwrap().unwrap();
-                            assert_eq!(cards.books, all.books[..all.books.len().min(2)]);
-                        }
-                        for complete in &full.sections {
-                            query.location = complete.parent.id;
-                            for offset in (0..complete.books.len()).step_by(2) {
-                                let page = db.browse_page(&query, false, BrowsePageRequest { section_offset: 0, section_limit: 0, book_offset: offset, book_limit: 2 }).unwrap();
-                                assert_eq!(page.page.unwrap().book_total, complete.books.len());
-                                assert_eq!(page.contents.books, complete.books[offset..(offset + 2).min(complete.books.len())]);
-                            }
-                            let mut loaded = Vec::new();
-                            for offset in (0..complete.books.len()).step_by(2) {
-                                let page = db.browse_section_books(&query, false, offset, 2).unwrap();
-                                assert_eq!(page.total, complete.books.len());
-                                assert_eq!(page.offset, offset);
-                                loaded.extend(page.books);
-                            }
-                            assert_eq!(loaded, complete.books);
-                            assert!(loaded.iter().all(|card| card.key().0 != [2; 32]), "held hosted books must stay excluded");
-                            assert_eq!(db.browse_contents(&query, false).unwrap().books, complete.books);
-                            let past = db.browse_section_books(&query, false, usize::MAX, 2).unwrap();
-                            assert!(past.books.is_empty());
-                            assert_eq!(past.total, complete.books.len());
-                        }
-                    }
-                }
-            }
-        }
         heading_query.search.clear();
-        let before = db.browse_page(&heading_query, false, BrowsePageRequest::default()).unwrap();
-        let revision = before.page.as_ref().unwrap().result_revision.as_ref().unwrap();
-        let section = before.sections[0].parent.id;
+        let before = db.browse(&heading_query).unwrap();
+        let revision = before.revision.as_str();
         let writer = library_writer(&path);
         writer.execute("UPDATE book SET title='Library metadata',read_progress=1 WHERE row_id=1", []).unwrap();
         writer.execute("UPDATE book_dir SET is_downloaded=0 WHERE book_row_id=1", []).unwrap();
         writer.execute("UPDATE library_local_state SET scan_state='pending'", []).unwrap();
-        assert!(db.browse_result_page(&heading_query, false, revision, BrowsePageRequest::default()).unwrap().is_some(), "library metadata and availability do not change catalog eligibility");
+        assert!(db.browse(&heading_query).map(|data| (data.revision == (revision).to_string()).then_some(data)).unwrap().is_some(), "library metadata and availability do not change catalog eligibility");
         writer.execute("UPDATE book_dir SET deleted_at=1 WHERE book_row_id=1", []).unwrap();
-        assert!(db.browse_result_page(&heading_query, false, revision, BrowsePageRequest::default()).unwrap().is_none(), "removing a held book changes catalog eligibility");
+        assert!(db.browse(&heading_query).map(|data| (data.revision == (revision).to_string()).then_some(data)).unwrap().is_none(), "removing a held book changes catalog eligibility");
         writer.execute("UPDATE book_dir SET deleted_at=NULL WHERE book_row_id=1", []).unwrap();
         drop(writer);
-        let before = db.browse_page(&heading_query, false, BrowsePageRequest::default()).unwrap();
-        let revision = before.page.as_ref().unwrap().result_revision.as_ref().unwrap();
+        let before = db.browse(&heading_query).unwrap();
+        let revision = before.revision.as_str();
         // Even a replacement with the same release ID must invalidate pages.
         let attached = Connection::open_in_memory().unwrap();
         attached.execute("ATTACH DATABASE ?1 AS catalog", [catalog_path.to_str().unwrap()]).unwrap();
@@ -219,19 +125,27 @@ fn catalog_first_pages_and_arrow_pages_match_complete_sections() {
             })
             .unwrap();
         assert_eq!(published, (stable_id, "Retitled".into()), "existing attached readers must see the complete replacement with stable IDs");
-        assert!(db.browse_result_page(&heading_query, false, revision, BrowsePageRequest::default()).unwrap().is_none());
-        assert!(db.browse_result_books(&heading_query, false, revision, section, 0, 2).unwrap().is_none());
-        let fresh = db.browse_page(&heading_query, false, BrowsePageRequest::default()).unwrap();
-        assert_ne!(fresh.page.as_ref().unwrap().result_revision.as_ref().unwrap(), revision);
-        assert_eq!(fresh.page.as_ref().unwrap().heading_count(), before.page.as_ref().unwrap().heading_count());
-        assert!(fresh.sections.iter().flat_map(|section| &section.books).any(|book| book.key().0 == [1; 32] && book.title == "Retitled"));
-        let fresh_revision = fresh.page.as_ref().unwrap().result_revision.as_ref().unwrap();
+        assert!(db.browse(&heading_query).map(|data| (data.revision == (revision).to_string()).then_some(data)).unwrap().is_none());
+        let fresh = db.browse(&heading_query).unwrap();
+        assert_ne!(fresh.revision.as_str(), revision);
+        assert_eq!(fresh.entries.len(), before.entries.len());
+        assert!(
+            fresh
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    BrowseEntry::Shelf(section) => Some(section),
+                    _ => None,
+                })
+                .flat_map(|section| section.entries.iter().filter_map(BrowseEntry::book))
+                .any(|book| book.key().0 == [1; 32] && book.title == "Retitled")
+        );
+        let fresh_revision = fresh.revision.as_str();
         source.pragma_update(None, "foreign_keys", false).unwrap();
         source.execute("DELETE FROM description WHERE row_id=1", []).unwrap();
         assert!(catalog::store(&source.serialize("main").unwrap(), &catalog_path, (1, 11)).is_err(), "invalid foreign keys must roll the whole snapshot back");
-        let retained = db.browse_result_page(&heading_query, false, fresh_revision, BrowsePageRequest::default()).unwrap().unwrap();
-        assert_eq!(retained.contents, fresh.contents);
-        assert_eq!(retained.sections, fresh.sections);
+        let retained = db.browse(&heading_query).map(|data| (data.revision == (fresh_revision).to_string()).then_some(data)).unwrap().unwrap();
+        assert_eq!(retained.entries, fresh.entries);
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -240,7 +154,7 @@ fn library_writer(path: &Path) -> Connection {
     let writer = Connection::open(path).unwrap();
     writer
         .create_scalar_function("portable_name_key", 1, library_database::rusqlite::functions::FunctionFlags::SQLITE_UTF8 | library_database::rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC, |context| {
-            Ok(library_replica::portable_name_key(&context.get::<String>(0)?))
+            Ok(library_model::portable_name_key(&context.get::<String>(0)?))
         })
         .unwrap();
     writer

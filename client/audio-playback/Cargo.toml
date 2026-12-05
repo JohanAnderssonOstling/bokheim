@@ -1,0 +1,15 @@
+[package]
+name = "audio-playback"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["device"]
+device = ["rodio/playback"]
+
+[dependencies]
+operation-failure = { path = "../operation-failure" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rodio = { version = "0.22.2", default-features = false }
+crossbeam-channel = "0.5"

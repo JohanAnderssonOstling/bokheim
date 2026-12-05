@@ -2,7 +2,7 @@
 """Release component benchmarks of backend review fixes, using synthetic local data.
 
 Runs production APIs in fresh processes. Baselines reconstruct the former buffered
-archive and whole-checkpoint algorithms; this is not a benchmark of an old commit.
+archive algorithm; this is not a benchmark of an old commit.
 Excludes UI, network, browser OPFS, and end-to-end copy/scanner scheduling.
 """
 import hashlib
@@ -35,7 +35,6 @@ def main():
         "audiobook-archive": "shared/audiobook-archive",
         "library-files": "client/library-backend/crates/library-files",
         "library-model": "client/library-model",
-        "library-registry": "client/library-management/crates/registry",
         "sync-common": "shared/sync-common",
     }
     manifest = root / "Cargo.toml"
@@ -54,15 +53,10 @@ def main():
         samples=[]
         for repeat in range(3):
             work = fixture
-            if component == 'checkpoint':
-                work = fixture / f'{mode}-{repeat}'
-                work.mkdir(parents=True)
             output = subprocess.check_output([str(binary),component,mode,str(work),str(count)],text=True)
             sample=json.loads(output)
             if component == "review" and sample["present"] != count:
                 raise RuntimeError("Presence check did not find every fixture")
-            if component == "checkpoint" and sample["saved"] != count:
-                raise RuntimeError("Checkpoint count differs from fixture")
             sample.update(size=size,repeat=repeat+1)
             result['samples'].append(sample)
             samples.append(sample)
@@ -93,9 +87,6 @@ def main():
                 for _ in range(mib): file.write(block)
         for mode in ('checksum','metadata'): run('review',mode,fixture,mib,16)
         for path in fixture.glob('book-*.epub'): path.unlink()
-    for count in (100,1000):
-        fixture=root/f'checkpoint-{count}'
-        for mode in ('whole','member'): run('checkpoint',mode,fixture,count,count)
     print(json.dumps(result['summaries'],indent=2))
 
 

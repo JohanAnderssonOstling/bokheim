@@ -23,8 +23,8 @@ impl Database {
         let mut matching = BTreeSet::new();
         let mut downloaded = BTreeSet::new();
         let mut text_matches = BTreeSet::new();
-        let ids = serde_json::to_string(candidates).map_err(DatabaseError::operation)?;
-        self.connection.matching_books(&ids, i32::from(options.downloaded_only), options.file_types, &options.languages, &options.search, |row| {
+        let ids = serde_json::to_string(candidates)?;
+        self.connection.matching_books(&ids, options.file_types, &options.languages, &options.search, |row| {
             if options.hide_finished && row.get::<_, Option<f32>>(3)?.unwrap_or_default() >= library_model::FINISHED_PROGRESS_THRESHOLD {
                 return Ok(());
             }

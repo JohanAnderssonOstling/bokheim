@@ -1,6 +1,7 @@
 use crate::DirectoryLifecycleState;
+use library_model::portable_name_key;
+use library_model::{DirId, FileName, ROOT_DIR_ID, numbered_folder_name};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use sync_common::{DirId, FileName, ROOT_DIR_ID};
 
 #[derive(Debug)]
 pub struct DirectoryIntent {
@@ -86,9 +87,9 @@ pub fn project_directories(intents: &HashMap<DirId, DirectoryIntent>) -> Directo
     let names = {
         let mut groups: HashMap<(DirId, String), Vec<&DirectoryIntent>> = HashMap::new();
         let mut occupied: HashMap<DirId, HashSet<String>> = HashMap::new();
-        let mut names: HashMap<_, _> = intents.values().map(|intent| (intent.id, crate::project_folder_name(&intent.name))).collect();
+        let mut names: HashMap<_, _> = intents.values().map(|intent| (intent.id, library_model::project_folder_name(&intent.name))).collect();
         for intent in intents.values().filter(|intent| !suppressed.contains(&intent.id)) {
-            let key = crate::portable_name_key(&names[&intent.id]);
+            let key = portable_name_key(&names[&intent.id]);
             occupied.entry(parents[&intent.id]).or_default().insert(key.clone());
             groups.entry((parents[&intent.id], key)).or_default().push(intent);
         }
@@ -102,8 +103,8 @@ pub fn project_directories(intents: &HashMap<DirId, DirectoryIntent>) -> Directo
             for (offset, loser) in group.into_iter().skip(1).enumerate() {
                 let mut number = offset + 2;
                 loop {
-                    let candidate = crate::numbered_folder_name(&base, number);
-                    if parent_occupied.insert(crate::portable_name_key(&candidate)) {
+                    let candidate = numbered_folder_name(&base, number);
+                    if parent_occupied.insert(portable_name_key(&candidate)) {
                         names.insert(loser.id, candidate);
                         break;
                     }
@@ -230,8 +231,8 @@ mod safe_component_tests {
         assert_eq!(name(8), &"a".repeat(240));
         let mut occupied = HashSet::new();
         for name in projected.names.values() {
-            assert_eq!(crate::filenames::validate_component(name).unwrap(), *name);
-            assert!(occupied.insert(crate::portable_name_key(name)));
+            assert_eq!(library_model::filenames::validate_component(name).unwrap(), *name);
+            assert!(occupied.insert(portable_name_key(name)));
         }
         assert_eq!(input[&DirId::from_u128(1)].name, "A/B", "projection must retain the original intent");
     }
@@ -277,8 +278,8 @@ mod adversarial_component_properties {
             let mut seen = HashSet::new();
             let mut projected_input = HashMap::new();
             for (id, name) in &projection.names {
-                assert_eq!(crate::filenames::validate_component(name).unwrap(), *name, "seed={seed}");
-                assert!(seen.insert(crate::portable_name_key(name)), "seed={seed}, duplicate={name}");
+                assert_eq!(library_model::filenames::validate_component(name).unwrap(), *name, "seed={seed}");
+                assert!(seen.insert(portable_name_key(name)), "seed={seed}, duplicate={name}");
                 projected_input.insert(*id, DirectoryIntent { id: *id, parent_id: ROOT_DIR_ID, name: name.clone(), lifecycle: DirectoryLifecycleState::Present });
             }
             assert_eq!(project_directories(&projected_input), projection, "seed={seed}, projection is not a fixed point");

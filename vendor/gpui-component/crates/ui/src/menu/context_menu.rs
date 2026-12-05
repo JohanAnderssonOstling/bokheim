@@ -241,6 +241,7 @@ impl<E: InteractiveElement + ParentElement + Styled + IntoElement + 'static> Ele
                         .unwrap_or(false);
 
                     if has_menu_item {
+                        let priority = menu_view.as_ref().map_or(1, |menu| menu.read(cx).paint_priority());
                         if let Some(menu) = &menu_view {
                             if !menu.focus_handle(cx).contains_focused(window, cx) {
                                 menu.focus_handle(cx).focus(window, cx);
@@ -267,7 +268,7 @@ impl<E: InteractiveElement + ParentElement + Styled + IntoElement + 'static> Ele
                                         .child(overlay),
                                 ),
                             )
-                            .with_priority(1)
+                            .with_priority(priority)
                             .into_any(),
                         );
                     }

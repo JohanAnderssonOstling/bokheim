@@ -4,10 +4,9 @@ mod resend;
 use server_account::{AccountTokenKey, PostgresAccountService};
 use std::io;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use sync_server::transport::ServerConfig;
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing_subscriber::{fmt, EnvFilter};
 
 const TEST_USER_QUOTA_BYTES: i64 = 1_000 * 1_000 * 1_000 * 1_000;
 
@@ -36,15 +35,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match arguments.next() {
         None => run_server().await,
         Some(command) if command == "migrate" && arguments.next().is_none() => run_migrate().await,
-        Some(command) if command == "upgrade" && arguments.next().is_none() => run_upgrade().await,
-        Some(command) if command == "upgrade-schema" && arguments.next().is_none() => {
-            run_upgrade_schema().await?;
-            run_cloud_upgrade("apply-book-ids")
-        }
-        Some(command) if command == "check-upgrade" && arguments.next().is_none() => {
-            run_cloud_upgrade("check")?;
-            run_cloud_upgrade("check-book-ids")
-        }
+        Some(command) if (command == "upgrade" || command == "upgrade-schema") && arguments.next().is_none() => run_upgrade().await,
+        Some(command) if command == "check-upgrade" && arguments.next().is_none() => run_check_upgrade().await,
         Some(command) if command == "verify-schema" && arguments.next().is_none() => run_verify_schema().await,
         Some(command) if command == "rotate-sync-generation" && arguments.next().is_none() => run_rotate_sync_generation().await,
         Some(command) => Err(io::Error::new(
@@ -55,13 +47,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn run_cloud_upgrade(mode: &str) -> Result<(), Box<dyn Error>> {
+async fn run_check_upgrade() -> Result<(), Box<dyn Error>> {
     let database_url = secret_from_environment_or_systemd_credential("DATABASE_URL", "database_url")?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DATABASE_URL or the database_url systemd credential is required"))?;
-    let tool = std::env::current_exe()?.with_file_name("library-cloud-upgrade");
-    let status = Command::new(tool).arg(mode).env("DATABASE_URL", database_url).status()?;
-    if !status.success() {
-        return Err(io::Error::other("cloud data upgrade did not complete; see the migration report").into());
-    }
+    let database = server_postgres::connect(&database_url).await?;
+    let required = server_postgres::needs_upgrade(&database).await?;
+    println!("Schema upgrade required: {required}");
     Ok(())
 }
 
@@ -83,23 +73,8 @@ async fn run_verify_schema() -> Result<(), Box<dyn Error>> {
 async fn run_upgrade() -> Result<(), Box<dyn Error>> {
     let database_url = secret_from_environment_or_systemd_credential("DATABASE_URL", "database_url")?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DATABASE_URL or the database_url systemd credential is required"))?;
     let database = server_postgres::connect(&database_url).await?;
-    if server_postgres::needs_cloud_upgrade(&database).await? {
-        run_cloud_upgrade("apply")?;
-        server_postgres::upgrade_schema(&database).await?;
-        run_cloud_upgrade("apply-book-ids")?;
-    }
     server_postgres::upgrade_schema(&database).await?;
-    if server_postgres::needs_payload_upgrade(&database).await? {
-        run_cloud_upgrade("apply")?;
-    }
     server_postgres::verify_schema(&database).await?;
-    Ok(())
-}
-
-async fn run_upgrade_schema() -> Result<(), Box<dyn Error>> {
-    let database_url = secret_from_environment_or_systemd_credential("DATABASE_URL", "database_url")?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DATABASE_URL or the database_url systemd credential is required"))?;
-    let database = server_postgres::connect(&database_url).await?;
-    server_postgres::upgrade_schema(&database).await?;
     Ok(())
 }
 

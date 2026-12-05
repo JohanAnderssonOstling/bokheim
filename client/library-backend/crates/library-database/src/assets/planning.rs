@@ -11,7 +11,7 @@ use crate::{Database, DatabaseError};
 // checks out SQLite or chooses transaction boundaries itself.
 
 use super::TransfersSql;
-use sync_common::BookId;
+use content_address::BookId;
 
 impl Database {
     /// One bounded page of covers to fetch. Skip books without a local path;
@@ -25,7 +25,7 @@ impl Database {
 
             // Batch path reads and reuse folder ancestry within one read snapshot.
             let snapshot = self.connection.is_autocommit().then(|| self.connection.unchecked_transaction()).transpose()?;
-            let requested = serde_json::to_string(&page).map_err(DatabaseError::operation)?;
+            let requested = serde_json::to_string(&page)?;
             let mut eligible = HashSet::new();
             self.connection.thumbnail_download_projection_paths(&requested, |row| {
                 let path = text_column(row, 1)?;
@@ -56,11 +56,4 @@ impl Database {
             }
         }
     }
-}
-
-// Async access owns its arguments until the synchronous database call completes.
-database_methods! {
-    fn pending_thumbnail_downloads(after: Option<&BookId>, limit: i64) -> Vec<BookId>;
-    arguments (Option<BookId>, i64,) = (after.cloned(), limit,);
-    execute database, arguments => database.pending_thumbnail_downloads(arguments.0.as_ref(), arguments.1);
 }

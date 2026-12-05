@@ -1,6 +1,7 @@
 //! Validate and downmix provider audio before it enters the playback queue.
-use crate::SpeechError;
 use super::Audio;
+use crate::SpeechError;
+use std::{num::NonZeroU32, sync::Arc};
 pub(crate) const MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn decode(bytes: &[u8], format: u16, channels: u16, sample_rate: u32) -> Result<Audio, SpeechError> {
@@ -31,7 +32,7 @@ pub(crate) fn decode(bytes: &[u8], format: u16, channels: u16, sample_rate: u32)
         }
         samples.push(value);
     }
-    Ok(Audio { samples, sample_rate, last: true })
+    Ok(Audio { samples: Arc::new(samples), rate: NonZeroU32::new(sample_rate).expect("sample rate was validated"), last: true })
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -73,7 +74,7 @@ mod tests {
     #[test]
     fn stereo_pcm_is_downmixed_and_bad_frames_or_float_samples_are_rejected() {
         let audio = decode(&[0, 64, 0, 192], 16, 2, 22050).unwrap();
-        assert_eq!(audio.samples, [0.0]);
+        assert_eq!(audio.samples.as_slice(), [0.0]);
         assert!(decode(&[0], 16, 1, 22050).is_err());
         assert!(decode(&f32::NAN.to_le_bytes(), 32, 1, 22050).is_err());
         assert!(decode(&[0, 0], 16, 0, 22050).is_err());
@@ -91,8 +92,8 @@ mod tests {
         let size = (bytes.len() - 8) as u32;
         bytes[4..8].copy_from_slice(&size.to_le_bytes());
         let audio = wave(&bytes).unwrap();
-        assert_eq!(audio.sample_rate, 22050);
-        assert_eq!(audio.samples, [0.0]);
+        assert_eq!(audio.rate.get(), 22050);
+        assert_eq!(audio.samples.as_slice(), [0.0]);
         assert!(audio.last);
     }
     #[test]

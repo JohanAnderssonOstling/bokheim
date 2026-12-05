@@ -1,17 +1,17 @@
-//! Retention policy for prepared browse results, including lazy order growth.
+//! Retention policy for prepared browse results.
 //! Revision keys enforce freshness; entry count and memory alone bound retention.
+use super::BrowseResult;
 use super::key::ResultKey;
-use super::{BrowseResult, DatabaseError};
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::sync::Arc;
-use uuid::Uuid;
 
 pub(super) const MAX_RESULTS: usize = 8;
 pub(super) const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Default)]
 pub(crate) struct BrowseResults {
-    owner: Uuid,
-    pub(super) text_visibility: Option<i64>,
+    revisions: RandomState,
     pub(super) entries: VecDeque<Entry>,
     #[cfg(test)]
     pub(super) preparations: usize,
@@ -22,24 +22,9 @@ pub(super) struct Entry {
     pub(super) result: Arc<BrowseResult>,
 }
 
-impl Default for BrowseResults {
-    fn default() -> Self {
-        Self {
-            owner: Uuid::new_v4(),
-            text_visibility: None,
-            entries: VecDeque::new(),
-            #[cfg(test)]
-            preparations: 0,
-        }
-    }
-}
-
 impl BrowseResults {
-    pub(super) fn revision(&self, key: &ResultKey) -> Result<String, DatabaseError> {
-        let mut hash = blake3::Hasher::new();
-        hash.update(self.owner.as_bytes());
-        hash.update(&serde_json::to_vec(key).map_err(DatabaseError::operation)?);
-        Ok(hash.finalize().to_hex().to_string())
+    pub(super) fn revision(&self, key: &ResultKey) -> String {
+        format!("{:016x}", self.revisions.hash_one(key))
     }
 
     pub(super) fn get(&mut self, key: &ResultKey) -> Option<Arc<BrowseResult>> {
@@ -50,8 +35,8 @@ impl BrowseResults {
         Some(result)
     }
 
-    pub(super) fn get_revision(&mut self, revision: &str) -> Option<Arc<BrowseResult>> {
-        let key = self.entries.iter().find(|entry| entry.result.revision == revision)?.key.clone();
+    pub(super) fn get_revision(&mut self, revision: &str, visibility: i64) -> Option<Arc<BrowseResult>> {
+        let key = self.entries.iter().find(|entry| entry.result.revision == revision && entry.key.library.visibility == visibility)?.key.clone();
         self.get(&key)
     }
 
@@ -65,7 +50,6 @@ impl BrowseResults {
     }
 
     pub(super) fn trim(&mut self) {
-        // Read sizes again because preparing lazy section orders can grow an entry.
         // Retain one oversized snapshot so its later match pages remain usable.
         while self.entries.len() > 1 && (self.entries.len() > MAX_RESULTS || self.entries.iter().map(|entry| entry.result.estimated_bytes()).sum::<usize>() > MAX_CACHED_BYTES) {
             self.entries.pop_front();

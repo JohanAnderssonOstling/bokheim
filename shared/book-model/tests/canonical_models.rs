@@ -1,4 +1,4 @@
-use book_model::{Annotation, AnnotationAnchor, AnnotationStyle, BookDetails, BookId, BookRecord, PdfAnnotationAnchor, PdfAnnotationRect};
+use book_model::{Annotation, AnnotationAnchor, AnnotationStyle, BookDetails, BookId, BookRecord, PdfAnnotationAnchor, NormalizedRect};
 
 #[test]
 fn reader_annotation_colors_preserve_opaque_values_and_reject_invalid_components() {
@@ -15,31 +15,19 @@ fn reader_annotation_colors_preserve_opaque_values_and_reject_invalid_components
 }
 
 #[test]
-fn composed_book_record_preserves_its_historical_binary_and_json_formats() {
-    let mut bytes = wire::encode(&()).unwrap();
-    bytes.extend_from_slice(b"\x06Legacy\x01\x08Subtitle\x00\x0bDescription\x00\x00\x00\x00\x00");
-    let record: BookRecord = wire::decode(&bytes, 8192).unwrap();
-    assert_eq!(record.metadata, BookDetails { title: "Legacy".into(), subtitle: Some("Subtitle".into()), contributors: vec![], book: Default::default() });
-    assert_eq!(record.description, "Description");
-    assert_eq!(wire::encode(&record).unwrap(), bytes);
-    let json = serde_json::to_value(&record).unwrap();
-    assert_eq!(json["title"], "Legacy");
-    assert_eq!(json["description"], "Description");
-    assert!(json.get("metadata").is_none());
-    assert_eq!(serde_json::from_value::<BookRecord>(json).unwrap(), record);
-}
-
-#[test]
 fn annotations_round_trip_their_binary_form() {
     for anchor in [
         AnnotationAnchor::epub_cfi("epubcfi(/6/2)"),
         AnnotationAnchor::epub_publication_cfi("epubcfi(/8[spine]/6[item]!/4/2/1:3)"),
-        AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(3, vec![PdfAnnotationRect::new(0.1, 0.2, 0.3, 0.4)], None)),
-        AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(4, vec![], Some("epubcfi(/6/4)".into()))),
+        AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(3, vec![NormalizedRect::new(0.1, 0.2, 0.3, 0.4)])),
+        AnnotationAnchor::Pdf(PdfAnnotationAnchor::new(4, vec![])),
     ] {
         let annotation = Annotation {
+            kind: book_model::AnnotationKind::Passage,
+            source: book_model::AnnotationSource::User,
+            recurrence: None,
             id: "note-1".into(),
-            book_id: BookId::new(&"a".repeat(64)),
+            book_id: BookId::from_bytes([0xaa; 32]),
             anchor,
             exact_text: "Text".into(),
             style: AnnotationStyle::Underline,
@@ -47,33 +35,31 @@ fn annotations_round_trip_their_binary_form() {
             note: "note".into(),
             created_at: 7,
             toc_ordinal: Some(5),
-            progress: Some(42.5),
+            progress: Some(book_model::ReadProgress::new(42.5).unwrap()),
             modified_at: 9,
             deleted: false,
         };
-        let encoded = annotation.encode().unwrap();
+        let encoded = wire::encode(&annotation).unwrap();
         assert!(encoded.starts_with(&wire::encode(&()).unwrap()));
-        assert_eq!(Annotation::decode(&encoded).unwrap(), annotation);
+        assert_eq!(wire::decode::<Annotation>(&encoded, wire::MAX_DECODED_REQUEST_BYTES).unwrap(), annotation);
         let mut trailing = encoded;
         trailing.push(0);
-        assert!(Annotation::decode(&trailing).is_err());
+        assert!(wire::decode::<Annotation>(&trailing, wire::MAX_DECODED_REQUEST_BYTES).is_err());
     }
-    assert!(Annotation::decode(include_bytes!("fixtures/annotation_epub_detail.json")).is_err());
+    assert!(wire::decode::<Annotation>(include_bytes!("fixtures/annotation_epub_detail.json"), wire::MAX_DECODED_REQUEST_BYTES).is_err());
 }
 
 #[test]
-fn book_publishers_are_plain_names_in_binary_and_json() {
+fn book_publishers_are_plain_names_in_json() {
     let mut record = BookRecord { metadata: BookDetails::default(), description: String::new() };
     record.book.publishers = vec!["Oxford University Press".into(), "Éditions Gallimard".into()];
     let json = serde_json::to_value(&record).unwrap();
     assert_eq!(json["book"]["publishers"], serde_json::json!(["Oxford University Press", "Éditions Gallimard"]));
     assert_eq!(serde_json::from_value::<BookRecord>(json).unwrap(), record);
-    let binary = wire::encode(&record).unwrap();
-    assert_eq!(wire::decode::<BookRecord>(&binary, 8192).unwrap(), record);
 }
 
 #[test]
-fn book_year_is_an_optional_integer_in_binary_and_json() {
+fn book_year_is_an_optional_integer_in_json() {
     for year in [Some(2004), None] {
         let mut record = BookRecord { metadata: BookDetails::default(), description: String::new() };
         record.book.year = year;
@@ -81,8 +67,6 @@ fn book_year_is_an_optional_integer_in_binary_and_json() {
         assert_eq!(json["book"]["year"], serde_json::json!(year));
         assert!(json["book"].get("dates").is_none());
         assert_eq!(serde_json::from_value::<BookRecord>(json).unwrap(), record);
-        let binary = wire::encode(&record).unwrap();
-        assert_eq!(wire::decode::<BookRecord>(&binary, 8192).unwrap(), record);
     }
 }
 
@@ -91,6 +75,9 @@ fn recurring_scopes_keep_creation_anchors_and_round_trip_storage_and_sync() {
     use book_model::RecurringScope;
     let original = AnnotationAnchor::epub_publication_cfi("epubcfi(/8/4!/4/2,/1:0,/1:9)");
     let mut annotation = Annotation {
+        kind: book_model::AnnotationKind::Passage,
+        source: book_model::AnnotationSource::User,
+        recurrence: None,
         id: "recurring-name".into(),
         book_id: BookId::from_bytes([3; 32]),
         anchor: original.clone(),
@@ -100,22 +87,20 @@ fn recurring_scopes_keep_creation_anchors_and_round_trip_storage_and_sync() {
         note: "A shared character note".into(),
         created_at: 1,
         toc_ordinal: Some(7),
-        progress: Some(24.0),
+        progress: Some(book_model::ReadProgress::new(24.0).unwrap()),
         modified_at: 2,
         deleted: false,
     };
     for scope in [RecurringScope::Chapter, RecurringScope::Book, RecurringScope::Library] {
-        annotation.anchor = annotation.anchor.with_recurring_scope(Some(scope));
+        annotation.set_recurring_scope(Some(scope));
         annotation.validate().unwrap();
-        assert_eq!(annotation.anchor.origin(), &original);
+        assert_eq!(&annotation.anchor, &original);
         assert_eq!(annotation.anchor.epub_cfi_value(), original.epub_cfi_value());
         assert!(annotation.anchor.is_epub_publication_cfi());
-        assert_eq!(Annotation::decode(&annotation.encode().unwrap()).unwrap(), annotation);
-        let transport = protobuf_wire::encode(&annotation).unwrap();
-        assert_eq!(protobuf_wire::decode::<Annotation>(&transport, 65536).unwrap(), annotation);
+        assert_eq!(wire::decode::<Annotation>(&wire::encode(&annotation).unwrap(), wire::MAX_DECODED_REQUEST_BYTES).unwrap(), annotation);
         assert_eq!(AnnotationAnchor::from_open_target(&annotation.anchor.open_target().unwrap()).unwrap(), original);
         assert_eq!(annotation.toc_ordinal, Some(7));
     }
-    annotation.anchor = annotation.anchor.with_recurring_scope(None);
+    annotation.set_recurring_scope(None);
     assert_eq!(annotation.anchor, original);
 }

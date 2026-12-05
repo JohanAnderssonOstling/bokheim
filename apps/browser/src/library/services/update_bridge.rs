@@ -2,68 +2,42 @@
 
 use library_backend::{BookDownloadStatus, DownloadState};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
-use gpui::{AppContext, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
+use content_address::BookId;
+use gpui::{AppContext, Context, Entity, EventEmitter, Task, WeakEntity};
 use library_backend::LibraryClient;
-use library_model::{BookFileActivity, LibraryBusyReason, LibraryUpdate};
-use sync_common::BookId;
+use library_model::{BrowseLocation, LibraryUpdate};
 use ui_components::Failure;
 use ui_text::text;
 
+use crate::ui::{book_transfer_error_message, notify_error};
+
 /// Rows seed availability until the download stream publishes a newer state.
-pub(crate) fn initial_download_state(downloaded: bool, requested: bool) -> DownloadState {
-    match (downloaded, requested) {
-        (true, _) => DownloadState::Downloaded,
-        (false, true) => DownloadState::Queued,
-        (false, false) => DownloadState::NotDownloaded,
-    }
+pub(crate) fn initial_download_state(downloaded: bool) -> DownloadState {
+    if downloaded { DownloadState::Downloaded } else { DownloadState::NotDownloaded }
 }
 
 pub(crate) struct LibraryContentsChanged;
 pub(crate) struct LibraryAnnotationsChanged;
 pub(crate) struct LibraryFileActionsChanged;
 
-/// Library-wide invalidation, emitted only when file availability changes.
-pub(crate) struct LibraryDownloadChanged;
-
-pub(super) struct BookCover;
-impl EventEmitter<()> for BookCover {}
-
-pub(crate) struct CoverSubscription {
-    _subscription: Subscription,
-    _source: Entity<BookCover>,
-}
-
-pub(super) struct BookDownload;
-
-impl EventEmitter<DownloadState> for BookDownload {}
-
-/// Keeps the per-book event source alive only while a view subscribes.
-pub(crate) struct DownloadSubscription {
-    _subscription: Subscription,
-    _source: Entity<BookDownload>,
-}
+pub(super) struct BookUpdates;
+impl EventEmitter<()> for BookUpdates {}
+impl EventEmitter<DownloadState> for BookUpdates {}
 
 pub(crate) struct LibraryUpdateBridge {
     library: LibraryClient,
     downloads: HashMap<BookId, DownloadState>,
-    book_file_activity: BookFileActivity,
-    download_events: HashMap<BookId, WeakEntity<BookDownload>>,
-    download_invalidation: Option<Task<()>>,
-    cover_events: HashMap<BookId, WeakEntity<BookCover>>,
-    scanning: Option<bool>,
+    pub(crate) browse_downloads: HashSet<BrowseLocation>,
+    book_events: HashMap<BookId, WeakEntity<BookUpdates>>,
     book_count: Option<usize>,
     _updates: Task<()>,
     _book_count_request: Option<Task<()>>,
-    import_task: Option<Task<()>>,
 }
 
 impl EventEmitter<LibraryContentsChanged> for LibraryUpdateBridge {}
 impl EventEmitter<LibraryFileActionsChanged> for LibraryUpdateBridge {}
 impl EventEmitter<LibraryAnnotationsChanged> for LibraryUpdateBridge {}
-impl EventEmitter<LibraryDownloadChanged> for LibraryUpdateBridge {}
-impl EventEmitter<library_model::TextSearchRemoval> for LibraryUpdateBridge {}
 
 impl LibraryUpdateBridge {
     pub(crate) fn create<C: AppContext>(library: LibraryClient, cx: &mut C) -> Entity<Self> {
@@ -73,17 +47,13 @@ impl LibraryUpdateBridge {
     fn new(library: LibraryClient, cx: &mut Context<Self>) -> Self {
         let update_library = library.clone();
         let task = cx.spawn(async move |bridge, cx| {
-            let (updates, scanning) = match update_library.updates().await {
+            let updates = match update_library.updates() {
                 Ok(state) => state,
                 Err(error) => {
                     log::error!("failed to subscribe to library updates: {error}");
                     return;
                 }
             };
-            cx.defer_update(bridge.clone(), move |bridge, cx| {
-                bridge.scanning = Some(scanning);
-                cx.notify();
-            });
             while let Ok(update) = updates.recv().await {
                 // Everything already queued describes the same instant, so it
                 // is answered together. "Contents changed" is idempotent — ten
@@ -95,62 +65,20 @@ impl LibraryUpdateBridge {
                 while let Ok(update) = updates.try_recv() {
                     batch.absorb(update);
                 }
-                // The session owns this subscription, so an alert still arrives
-                // after its initiating card or detail page has been closed.
-                for (_, failure) in &batch.download_failures {
-                    let message = crate::services::book_transfer_error_message(*failure);
-                    if let Err(error) = bridge.update_in(cx, |_, window, cx| crate::services::notify_error("book-download-error", message, window, cx)) {
-                        log::warn!("could not show download failure: {error}");
-                    }
-                }
-                if let Some(failure) = batch.thumbnail_failure {
-                    let message = match failure {
-                        Some(Failure::StorageFull) => text!(browse::cover_storage_full),
-                        Some(Failure::ReadOnlyStorage | Failure::PermissionDenied) => text!(browse::cover_storage_not_writable),
-                        Some(Failure::LibraryFolderUnavailable) => text!(browse::cover_storage_unavailable),
-                        _ => text!(browse::cover_generation_failed),
-                    };
-                    if let Err(error) = bridge.update_in(cx, |_, window, cx| crate::services::notify_error("thumbnail-error", message, window, cx)) {
-                        log::warn!("could not show thumbnail failure: {error}");
-                    }
-                }
                 cx.defer_update(bridge.clone(), move |bridge, cx| bridge.apply(batch, cx));
             }
         });
-        let mut bridge = Self {
-            library,
-            book_file_activity: BookFileActivity::Idle,
-            downloads: HashMap::new(),
-            download_events: HashMap::new(),
-            download_invalidation: None,
-            cover_events: HashMap::new(),
-            scanning: None,
-            book_count: None,
-            _updates: task,
-            _book_count_request: None,
-            import_task: None,
-        };
+        let mut bridge = Self { library, downloads: HashMap::new(), browse_downloads: HashSet::new(), book_events: HashMap::new(), book_count: None, _updates: task, _book_count_request: None };
         bridge.refresh_book_count(cx);
         bridge
     }
 
-    /// Retain the import task until its result is handled, without reserving
-    /// the library UI while the picker or background import is running.
-    pub(crate) fn set_import_task(&mut self, task: Option<Task<()>>, cx: &mut Context<Self>) {
-        self.import_task = task;
-        cx.emit(LibraryFileActionsChanged);
-    }
-
-    pub(crate) fn busy_reason(&self) -> Option<LibraryBusyReason> {
-        self.book_file_activity.busy_reason()
-    }
-
     pub(crate) fn scanning(&self) -> bool {
-        self.scanning == Some(true)
+        self.library.scanning()
     }
 
     pub(crate) fn loading(&self) -> bool {
-        self.scanning.is_none() || self.book_count.is_none()
+        self.book_count.is_none()
     }
 
     pub(crate) fn book_count(&self) -> Option<usize> {
@@ -161,62 +89,30 @@ impl LibraryUpdateBridge {
         self.downloads.get(&book_id).cloned()
     }
 
-    pub(super) fn download_source(&mut self, book_id: BookId, cx: &mut Context<Self>) -> Entity<BookDownload> {
-        self.download_events.get(&book_id).and_then(WeakEntity::upgrade).unwrap_or_else(|| {
-            let source = cx.new(|_| BookDownload);
-            self.download_events.insert(book_id, source.downgrade());
-            source
-        })
-    }
-
-    pub(super) fn cover_source(&mut self, book_id: BookId, cx: &mut Context<Self>) -> Entity<BookCover> {
-        self.cover_events.get(&book_id).and_then(WeakEntity::upgrade).unwrap_or_else(|| {
+    pub(super) fn book_source(&mut self, book_id: BookId, cx: &mut Context<Self>) -> Entity<BookUpdates> {
+        self.book_events.get(&book_id).and_then(WeakEntity::upgrade).unwrap_or_else(|| {
             let bridge = cx.weak_entity();
             let source = cx.new(|cx| {
-                cx.on_release(move |_: &mut BookCover, cx| {
-                    cx.defer(move |cx| {
-                        let _ = bridge.update(cx, |bridge, _| {
-                            if bridge.cover_events.get(&book_id).is_some_and(|source| source.upgrade().is_none()) {
-                                bridge.cover_events.remove(&book_id);
-                            }
-                        });
+                cx.on_release(move |_: &mut BookUpdates, cx| {
+                    let _ = bridge.update(cx, |bridge, _| {
+                        if bridge.book_events.get(&book_id).is_some_and(|source| source.upgrade().is_none()) {
+                            bridge.book_events.remove(&book_id);
+                        }
                     });
                 })
                 .detach();
-                BookCover
+                BookUpdates
             });
-            self.cover_events.insert(book_id, source.downgrade());
+            self.book_events.insert(book_id, source.downgrade());
             source
         })
-    }
-
-    pub(super) fn subscribe_cover<T: 'static>(source: Entity<BookCover>, cx: &mut Context<T>, mut callback: impl FnMut(&mut T, &mut Context<T>) + 'static) -> CoverSubscription {
-        let subscription = cx.subscribe(&source, move |view, _, &(), cx| callback(view, cx));
-        CoverSubscription { _subscription: subscription, _source: source }
-    }
-
-    pub(super) fn subscribe_download<T: 'static>(source: Entity<BookDownload>, cx: &mut Context<T>, mut callback: impl FnMut(&mut T, &DownloadState, &mut Context<T>) + 'static) -> DownloadSubscription {
-        let subscription = cx.subscribe(&source, move |view, _, state, cx| callback(view, state, cx));
-        DownloadSubscription { _subscription: subscription, _source: source }
     }
 
     /// Book rows bootstrap the display only once. From then on the update
     /// stream owns the state; a later browse response cannot roll progress or
     /// completion back to an older row snapshot.
-    pub(crate) fn track_download(&mut self, book_id: BookId, downloaded: bool, requested: bool) {
-        self.downloads.entry(book_id).or_insert_with(|| initial_download_state(downloaded, requested));
-    }
-
-    pub(crate) fn importing(&self) -> bool {
-        self.import_task.is_some() || self.book_file_activity.importing()
-    }
-
-    pub(crate) fn downloads_blocked(&self) -> bool {
-        self.book_file_activity.blocks_download_requests()
-    }
-
-    pub(crate) fn files_busy(&self) -> bool {
-        self.book_file_activity.blocks_file_changes()
+    pub(crate) fn track_download(&mut self, book_id: BookId, downloaded: bool) {
+        self.downloads.entry(book_id).or_insert_with(|| initial_download_state(downloaded));
     }
 
     pub(super) fn set_download_state(&mut self, book_id: BookId, state: DownloadState, cx: &mut Context<Self>) {
@@ -224,28 +120,9 @@ impl LibraryUpdateBridge {
             return;
         }
         self.downloads.insert(book_id, state.clone());
-        if let Some(source) = self.download_events.get(&book_id).and_then(WeakEntity::upgrade) {
-            source.update(cx, |_, cx| cx.emit(state.clone()));
-        } else {
-            self.download_events.remove(&book_id);
+        if let Some(source) = self.book_events.get(&book_id).and_then(WeakEntity::upgrade) {
+            source.update(cx, |_, cx| cx.emit(state));
         }
-        // Cards update immediately; listings batch availability changes so bulk
-        // downloads do not rebuild the grid once per completed file.
-        if matches!(state, DownloadState::Downloaded | DownloadState::NotDownloaded) && self.download_invalidation.is_none() {
-            let timer = cx.background_executor().timer(Duration::from_millis(200));
-            self.download_invalidation = Some(cx.spawn(async move |bridge, cx| {
-                timer.await;
-                let _ = bridge.update(cx, |bridge, cx| {
-                    bridge.download_invalidation = None;
-                    cx.emit(LibraryDownloadChanged);
-                });
-            }));
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_download_state_for_test(&mut self, book_id: BookId, state: DownloadState, cx: &mut Context<Self>) {
-        self.set_download_state(book_id, state, cx);
     }
 
     fn refresh_book_count(&mut self, cx: &mut Context<Self>) {
@@ -265,34 +142,51 @@ impl LibraryUpdateBridge {
     }
 
     fn apply(&mut self, batch: UpdateBatch, cx: &mut Context<Self>) {
-        let UpdateBatch { contents, covers, downloads, scanning, .. } = batch;
-        if let Some(activity) = batch.book_file_activity {
-            if self.book_file_activity != activity {
-                self.book_file_activity = activity;
-                cx.emit(LibraryFileActionsChanged);
+        let UpdateBatch { contents, file_actions, annotations, covers, downloads, download_failures, thumbnail_failure, scanning } = batch;
+        let has_failures = !download_failures.is_empty() || thumbnail_failure.is_some();
+        if has_failures {
+            let owner = cx.entity_id();
+            // Feedback and state share one UI update, owned by the session
+            // rather than the card that initiated the operation.
+            let shown = cx.with_window(owner, |window, cx| {
+                for (_, failure) in download_failures {
+                    notify_error("book-download-error", book_transfer_error_message(failure), window, cx);
+                }
+                if let Some(failure) = thumbnail_failure {
+                    let message = match failure {
+                        Some(Failure::StorageFull) => text!(browse::cover_storage_full),
+                        Some(Failure::ReadOnlyStorage | Failure::PermissionDenied) => text!(browse::cover_storage_not_writable),
+                        Some(Failure::LibraryFolderUnavailable) => text!(browse::cover_storage_unavailable),
+                        _ => text!(browse::cover_generation_failed),
+                    };
+                    notify_error("thumbnail-error", message, window, cx);
+                }
+            });
+            if shown.is_none() && has_failures {
+                log::warn!("could not show library update failure: no current window");
             }
         }
-        if let Some(scanning) = scanning {
-            self.scanning = Some(scanning);
-            if !scanning {
-                self.book_count = None;
-            }
+        if file_actions {
+            cx.emit(LibraryFileActionsChanged);
+        }
+        let scan_finished = scanning && !self.library.scanning();
+        if scan_finished {
+            self.book_count = None;
+        }
+        if scanning {
             cx.notify();
         }
-        if contents || scanning == Some(false) {
+        if contents || scan_finished {
             self.refresh_book_count(cx);
         }
         if contents {
             cx.emit(LibraryContentsChanged);
         }
-        if batch.annotations {
+        if annotations {
             cx.emit(LibraryAnnotationsChanged);
         }
-        for removal in batch.text_search_removals {
-            cx.emit(removal);
-        }
         for book_id in covers {
-            if let Some(source) = self.cover_events.get(&book_id).and_then(WeakEntity::upgrade) {
+            if let Some(source) = self.book_events.get(&book_id).and_then(WeakEntity::upgrade) {
                 source.update(cx, |_, cx| cx.emit(()));
             }
         }
@@ -307,24 +201,23 @@ impl LibraryUpdateBridge {
 #[derive(Default)]
 struct UpdateBatch {
     contents: bool,
-    book_file_activity: Option<BookFileActivity>,
+    file_actions: bool,
     annotations: bool,
-    text_search_removals: Vec<library_model::TextSearchRemoval>,
     covers: HashSet<BookId>,
     /// Kept per book: each status names a different book, or supersedes an
     /// earlier status for the same one.
     downloads: Vec<BookDownloadStatus>,
     download_failures: Vec<(BookId, Option<ui_components::Failure>)>,
     thumbnail_failure: Option<Option<Failure>>,
-    scanning: Option<bool>,
+    scanning: bool,
 }
 
 impl UpdateBatch {
     fn absorb(&mut self, update: LibraryUpdate) {
         match update {
             LibraryUpdate::Contents => self.contents = true,
+            LibraryUpdate::BookFileActivity(_) | LibraryUpdate::CatalogImportsChanged => self.file_actions = true,
             LibraryUpdate::Annotations => self.annotations = true,
-            LibraryUpdate::TextSearchRemoved(removal) => self.text_search_removals.push(removal),
             LibraryUpdate::Covers(book_ids) => self.covers.extend(book_ids),
             LibraryUpdate::ThumbnailFailed { failure, .. } => self.thumbnail_failure = Some(failure),
             LibraryUpdate::Download(status) => {
@@ -335,10 +228,9 @@ impl UpdateBatch {
                 self.download_failures.retain(|(hash, _)| *hash != book_id);
                 self.download_failures.push((book_id, failure));
             }
-            LibraryUpdate::Scanning(scanning) => self.scanning = Some(scanning),
-            LibraryUpdate::BookFileActivity(activity) => self.book_file_activity = Some(activity),
+            LibraryUpdate::Scanning(_) => self.scanning = true,
             // These have their own subscribers and do not change book views.
-            LibraryUpdate::CatalogImport { .. } | LibraryUpdate::SyncStatusChanged => {}
+            LibraryUpdate::SyncStatusChanged => {}
         }
     }
 }
@@ -346,10 +238,9 @@ impl UpdateBatch {
 #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "kobo")))]
 mod tests {
     use super::*;
-    use crate::navigation::LibrarySession;
-    use gpui::TestAppContext;
+    use crate::library::LibrarySession;
+    use gpui::{Subscription, TestAppContext};
     use library_model::DownloadProgress;
-    use std::cell::Cell;
 
     #[test]
     fn download_alerts_survive_progress_coalescing_and_keep_each_books_failure() {
@@ -364,35 +255,9 @@ mod tests {
         assert_eq!(batch.downloads, vec![BookDownloadStatus::new(first, DownloadState::NotDownloaded)]);
     }
 
-    #[gpui::test]
-    async fn download_progress_emits_precise_events_without_notifying_session_observers(cx: &mut TestAppContext) {
-        let _backend = crate::test_support::BACKEND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (_directory, _session, library, _app_client) = LibrarySession::test_context(cx).await;
-        let updates = library.updates();
-        cx.condition(&updates, |updates, _| !updates.loading()).await;
-        let notifications = Rc::new(Cell::new(0));
-        let observed = notifications.clone();
-        let _observation = cx.update(|cx| cx.observe(&updates, move |_, _| observed.set(observed.get() + 1)));
-        let events = Rc::new(Cell::new(0));
-        let received = events.clone();
-        let _subscription = cx.update(|cx| cx.subscribe(&updates, move |_, _: &LibraryDownloadChanged, _| received.set(received.get() + 1)));
-        let hash = BookId::from_bytes([9; 32]);
-        let states = [DownloadState::Queued, DownloadState::Downloading(DownloadProgress::new(0.5).unwrap()), DownloadState::Downloaded, DownloadState::Downloaded, DownloadState::NotDownloaded, DownloadState::NotDownloaded];
-        for state in states.iter().cloned() {
-            updates.update(cx, |updates, cx| updates.set_download_state(hash, state, cx));
-        }
-        assert_eq!(notifications.get(), 0);
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.run_until_parked();
-        assert_eq!(events.get(), 1, "availability changes share one library-wide invalidation per window");
-        updates.update(cx, |updates, cx| updates.apply(UpdateBatch { scanning: Some(true), ..Default::default() }, cx));
-        assert_eq!(notifications.get(), 1, "scan/loading changes must still reach the session");
-    }
-
     struct DownloadListener {
         states: Vec<DownloadState>,
-        subscription: Option<DownloadSubscription>,
+        subscription: Option<Subscription>,
     }
 
     #[gpui::test]
@@ -406,7 +271,7 @@ mod tests {
         let card = listen(hash);
         let detail = listen(hash);
         let unrelated = listen(other_hash);
-        let states = [DownloadState::Queued, DownloadState::Downloading(DownloadProgress::ZERO), DownloadState::Downloading(DownloadProgress::new(0.5).unwrap()), DownloadState::Downloaded];
+        let states = [DownloadState::Queued, DownloadState::Downloading(DownloadProgress::ZERO), DownloadState::Downloading(DownloadProgress::from_ratio(1, 2)), DownloadState::Downloaded];
         for state in states.iter().cloned() {
             updates.update(cx, |updates, cx| updates.set_download_state(hash, state.clone(), cx));
             updates.update(cx, |updates, cx| updates.set_download_state(hash, state, cx));
@@ -417,18 +282,18 @@ mod tests {
             assert!(unrelated.read(cx).states.is_empty(), "unrelated callbacks must never run");
         });
         updates.update(cx, |updates, _| {
-            updates.track_download(hash, false, true);
+            updates.track_download(hash, false);
             assert_eq!(updates.download_state(hash), Some(DownloadState::Downloaded), "stale rows must not replace stream state");
         });
         card.update(cx, |listener, _| {
             listener.subscription.take();
         });
-        cx.update(|cx| assert!(updates.read(cx).download_events[&hash].upgrade().is_some(), "the detail still owns the subscription"));
+        cx.update(|cx| assert!(updates.read(cx).book_events[&hash].upgrade().is_some(), "the detail still owns the subscription"));
         detail.update(cx, |listener, _| {
             listener.subscription.take();
         });
-        cx.update(|cx| assert!(updates.read(cx).download_events[&hash].upgrade().is_none(), "the bridge must not keep abandoned event sources alive"));
+        cx.update(|cx| assert!(updates.read(cx).book_events.get(&hash).is_none_or(|source| source.upgrade().is_none()), "the bridge must not keep abandoned event sources alive"));
         updates.update(cx, |updates, cx| updates.set_download_state(hash, DownloadState::NotDownloaded, cx));
-        cx.update(|cx| assert!(!updates.read(cx).download_events.contains_key(&hash)));
+        cx.update(|cx| assert!(!updates.read(cx).book_events.contains_key(&hash)));
     }
 }

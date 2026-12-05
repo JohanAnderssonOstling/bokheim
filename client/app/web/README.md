@@ -22,15 +22,15 @@ The global fetch bridge remains because reqwest calls the browser fetch API.
 
 Browser transport mechanisms live in `client/platforms/web/src/transport`:
 
-- `port`, `endpoint`, `pending`: owned callbacks, worker creation, correlation,
-  disconnect draining, and endpoint cleanup.
-- `tab`, `lifetime`: page-owned workers, Web Locks, and page lifecycle handling.
-- `relay`, `cpu_client`, `bridge`: byte/port forwarding and cancellable worker requests.
-- `network_client`, `network_server`: Fetch routing, streamed responses,
-  backpressure, cancellation, and transport shutdown.
+- `cpu`, `endpoint`, `protocol`: bounded CPU requests, worker callbacks, and typed
+  wire envelopes.
+- `range`: shared-memory byte-range sources and their lifetimes.
+- `scope`: worker-global callback installation.
+- `import_io`, `resources`, `socket`, `upload`: file capabilities, media URLs,
+  WebSockets, and cancellable uploads.
 
-The platform also owns `host` (tab election, generation-scoped worker ownership),
-`cpu` (bounded opaque CPU requests), and `transfer` (shared transfer ports).
+The platform's `host` module owns tab exclusivity, worker creation, and storage
+initialization.
 Application worker entry points, coordinator wiring, worker roles, and bundle URLs
 live in `apps/web-backend-worker`; the deployment configuration that names them
 lives in `apps/web-gpui/src/backend_connection.rs`.

@@ -20,7 +20,7 @@ pub struct EditionIndexReport {
 /// the immutable base remain untouched. A limit supports measuring a real batch.
 pub fn extend_edition_index(snapshot: &Path, previous: &Path, output: &Path, limit: Option<usize>) -> Result<EditionIndexReport, MetadataError> {
     if output.exists() || limit == Some(0) {
-        return Err(MetadataError("index output must be new and any limit must be positive".into()));
+        return Err(MetadataError::from("index output must be new and any limit must be positive"));
     }
     let started = Instant::now();
     let inputs = incremental::InputIdentity::read(snapshot, None)?;
@@ -31,7 +31,7 @@ pub fn extend_edition_index(snapshot: &Path, previous: &Path, output: &Path, lim
     answer_snapshot::require_separate(&old, snapshot, "index source")?;
     let (version, date): (i64, String) = old.query_row("SELECT schema_version,dump_date FROM snapshot WHERE singleton=1", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(error)?;
     if version != schema::ANSWER_VERSION || date != resolver.state.snapshot.dump_date {
-        return Err(MetadataError("edition indexing requires the same answer schema and imported dump date".into()));
+        return Err(MetadataError::from("edition indexing requires the same answer schema and imported dump date"));
     }
     if old.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='answer_build')", [], |r| r.get::<_, bool>(0)).map_err(error)? {
         let prior: Option<String> = old.query_row("SELECT inputs FROM answer_build WHERE singleton=1", [], |r| r.get(0)).optional().map_err(error)?;
@@ -44,7 +44,7 @@ pub fn extend_edition_index(snapshot: &Path, previous: &Path, output: &Path, lim
     let result = (|| {
         let out = answer_snapshot::create_update(previous, &temporary)?;
         out.execute_batch("BEGIN IMMEDIATE;").map_err(error)?;
-        let mut uri = Url::from_file_path(snapshot.canonicalize().map_err(error)?).map_err(|_| MetadataError("invalid index source path".into()))?;
+        let mut uri = Url::from_file_path(snapshot.canonicalize().map_err(error)?).map_err(|_| MetadataError::from("invalid index source path"))?;
         uri.set_query(Some("mode=ro"));
         out.execute("ATTACH DATABASE ?1 AS index_source", [uri.as_str()]).map_err(error)?;
         tracing::info!("selecting classified editions without ISBNs");
@@ -93,7 +93,7 @@ pub fn extend_edition_index(snapshot: &Path, previous: &Path, output: &Path, lim
         out.execute_batch("COMMIT; PRAGMA main.optimize;").map_err(error)?;
         let integrity: String = out.query_row("PRAGMA main.quick_check", [], |r| r.get(0)).map_err(error)?;
         if integrity != "ok" {
-            return Err(MetadataError(format!("index integrity check failed: {integrity}")));
+            return Err(MetadataError::from(format!("index integrity check failed: {integrity}")));
         }
         drop(out);
         // Refuse publication if the retained base changed during indexing.

@@ -7,11 +7,10 @@ use content_address::BookId;
 use std::io::{Error, ErrorKind};
 use sync_common::{LibraryRevision, StateKey, SyncCursor, SyncGeneration};
 pub(crate) mod apply;
-pub use apply::pull::SyncPullChanges;
 pub(crate) mod outbox;
 pub use outbox::OutboxScan;
 mod issues;
-pub(crate) mod reading_positions;
+pub use issues::{SyncIssueDetail, SyncIssueSummary};
 pub(crate) mod state;
 
 pub(crate) use crate::DatabaseError;
@@ -41,9 +40,9 @@ pub(crate) fn toc_entry_count(entries: &[library_model::BookTocEntry]) -> usize 
 /// Reads the generation and both revisions from the same SQLite statement.
 pub(crate) fn read_pull_cursor(conn: &rusqlite::Connection) -> Result<SyncCursor, DatabaseError> {
     let raw = query_last(|read| conn.sync_pull_cursor(read), |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?)))?;
-    let (generation, lifecycle, field) = raw.ok_or_else(|| DatabaseError::message("sync metadata row is missing"))?;
-    let revision = |value: Option<i64>| value.map(|value| LibraryRevision::new(nonnegative_u64(value, 0, "stored revision")?).map_err(DatabaseError::operation)).transpose();
-    Ok(SyncCursor { generation: generation.map(|value| SyncGeneration::parse_str(&value).map_err(DatabaseError::operation)).transpose()?, lifecycle_revision: revision(lifecycle)?, field_revision: revision(field)? })
+    let (generation, lifecycle, field) = raw.ok_or_else(|| DatabaseError::from("sync metadata row is missing"))?;
+    let revision = |value: Option<i64>| value.map(|value| LibraryRevision::new(nonnegative_u64(value, 0, "stored revision")?).map_err(DatabaseError::from)).transpose();
+    Ok(SyncCursor { generation: generation.map(|value| SyncGeneration::parse_str(&value).map_err(DatabaseError::from)).transpose()?, lifecycle_revision: revision(lifecycle)?, field_revision: revision(field)? })
 }
 
 /// One statement, run within the same transaction as the applied page.
@@ -51,7 +50,7 @@ pub(crate) fn write_pull_cursor(tx: &rusqlite::Connection, cursor: &SyncCursor) 
     let generation = cursor.generation.map(|generation| generation.to_string());
     let lifecycle = cursor.lifecycle_revision.map(|revision| storage_i64(revision.get(), "lifecycle revision")).transpose()?;
     let field = cursor.field_revision.map(|revision| storage_i64(revision.get(), "field revision")).transpose()?;
-    tx.sync_write_pull_cursor(generation.as_deref(), lifecycle, field).map_err(DatabaseError::operation)?;
+    tx.sync_write_pull_cursor(generation.as_deref(), lifecycle, field)?;
     Ok(())
 }
 
@@ -70,6 +69,6 @@ pub(crate) fn normalized_description(description: &str) -> String {
 }
 
 pub(crate) fn unix_millis() -> Result<i64, DatabaseError> {
-    let millis = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(DatabaseError::operation)?.as_millis();
-    i64::try_from(millis).map_err(DatabaseError::operation)
+    let millis = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH)?.as_millis();
+    i64::try_from(millis).map_err(DatabaseError::from)
 }

@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use audiobook_archive::Track;
+use audiobook_archive::SourceFile;
 
 enum Contents {
     Bytes(Vec<u8>),
@@ -189,7 +189,7 @@ impl Seek for FolderArchive {
 }
 
 /// Build the ordinary archive layout and CRCs without copying payloads to disk.
-pub fn folder_archive_reader<R: Read>(folder: &Path, tracks: &[Track], mut open: impl FnMut(&Path) -> io::Result<R>) -> io::Result<FolderArchive> {
+pub fn folder_archive_reader<R: Read>(folder: &Path, tracks: &[SourceFile], mut open: impl FnMut(&Path) -> io::Result<R>) -> io::Result<FolderArchive> {
     let layout = Rc::new(RefCell::new(Layout::default()));
     let writer = super::write_folder_archive_with_reader(folder, Writer(layout.clone()), tracks, |path| {
         let reader = open(path)?;

@@ -1,81 +1,10 @@
-use crate::build::batch::{load_work_codes_cached, WorkEvidenceCache};
+use crate::build::batch::{lookup_many_cached, WorkEvidenceCache};
 use crate::build::openlibrary::authority_edition_id;
-use crate::{
-    error, open_library_id, AuthorIdentifier, AuthorMetadata, AuthorSource, BTreeMap, BTreeSet, Classification, ClassificationScheme, ClassificationSource, Connection, IsbnClassificationResult, LookupStatus, MetadataError,
-    RichIsbnMetadataResult, WorkClassificationMatch, LCC_SCHEME,
-};
+use crate::{error, open_library_id, AuthorMetadata, AuthorityIdentifier, BTreeMap, BTreeSet, Classification, ClassificationScheme, Connection, EvidenceScope, MetadataError, RichIsbnMetadataResult};
 
-pub(crate) fn lookup_one(connection: &Connection, requested_isbn: String) -> Result<IsbnClassificationResult, MetadataError> {
-    let Some(isbn13) = crate::Isbn13::parse(&requested_isbn) else {
-        return Ok(IsbnClassificationResult { requested_isbn, canonical_isbn13: None, status: LookupStatus::InvalidIsbn, matches: Vec::new() });
-    };
-    let mut editions = connection
-        .prepare_cached("SELECT edition.edition_id,edition.work_id FROM edition_isbn JOIN edition ON edition.edition_id=edition_isbn.edition_id WHERE edition_isbn.isbn13=?1 ORDER BY edition.work_id,edition.edition_id")
-        .map_err(error)?;
-    let rows = editions.query_map([isbn13], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))).map_err(error)?;
-    let mut by_work = BTreeMap::<(Option<i64>, i64), Vec<i64>>::new();
-    for row in rows {
-        let (edition_id, work_id) = row.map_err(error)?;
-        by_work.entry((work_id, work_id.unwrap_or(edition_id))).or_default().push(edition_id);
-    }
-    let mut matches = Vec::with_capacity(by_work.len());
-    for ((work_id, _group_id), edition_ids) in by_work {
-        let mut classifications = BTreeMap::<(ClassificationScheme, String), ClassificationSource>::new();
-        for edition_id in &edition_ids {
-            collect_classifications(connection, "edition_classification", "edition_id", *edition_id, ClassificationSource::ExactEdition, &mut classifications)?;
-        }
-        if let Some(work_id) = work_id {
-            let exact_schemes = classifications.keys().map(|(scheme, _)| *scheme).collect::<BTreeSet<_>>();
-            if !exact_schemes.contains(&ClassificationScheme::LibraryOfCongress) {
-                let mut work_codes = load_work_codes_cached(connection, &BTreeSet::from([work_id]), &mut WorkEvidenceCache::default())?;
-                for classification in work_codes.remove(&work_id).unwrap_or_default() {
-                    classifications.insert(classification, ClassificationSource::Work);
-                }
-            }
-        }
-        let classifications = classifications.into_iter().map(|((scheme, notation), source)| Classification { evidence: Vec::new(), scheme, notation, source }).collect();
-        matches.push(WorkClassificationMatch {
-            open_library_work_id: work_id.map(|work_id| format!("OL{work_id}W")),
-            exact_edition_ids: edition_ids.into_iter().map(crate::build::openlibrary::authority_edition_key).collect(),
-            classifications,
-        });
-    }
-    {
-        let mut direct = BTreeMap::<(ClassificationScheme, String), ClassificationSource>::new();
-        let mut statement = connection.prepare_cached("SELECT scheme,notation FROM isbn_classification WHERE isbn13=?1 ORDER BY scheme,notation").map_err(error)?;
-        let rows = statement.query_map([isbn13], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).map_err(error)?;
-        for row in rows {
-            let (scheme, notation) = row.map_err(error)?;
-            let scheme = match scheme {
-                1 => ClassificationScheme::DeweyDecimal,
-                LCC_SCHEME => ClassificationScheme::LibraryOfCongress,
-                _ => continue,
-            };
-            direct.insert((scheme, notation), ClassificationSource::ExactEdition);
-        }
-        if !direct.is_empty() {
-            if matches.is_empty() {
-                let classifications = direct.into_iter().map(|((scheme, notation), source)| Classification { evidence: Vec::new(), scheme, notation, source }).collect();
-                matches.push(WorkClassificationMatch { open_library_work_id: None, exact_edition_ids: Vec::new(), classifications });
-            } else {
-                for matched in &mut matches {
-                    let mut merged = matched.classifications.iter().map(|c| ((c.scheme, c.notation.clone()), c.source)).collect::<BTreeMap<_, _>>();
-                    for (classification, source) in &direct {
-                        merged.entry(classification.clone()).or_insert(*source);
-                    }
-                    matched.classifications =
-                        metadata_contract::filter_classification_outliers(merged.into_iter().map(|((scheme, notation), source)| Classification { evidence: Vec::new(), scheme, notation, source }), classification_similarity_keys);
-                }
-            }
-        }
-    }
-    crate::build::loc_dump::merge_lcc(&mut matches, crate::build::loc_dump::lookup_lcc(connection, isbn13)?);
-    let status = match matches.len() {
-        0 => LookupStatus::NoMatch,
-        1 => LookupStatus::Matched,
-        _ => LookupStatus::Ambiguous,
-    };
-    Ok(IsbnClassificationResult { requested_isbn, canonical_isbn13: Some(isbn13.to_string()), status, matches })
+pub(crate) fn lookup_one(connection: &Connection, requested_isbn: String) -> Result<RichIsbnMetadataResult, MetadataError> {
+    // The batch preserves input cardinality, including invalid ISBNs and misses.
+    Ok(lookup_many_cached(connection, vec![requested_isbn], &mut WorkEvidenceCache::default())?.remove(0))
 }
 
 pub(crate) fn attach_rich_fields(connection: &Connection, metadata: &mut [RichIsbnMetadataResult], descriptions: &BTreeMap<i64, String>, bisac: &BTreeMap<i64, Vec<Classification>>) -> Result<(), MetadataError> {
@@ -129,7 +58,7 @@ pub(crate) fn load_work_bisac_classifications(connection: &Connection, ids: &BTr
         let rows = statement.query_map(rusqlite::params_from_iter(chunk.iter()), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).map_err(error)?;
         for row in rows {
             let (work_id, notation) = row.map_err(error)?;
-            classifications.entry(work_id).or_default().push(Classification { evidence: Vec::new(), scheme: ClassificationScheme::Bisac, notation, source: ClassificationSource::Work });
+            classifications.entry(work_id).or_default().push(Classification { evidence: Vec::new(), scheme: ClassificationScheme::Bisac, notation, source: EvidenceScope::Work });
         }
     }
     Ok(classifications)
@@ -149,12 +78,12 @@ pub(crate) fn attach_authors(connection: &Connection, results: &mut [RichIsbnMet
     let identifiers = load_author_identifiers(connection, &author_ids)?;
 
     for matched in results.iter_mut().flat_map(|result| &mut result.matches) {
-        let mut authors = BTreeMap::<i64, (AuthorSource, u32)>::new();
+        let mut authors = BTreeMap::<i64, (EvidenceScope, u32)>::new();
         for edition_id in matched.exact_edition_ids.iter().filter_map(|value| authority_edition_id(value)) {
-            merge_author_relations(&mut authors, edition_authors.get(&edition_id), AuthorSource::ExactEdition);
+            merge_author_relations(&mut authors, edition_authors.get(&edition_id), EvidenceScope::ExactEdition);
         }
         if let Some(work_id) = matched.open_library_work_id.as_deref().and_then(|value| open_library_id(value, 'W')) {
-            merge_author_relations(&mut authors, work_authors.get(&work_id), AuthorSource::Work);
+            merge_author_relations(&mut authors, work_authors.get(&work_id), EvidenceScope::Work);
         }
         matched.authors = authors
             .into_iter()
@@ -185,7 +114,7 @@ pub(crate) fn load_author_relations(connection: &Connection, table: &str, id_col
     Ok(relations)
 }
 
-pub(crate) fn merge_author_relations(authors: &mut BTreeMap<i64, (AuthorSource, u32)>, relations: Option<&Vec<(i64, u32)>>, source: AuthorSource) {
+pub(crate) fn merge_author_relations(authors: &mut BTreeMap<i64, (EvidenceScope, u32)>, relations: Option<&Vec<(i64, u32)>>, source: EvidenceScope) {
     for &(author_id, position) in relations.into_iter().flatten() {
         authors
             .entry(author_id)
@@ -212,33 +141,18 @@ pub(crate) fn load_author_names(connection: &Connection, ids: &BTreeSet<i64>) ->
     Ok(names)
 }
 
-pub(crate) fn load_author_identifiers(connection: &Connection, ids: &BTreeSet<i64>) -> Result<BTreeMap<i64, Vec<AuthorIdentifier>>, MetadataError> {
-    let mut identifiers = BTreeMap::<i64, Vec<AuthorIdentifier>>::new();
+pub(crate) fn load_author_identifiers(connection: &Connection, ids: &BTreeSet<i64>) -> Result<BTreeMap<i64, Vec<AuthorityIdentifier>>, MetadataError> {
+    let mut identifiers = BTreeMap::<i64, Vec<AuthorityIdentifier>>::new();
     for chunk in ids.iter().copied().collect::<Vec<_>>().chunks(500) {
         let sql = format!("SELECT author_id,authority,external_id FROM author_identifier WHERE author_id IN ({}) ORDER BY author_id,authority,external_id", sql_placeholders(chunk.len()));
         let mut statement = connection.prepare(&sql).map_err(error)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(chunk.iter()), |row| Ok((row.get::<_, i64>(0)?, AuthorIdentifier { authority: row.get(1)?, value: row.get(2)? }))).map_err(error)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(chunk.iter()), |row| Ok((row.get::<_, i64>(0)?, AuthorityIdentifier { authority: row.get(1)?, value: row.get(2)? }))).map_err(error)?;
         for row in rows {
             let (author_id, identifier) = row.map_err(error)?;
             identifiers.entry(author_id).or_default().push(identifier);
         }
     }
     Ok(identifiers)
-}
-
-fn collect_classifications(connection: &Connection, table: &str, id_column: &str, id: i64, source: ClassificationSource, classifications: &mut BTreeMap<(ClassificationScheme, String), ClassificationSource>) -> Result<(), MetadataError> {
-    let sql = format!("SELECT scheme,notation FROM {table} WHERE {id_column}=?1 ORDER BY scheme,notation");
-    let mut statement = connection.prepare_cached(&sql).map_err(error)?;
-    let rows = statement.query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).map_err(error)?;
-    for row in rows {
-        let (scheme, notation) = row.map_err(error)?;
-        let scheme = match scheme {
-            LCC_SCHEME => ClassificationScheme::LibraryOfCongress,
-            _ => continue,
-        };
-        classifications.entry((scheme, notation)).and_modify(|existing| *existing = (*existing).min(source)).or_insert(source);
-    }
-    Ok(())
 }
 
 pub(crate) fn classification_similarity_keys(scheme: ClassificationScheme, notation: &str) -> Vec<String> {

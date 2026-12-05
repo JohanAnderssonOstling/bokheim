@@ -1,29 +1,58 @@
-use std::error::Error;
-use std::fmt;
+use serde::{Deserialize, Serialize};
+use std::{fmt, io};
 
-/// Storage envelope for EPUB publication addresses, separate from the CFI itself.
-pub const PUBLICATION_CFI_PREFIX: &str = "epub-location-v2:";
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum EpubCfiScope {
+    Document,
+    Publication,
+}
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct EpubCfi(String);
+/// One CFI representation. Its scope is independent of its textual address;
+/// reading positions admit bounded shape, while anchors require balanced syntax.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct EpubCfi {
+    value: String,
+    scope: EpubCfiScope,
+}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidEpubCfi;
+fn invalid_epub_cfi() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "reading position must be a bounded, well-formed EPUB CFI")
+}
 
 impl EpubCfi {
-    pub fn parse(value: &str) -> Result<Self, InvalidEpubCfi> {
-        if !valid_cfi(value) {
-            return Err(InvalidEpubCfi);
-        }
-        Ok(Self(value.to_owned()))
+    /// Retain the supplied address for validation at the receiving boundary.
+    pub fn new(value: impl Into<String>, scope: EpubCfiScope) -> Self {
+        Self { value: value.into(), scope }
+    }
+
+    pub fn parse(value: &str) -> io::Result<Self> {
+        Self::parse_with_scope(value, EpubCfiScope::Document)
+    }
+
+    pub fn parse_with_scope(value: &str, scope: EpubCfiScope) -> io::Result<Self> {
+        let cfi = Self::new(value, scope);
+        cfi.validate_anchor()?;
+        Ok(cfi)
+    }
+
+    pub fn validate_reading(&self) -> io::Result<()> {
+        if valid_epub_cfi_shape(&self.value) { Ok(()) } else { Err(invalid_epub_cfi()) }
+    }
+
+    pub fn validate_anchor(&self) -> io::Result<()> {
+        if valid_cfi(&self.value) { Ok(()) } else { Err(invalid_epub_cfi()) }
+    }
+
+    pub fn scope(&self) -> EpubCfiScope {
+        self.scope
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.value
     }
 
     pub fn into_string(self) -> String {
-        self.0
+        self.value
     }
 }
 
@@ -59,218 +88,10 @@ fn valid_epub_cfi_shape(value: &str) -> bool {
     value.strip_prefix("epubcfi(").and_then(|value| value.strip_suffix(')')).is_some_and(|inner| !inner.is_empty())
 }
 
-/// A canonical reading location shared by all reader formats.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ReadingPosition {
-    Epub(ReadingEpubCfi),
-    Pdf(u32),
-    PdfAtPoint { page: u32, full_page_position: f32 },
-    Audiobook(u64),
-    Cbz { page: u32, full_page_position: f32 },
-}
-
-/// Protocol-level EPUB position. Unlike an annotation anchor, synchronized
-/// reading progress validates only bounded CFI shape and leaves full grammar
-/// interpretation to the reader implementation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ReadingEpubCfi(String);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidReadingPosition;
-
-impl ReadingPosition {
-    pub fn parse(value: &str) -> Result<Self, InvalidReadingPosition> {
-        if valid_epub_cfi(value.strip_prefix(PUBLICATION_CFI_PREFIX).unwrap_or(value)) {
-            return Ok(Self::Epub(ReadingEpubCfi(value.to_owned())));
-        }
-        if let Some((page, full_page_position)) = parse_pdf_page_position(value) {
-            if let Some(full_page_position) = full_page_position {
-                return Ok(Self::PdfAtPoint { page, full_page_position });
-            }
-            return Ok(Self::Pdf(page));
-        }
-        if let Some(millis) = audiobook_position_millis(value) {
-            return Ok(Self::Audiobook(millis));
-        }
-        if let Some(value) = value.strip_prefix("cbzpage(").and_then(|value| value.strip_suffix(')')) {
-            let (page, offset) = value.split_once(',').unwrap_or((value, "0"));
-            if page.is_empty() || (page.len() > 1 && page.starts_with('0')) {
-                return Err(InvalidReadingPosition);
-            }
-            let page = page.parse().map_err(|_| InvalidReadingPosition)?;
-            let full_page_position = offset.parse::<f32>().map_err(|_| InvalidReadingPosition)?;
-            if !full_page_position.is_finite() || !(0.0..=1.0).contains(&full_page_position) {
-                return Err(InvalidReadingPosition);
-            }
-            return Ok(Self::Cbz { page, full_page_position });
-        }
-        Err(InvalidReadingPosition)
-    }
-
-    pub fn epub_cfi(value: &str) -> Result<Self, InvalidReadingPosition> {
-        if valid_epub_cfi(value) { Ok(Self::Epub(ReadingEpubCfi(value.to_owned()))) } else { Err(InvalidReadingPosition) }
-    }
-
-    pub const fn pdf_page(page_index: u32) -> Self {
-        Self::Pdf(page_index)
-    }
-
-    pub const fn pdf_page_at_point(page_index: u32, full_page_position: f32) -> Self {
-        Self::PdfAtPoint { page: page_index, full_page_position }
-    }
-
-    /// The beginning of a book in `format`: where a book never opened is
-    /// placed when it is marked read. MOBI and FB2 open in the EPUB reader and keep its CFIs, whose
-    /// spine is the package's third child, so `/6/2` is its first item.
-    pub fn start(format: crate::BookFormat) -> Self {
-        match format.kind() {
-            crate::BookKind::Text => Self::Epub(ReadingEpubCfi("epubcfi(/6/2)".to_owned())),
-            crate::BookKind::Pdf => Self::Pdf(0),
-            crate::BookKind::Audio => Self::Audiobook(0),
-            crate::BookKind::Comic => Self::Cbz { page: 0, full_page_position: 0.0 },
-        }
-    }
-
-    pub fn as_str(&self) -> String {
-        self.to_string()
-    }
-
-    pub fn epub_cfi_value(&self) -> Option<&str> {
-        match self {
-            Self::Epub(cfi) => Some(cfi.0.strip_prefix(PUBLICATION_CFI_PREFIX).unwrap_or(&cfi.0)),
-            _ => None,
-        }
-    }
-
-    pub fn pdf_page_index(&self) -> Option<u32> {
-        match self {
-            Self::Pdf(page) => Some(*page),
-            Self::PdfAtPoint { page, .. } => Some(*page),
-            _ => None,
-        }
-    }
-
-    pub fn pdf_page_position(&self) -> Option<f32> {
-        match self {
-            Self::PdfAtPoint { full_page_position, .. } => Some(*full_page_position),
-            _ => None,
-        }
-    }
-
-    pub fn audiobook_position_millis(&self) -> Option<u64> {
-        match self {
-            Self::Audiobook(millis) => Some(*millis),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for ReadingPosition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Epub(cfi) => f.write_str(&cfi.0),
-            Self::Pdf(page) => write!(f, "pdfpage({page})"),
-            Self::PdfAtPoint { page, full_page_position } => write!(f, "pdfpage({page},{full_page_position})"),
-            Self::Audiobook(millis) => write!(f, "audiopos({millis})"),
-            Self::Cbz { page, full_page_position } => write!(f, "cbzpage({page},{full_page_position})"),
-        }
-    }
-}
-
-impl Eq for ReadingPosition {}
-
-impl std::hash::Hash for ReadingPosition {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Epub(value) => {
-                0_u8.hash(state);
-                value.hash(state);
-            }
-            Self::Pdf(page) => {
-                1_u8.hash(state);
-                page.hash(state);
-            }
-            Self::PdfAtPoint { page, full_page_position } => {
-                2_u8.hash(state);
-                page.hash(state);
-                full_page_position.to_bits().hash(state);
-            }
-            Self::Audiobook(millis) => {
-                3_u8.hash(state);
-                millis.hash(state);
-            }
-            Self::Cbz { page, full_page_position } => {
-                4_u8.hash(state);
-                page.hash(state);
-                full_page_position.to_bits().hash(state);
-            }
-        }
-    }
-}
-
-impl fmt::Display for InvalidReadingPosition {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("invalid canonical reading position")
-    }
-}
-
-impl Error for InvalidReadingPosition {}
-
-impl serde::Serialize for ReadingPosition {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.as_str())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for ReadingPosition {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse(&value).map_err(serde::de::Error::custom)
-    }
-}
-
-pub fn valid_epub_cfi(value: &str) -> bool {
-    valid_epub_cfi_shape(value)
-}
-
-pub fn valid_reading_position(value: &str) -> bool {
-    ReadingPosition::parse(value).is_ok()
-}
-
-pub fn pdf_page_from_reading_position(value: &str) -> Option<u32> {
-    parse_pdf_page_position(value).map(|(page, _)| page)
-}
-
-pub fn pdf_page_position_from_reading_position(value: &str) -> Option<f32> {
-    parse_pdf_page_position(value).and_then(|(_, full_page_position)| full_page_position)
-}
-
-fn parse_pdf_page_position(value: &str) -> Option<(u32, Option<f32>)> {
-    let value = value.strip_prefix("pdfpage(")?.strip_suffix(')')?;
-    let (page, position) = value.split_once(',').map_or((value, None), |(page, position)| (page, Some(position)));
-    if page.is_empty() || (page.len() > 1 && page.starts_with('0')) {
-        return None;
-    }
-    let page = page.parse::<u32>().ok()?;
-    let position = match position {
-        Some(position) => Some(parse_full_page_position(position)?),
-        None => None,
-    };
-    Some((page, position))
-}
-
-fn parse_full_page_position(value: &str) -> Option<f32> {
-    let full_page_position = value.parse::<f32>().ok()?;
-    if !full_page_position.is_finite() {
-        return None;
-    }
-    Some(full_page_position.max(0.0))
-}
-
 /// How far through the book a position is, on the shared 0–100 progress
-/// scale that reading positions and annotations both store. A PDF counts the
+/// scale that reading positions and annotations both store. Each format counts the
 /// page being read as reached, so the last page is 100.
-pub fn pdf_page_progress(page_index: usize, page_count: usize) -> f32 {
+pub fn page_progress(page_index: usize, page_count: usize) -> f32 {
     if page_count == 0 { 0.0 } else { (page_index.saturating_add(1) as f32 / page_count as f32 * 100.0).clamp(0.0, 100.0) }
 }
 
@@ -280,50 +101,25 @@ pub fn layout_fraction_progress(fraction: f32) -> f32 {
     fraction.clamp(0.0, 1.0) * 100.0
 }
 
-pub fn pdf_page_reading_position(page_index: u32) -> String {
-    format!("pdfpage({page_index})")
-}
-pub fn pdf_page_position_reading_position(page_index: u32, full_page_position: f32) -> String {
-    format!("pdfpage({page_index},{full_page_position})")
-}
-
-pub fn audiobook_position_millis(value: &str) -> Option<u64> {
-    let millis = value.strip_prefix("audiopos(")?.strip_suffix(')')?;
-    if millis.is_empty() || (millis.len() > 1 && millis.starts_with('0')) {
-        return None;
-    }
-    millis.parse().ok()
-}
-
-pub fn audiobook_reading_position(millis: u64) -> String {
-    format!("audiopos({millis})")
-}
-
 impl fmt::Display for EpubCfi {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
+        self.value.fmt(formatter)
     }
 }
-
-impl fmt::Display for InvalidEpubCfi {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("reading position must be a bounded, well-formed EPUB CFI")
-    }
-}
-
-impl Error for InvalidEpubCfi {}
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct ReadProgress(f32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidReadProgress;
+fn invalid_read_progress() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "reading progress must be finite and between 0 and 100")
+}
 
 impl ReadProgress {
     pub const ZERO: Self = Self(0.0);
+    pub const COMPLETE: Self = Self(100.0);
 
-    pub fn new(value: f32) -> Result<Self, InvalidReadProgress> {
-        if value.is_finite() && (0.0..=100.0).contains(&value) { Ok(Self(value)) } else { Err(InvalidReadProgress) }
+    pub fn new(value: f32) -> io::Result<Self> {
+        if value.is_finite() && (0.0..=100.0).contains(&value) { Ok(Self(value)) } else { Err(invalid_read_progress()) }
     }
 
     pub fn value(self) -> f32 {
@@ -344,41 +140,9 @@ impl<'de> serde::Deserialize<'de> for ReadProgress {
     }
 }
 
-impl fmt::Display for InvalidReadProgress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("reading progress must be finite and between 0 and 100")
-    }
-}
-
-impl Error for InvalidReadProgress {}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn publication_cfi_storage_version_is_separate_from_the_address() {
-        use super::{PUBLICATION_CFI_PREFIX, ReadingPosition};
-        let cfi = "epubcfi(/8[spine]/6[chapter]!/4/2/1:3)";
-        let stored = format!("{PUBLICATION_CFI_PREFIX}{cfi}");
-        let value = ReadingPosition::parse(&stored).unwrap();
-        assert_eq!(value.epub_cfi_value(), Some(cfi));
-        assert_eq!(value.as_str(), stored);
-        let bytes = wire::encode(&value).unwrap();
-        let decoded: ReadingPosition = wire::decode(&bytes, wire::MAX_DECODED_REQUEST_BYTES).unwrap();
-        assert_eq!(decoded, value);
-        assert_ne!(ReadingPosition::parse(cfi).unwrap(), value);
-        assert!(ReadingPosition::parse(&format!("{PUBLICATION_CFI_PREFIX}bad")).is_err());
-    }
     use super::*;
-
-    #[test]
-    fn comic_positions_round_trip_and_reject_invalid_offsets() {
-        let position = ReadingPosition::Cbz { page: 12, full_page_position: 0.375 };
-        assert_eq!(ReadingPosition::parse(&position.as_str()).unwrap(), position);
-        assert_eq!(ReadingPosition::parse("cbzpage(0)").unwrap().as_str(), "cbzpage(0,0)");
-        for value in ["cbzpage(-1)", "cbzpage(01)", "cbzpage(1,NaN)", "cbzpage(1,inf)", "cbzpage(1,-0.1)", "cbzpage(1,1.1)", "cbzpage(1,0,0)"] {
-            assert!(ReadingPosition::parse(value).is_err(), "{value}");
-        }
-    }
 
     #[test]
     fn epub_cfi_rejects_legacy_numbers_and_malformed_delimiters() {

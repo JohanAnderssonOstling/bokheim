@@ -8,5 +8,4 @@ publish = false
 book-model = { path = "../book-model" }
 content-address = { path = "../content-address" }
 metadata-contract = { path = "../metadata-contract" }
-pdf-view-common = { path = "../pdf-view-common" }
 serde = { version = "1", features = ["derive"] }

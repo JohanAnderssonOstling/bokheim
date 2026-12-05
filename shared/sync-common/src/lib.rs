@@ -5,21 +5,19 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::fmt;
 use std::num::NonZeroU64;
+use std::{fmt, io};
 
 pub mod api;
-pub mod storage;
-pub use protobuf_wire as transport;
+pub use protobuf_wire::typed as transport;
 pub use protobuf_wire::typed as http;
 mod http_contracts;
-mod http_notifications;
 pub use wire;
 mod protocol;
-mod transport_fields;
-pub use protocol::{MutationIssue, PullBatchError, PushBatcher, PushResponseError, ValidatedPushResponse, validate_pull_batch, validate_push_response};
+pub use protocol::{validate_pull_batch, validate_push_response, MutationIssue, PushBatcher, ValidatedPushResponse};
 
 pub use content_address::BookId;
+pub use thumbnail_contract::MAX_THUMBNAIL_BYTES;
 
 /// Deterministic content-address fixture shared by protocol client and server tests.
 
@@ -35,41 +33,24 @@ pub type ReplicaId = uuid::Uuid;
 pub type LibraryId = uuid::Uuid;
 /// The server database history to which a pull checkpoint belongs.
 pub type SyncGeneration = uuid::Uuid;
-/// A synchronized directory.
-pub type DirId = uuid::Uuid;
-/// A file name is user-visible text, not an identity.
-pub type FileName = String;
-
-/// The canonical root directory. No generated directory can collide with nil.
-pub const ROOT_DIR_ID: DirId = uuid::Uuid::nil();
-
 /// Stored-state format required by this release, independent of HTTP and SQL schema versions.
 /// The payload schema and conversion remain client-owned; the relay uses this only for readiness.
-pub const STATE_STORAGE_VERSION: u32 = 34;
+pub const STATE_STORAGE_VERSION: u32 = 42;
 
-/// Maximum encoded size of a synchronized JPEG cover.
-pub const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
-/// A small pull-page budget bounds transient memory on constrained devices.
-/// The delivery allowance also bounds the number of entries below 4096.
+/// Normal pull-page target; a larger value is delivered on its own.
+/// The delivery allowance bounds ordinary pages below 4096 entries.
 pub const MAX_PULL_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Fixed protobuf wrapper allowance; variable-length fields are counted too.
 pub const STATE_DELIVERY_OVERHEAD_BYTES: usize = 1_024;
 pub const MAX_PUSH_MUTATIONS: usize = 1_000;
-/// Ceiling for a complete encoded push/exchange request, including its cursor.
+/// Normal encoded request target; larger values travel individually within the HTTP request limit.
 pub const MAX_PUSH_BATCH_BYTES: usize = 4 * 1024 * 1024;
-/// Admission bound shared by the generic service and domain clients.
+/// Future skew beyond which the server uses its receipt time for conflict resolution.
 pub const MAX_LWW_FUTURE_SKEW_MS: u64 = 5 * 60 * 1_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SequenceError;
-
-impl fmt::Display for SequenceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("sequence numbers must be between one and the signed 64-bit database limit")
-    }
+fn invalid_sequence() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "sequence numbers must be between one and the signed 64-bit database limit")
 }
-
-impl std::error::Error for SequenceError {}
 
 macro_rules! sequence_type {
     ($name:ident) => {
@@ -78,11 +59,11 @@ macro_rules! sequence_type {
         pub struct $name(NonZeroU64);
 
         impl $name {
-            pub fn new(value: u64) -> Result<Self, SequenceError> {
+            pub fn new(value: u64) -> io::Result<Self> {
                 if value > i64::MAX as u64 {
-                    return Err(SequenceError);
+                    return Err(invalid_sequence());
                 }
-                NonZeroU64::new(value).map(Self).ok_or(SequenceError)
+                NonZeroU64::new(value).map(Self).ok_or_else(invalid_sequence)
             }
 
             pub const fn get(self) -> u64 {
@@ -155,27 +136,20 @@ impl From<ConflictRank> for u8 {
 }
 
 impl TryFrom<u8> for ConflictRank {
-    type Error = ConflictRankError;
+    type Error = io::Error;
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(Self::Update),
             1 => Ok(Self::Delete),
             2 => Ok(Self::Purge),
-            _ => Err(ConflictRankError),
+            _ => Err(invalid_conflict_rank()),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConflictRankError;
-
-impl fmt::Display for ConflictRankError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("conflict rank must be update, delete, or purge")
-    }
+fn invalid_conflict_rank() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "conflict rank must be update, delete, or purge")
 }
-
-impl std::error::Error for ConflictRankError {}
 
 /// Compares versions known to have been produced by the same replica.
 ///
@@ -190,14 +164,11 @@ pub fn compare_same_replica_versions(left: (UnixMillis, ConflictRank, ReplicaSeq
 /// and a field is delivered only at or below the lifecycle cursor, so a field
 /// never reaches a replica before its book. `field_revision` never exceeds
 /// `lifecycle_revision`.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncCursor {
     /// Absent only when starting from zero, including cursor recovery.
-    #[serde(default)]
     pub generation: Option<SyncGeneration>,
-    #[serde(default, deserialize_with = "deserialize_library_cursor")]
     pub lifecycle_revision: Option<LibraryRevision>,
-    #[serde(default, deserialize_with = "deserialize_library_cursor")]
     pub field_revision: Option<LibraryRevision>,
 }
 
@@ -222,8 +193,7 @@ pub struct Versioned<T> {
 /// An immutable submission snapshot. The publisher's sequence identifies it
 /// within the publisher's requests; state.version always belongs to the
 /// original author.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(bound = "T: StatePayload")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Publication<T> {
     pub publisher_seq: ReplicaSeq,
     pub state: Versioned<T>,
@@ -244,13 +214,10 @@ impl<T: StatePayload> Publication<T> {
 /// book the value belongs to, and the opaque serialized domain value. A purge
 /// removes every value of its book; a book lifecycle holds the book's bytes
 /// unless its version is a purge.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpaqueStateEntry {
     pub address: StateAddress,
     pub book: Option<BookId>,
-    // Keep opaque payloads as byte buffers in the codec's intermediate trees.
-    // Protobuf bytes and the persisted bincode layout stay identical.
-    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
 }
 
@@ -262,53 +229,18 @@ impl OpaqueStateEntry {
 
 /// Client-owned serialization and envelope validation. This trait does not
 /// introduce a second domain model or require the service to link that model.
-pub trait StatePayload: Serialize + serde::de::DeserializeOwned + Sized {
-    fn recognizes_kind(_: &str) -> bool {
-        true
-    }
-    fn validate_version(&self, _: &VersionKey) -> Result<(), transport::WireError> {
-        Ok(())
-    }
+pub trait StatePayload: Sized {
+    fn recognizes_kind(kind: &str) -> bool;
+    fn validate_version(&self, version: &VersionKey) -> Result<(), transport::WireError>;
     /// Produce the opaque payload directly, without a generic Serde value tree.
-    fn encode_entry(&self) -> Result<OpaqueStateEntry, transport::WireError>;
-    fn into_entry(self) -> Result<OpaqueStateEntry, transport::WireError> {
-        self.encode_entry()
-    }
+    fn into_entry(self) -> Result<OpaqueStateEntry, transport::WireError>;
     /// Interpret an already-decoded envelope without re-packing its payload.
     fn decode_entry(entry: &OpaqueStateEntry) -> Result<Self, transport::WireError>;
-    fn serialize_entry<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
-    fn deserialize_entry<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 }
 
-impl StatePayload for OpaqueStateEntry {
-    fn encode_entry(&self) -> Result<OpaqueStateEntry, transport::WireError> {
-        Ok(self.clone())
-    }
-    fn into_entry(self) -> Result<OpaqueStateEntry, transport::WireError> {
-        Ok(self)
-    }
-    fn decode_entry(entry: &OpaqueStateEntry) -> Result<Self, transport::WireError> {
-        Ok(entry.clone())
-    }
-    fn serialize_entry<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        transport_fields::opaque::serialize(self, serializer)
-    }
-    fn deserialize_entry<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        transport_fields::opaque::deserialize(deserializer)
-    }
-}
-
-/// Serialization of state payloads belongs at the wire boundary. Persisted
-/// values retain their canonical representation and historical binary layout.
+/// Decode client-owned protobuf payloads and validate their envelopes.
 pub mod state_encoding {
     use super::*;
-
-    pub fn serialize<T: StatePayload, S: serde::Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() { value.serialize_entry(serializer) } else { value.serialize(serializer) }
-    }
-    pub fn deserialize<'de, T: StatePayload, D: serde::Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
-        if deserializer.is_human_readable() { T::deserialize_entry(deserializer) } else { T::deserialize(deserializer) }
-    }
 
     /// Unknown kinds are retained by the relay and skipped by older domain clients.
     pub fn decode_known<T: StatePayload>(state: &Versioned<OpaqueStateEntry>) -> Result<Option<Versioned<T>>, transport::WireError> {
@@ -324,62 +256,19 @@ pub mod state_encoding {
     }
 }
 
-impl<T: StatePayload> Serialize for Versioned<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        self.value.validate_version(&self.version).map_err(serde::ser::Error::custom)?;
-        // The adapter serializes just the value field, without rebuilding a
-        // Versioned<OpaqueStateEntry> or copying version metadata.
-        struct Entry<'a, T>(&'a T);
-        impl<T: StatePayload> Serialize for Entry<'_, T> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                state_encoding::serialize(self.0, serializer)
-            }
-        }
-        let mut fields = serializer.serialize_struct("Versioned", 2)?;
-        fields.serialize_field("value", &Entry(&self.value))?;
-        fields.serialize_field("version", &transport_fields::VersionRef(&self.version))?;
-        fields.end()
-    }
-}
-impl<'de, T: StatePayload> Deserialize<'de> for Versioned<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(bound = "T: StatePayload")]
-        struct Fields<T> {
-            #[serde(deserialize_with = "state_encoding::deserialize")]
-            value: T,
-            #[serde(with = "transport_fields::version")]
-            version: VersionKey,
-        }
-        let fields = Fields::<T>::deserialize(deserializer)?;
-        fields.value.validate_version(&fields.version).map_err(serde::de::Error::custom)?;
-        Ok(Self { value: fields.value, version: fields.version })
-    }
-}
-
 pub type OpaquePublication = Publication<OpaqueStateEntry>;
 pub type StateDelivery = Delivery<OpaqueStateEntry>;
 
 /// Server delivery metadata is independent of the state's winning version.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(bound = "T: StatePayload")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Delivery<T> {
     pub state: Versioned<T>,
     pub revision: LibraryRevision,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PushMutationsRequest {
-    pub library_id: LibraryId,
-    pub replica_id: ReplicaId,
-    pub mutations: Vec<OpaquePublication>,
-}
-
 /// Every submitted publication not listed as rejected was accepted.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct PushMutationsResponse {
-    #[serde(default)]
     pub rejected: Vec<MutationRejection>,
 }
 
@@ -403,43 +292,32 @@ impl MutationRejectionReason {
 }
 
 /// Lifecycle mutations precede field mutations within a page.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct PullStateResponse {
     pub mutations: Vec<StateDelivery>,
     pub next_cursor: SyncCursor,
     pub has_more: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PullStateQuery {
-    pub library_id: LibraryId,
-    pub replica_id: ReplicaId,
-    #[serde(default)]
-    pub cursor: SyncCursor,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct SyncExchangeRequest {
     pub library_id: LibraryId,
     pub replica_id: ReplicaId,
-    #[serde(default)]
     pub mutations: Vec<OpaquePublication>,
-    #[serde(default)]
     pub cursor: SyncCursor,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct SyncExchangeResponse {
     pub push: PushMutationsResponse,
     pub pull: PullStateResponse,
 }
 
 /// The stable identity of one independently merged synchronization register.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StateAddress {
     pub kind: String,
     pub entity_key: StateKey,
-    #[serde(default)]
     pub entity_subkey: String,
 }
 
@@ -448,40 +326,7 @@ impl StateAddress {
     pub fn delivery_byte_budget(&self, payload_bytes: usize) -> usize {
         payload_bytes.saturating_add(self.kind.len()).saturating_add(self.entity_key.as_bytes().len()).saturating_add(self.entity_subkey.len()).saturating_add(STATE_DELIVERY_OVERHEAD_BYTES)
     }
-
-    /// Reserve address bytes and the wrapper allowance before admitting a value.
-    /// The allowance also covers a single publication and exchange request cursor.
-    pub fn payload_byte_limit(&self) -> usize {
-        MAX_PULL_BATCH_BYTES.min(MAX_PUSH_BATCH_BYTES).saturating_sub(self.delivery_byte_budget(0))
-    }
-}
-
-fn deserialize_library_cursor<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<LibraryRevision>, D::Error> {
-    match Option::<u64>::deserialize(deserializer)? {
-        None | Some(0) => Ok(None),
-        Some(value) => LibraryRevision::new(value).map(Some).map_err(serde::de::Error::custom),
-    }
 }
 
 mod state_key;
 pub use state_key::StateKey;
-impl<'de> Deserialize<'de> for StateAddress {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Address {
-            kind: String,
-            entity_key: StateKey,
-            #[serde(default)]
-            entity_subkey: String,
-        }
-        let Address { kind, mut entity_key, entity_subkey } = Address::deserialize(deserializer)?;
-        if state_key::book_kind(&kind) {
-            if let StateKey::Text(text) = entity_key {
-                entity_key = StateKey::Book(text.parse().map_err(serde::de::Error::custom)?);
-            }
-        } else if matches!(entity_key, StateKey::Book(_)) {
-            return Err(serde::de::Error::custom("text register requires a text key"));
-        }
-        Ok(Self { kind, entity_key, entity_subkey })
-    }
-}

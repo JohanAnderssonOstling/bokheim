@@ -1,10 +1,12 @@
 use super::*;
-use crate::navigation::LibrarySession;
+use crate::library::LibrarySession;
 use book_model::AnnotationAnchor;
+use book_model::AnnotationStyle;
+use gpui::{Render, div, px};
 use gpui::{TestAppContext, size};
 use gpui_component::Root;
+use library_model::ROOT_DIR_ID;
 use std::{cell::Cell, rc::Rc};
-use sync_common::ROOT_DIR_ID;
 
 struct Fixture;
 impl Render for Fixture {
@@ -20,35 +22,39 @@ async fn notebook_editor_confirms_saves_keeps_failed_drafts_and_gates_navigation
     let entry = original.management().create_library_with_asset_storage("Editor fixture".into(), false).await.unwrap();
     let opened = Rc::new(Cell::new(0));
     let recorded = opened.clone();
+    let _open_subscription = cx.update(|cx| cx.subscribe(&session, move |_, _: &crate::OpenBookRequested, _| recorded.set(recorded.get() + 1)));
     let library = cx.update(|cx| {
         let app = original.management().clone();
-        let backend = Rc::new(app.library(*entry.library_id()).unwrap());
-        let updates = crate::library::LibraryUpdateBridge::create(backend.as_ref().clone(), cx);
-        LibraryContext::new(app, backend, Rc::new(move |_, _, _, _, _| recorded.set(recorded.get() + 1)), updates, session.downgrade(), cx.new(|_| crate::NowPlaying::default()))
+        let backend = app.library(*entry.library_id()).unwrap();
+        let updates = crate::library::LibraryUpdateBridge::create(backend.clone(), cx);
+        LibraryContext::new(app, backend, updates, session.downgrade(), original.context_menu())
     });
     let backend = library.backend().clone();
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client/library-backend/crates/book-inspection/tests/fixtures/back-matter-evidence.epub");
     assert!(backend.import_paths(ROOT_DIR_ID, vec![fixture], false).await.unwrap().is_empty());
     let book = backend
-        .browse_section_books(
-            library_model::LibraryBrowseQuery {
-                location: library_model::BrowseLocation::Books,
-                search: String::new(),
-                file_types: Vec::new(),
-                chip_sort: Default::default(),
-                book_sort: Default::default(),
-                languages: Vec::new(),
-                hide_finished: false,
-            },
-            0,
-            1,
-        )
+        .browse(library_model::LibraryBrowseQuery {
+            location: library_model::BrowseLocation::Books,
+            search: String::new(),
+            file_types: Vec::new(),
+            chip_sort: Default::default(),
+            book_sort: Default::default(),
+            languages: Vec::new(),
+            hide_finished: false,
+        })
         .await
         .unwrap()
-        .books
+        .entries
+        .iter()
+        .filter_map(library_model::BrowseEntry::book)
+        .cloned()
+        .collect::<Vec<_>>()
         .remove(0);
     let id = book.library_file().unwrap();
     let annotation = Annotation {
+        kind: book_model::AnnotationKind::Passage,
+        source: book_model::AnnotationSource::User,
+        recurrence: None,
         id: "editor-save-fixture".into(),
         book_id: id,
         anchor: AnnotationAnchor::epub_publication_cfi("epubcfi(/6/2!/4/2/1:0)"),
@@ -71,7 +77,7 @@ async fn notebook_editor_confirms_saves_keeps_failed_drafts_and_gates_navigation
         Root::new(fixture, window, cx)
     });
     visual.simulate_resize(size(px(800.0), px(600.0)));
-    let editor = visual.update(|window, cx| show_editor(library.clone(), book.title.clone(), annotation, window, cx));
+    let editor = visual.update(|window, cx| show(library.clone(), book.title.clone(), annotation, window, cx));
     visual.run_until_parked();
     visual.update(|window, cx| {
         let _ = window.draw(cx);
@@ -82,18 +88,19 @@ async fn notebook_editor_confirms_saves_keeps_failed_drafts_and_gates_navigation
     visual.update(|window, cx| {
         editor.update(cx, |editor, cx| {
             editor.input.update(cx, |input, cx| input.set_value("First edit", window, cx));
-            editor.save_annotation_changes(Some(AnnotationStyle::Underline), None, cx);
+            editor.draft.style = AnnotationStyle::Underline;
+            editor.save(cx);
             editor.input.update(cx, |input, cx| input.set_value("Final edit saved on dismissal", window, cx));
         })
     });
     visual.simulate_keystrokes("escape");
-    visual.condition(&editor, |editor, _| matches!(editor.state, EditorState::Closed)).await;
+    visual.condition(&editor, |editor, _| matches!(editor.state, annotation_editor::EditorState::Closed)).await;
     visual.run_until_parked();
     visual.update(|window, cx| {
         let _ = window.draw(cx);
     });
     assert!(visual.debug_bounds("notebook-annotation-editor").is_none());
-    assert!(editor.read_with(visual, |editor, _| matches!(editor.state, EditorState::Closed)));
+    assert!(editor.read_with(visual, |editor, _| matches!(editor.state, annotation_editor::EditorState::Closed)));
     assert_eq!(editor.read_with(visual, |editor, _| editor.draft.note.clone()), "Final edit saved on dismissal");
     let saved = backend.annotations(id).await.unwrap().remove(0);
     assert_eq!(saved.note, "Final edit saved on dismissal");
@@ -106,7 +113,7 @@ async fn notebook_editor_confirms_saves_keeps_failed_drafts_and_gates_navigation
     let mut concurrent = saved.clone();
     concurrent.note = "Changed elsewhere".into();
     backend.upsert_annotation(concurrent).await.unwrap();
-    let latest = visual.update(|window, cx| show_editor(library.clone(), book.title.clone(), saved.clone(), window, cx));
+    let latest = visual.update(|window, cx| show(library.clone(), book.title.clone(), saved.clone(), window, cx));
     visual.update(|window, cx| {
         latest.update(cx, |editor, cx| {
             editor.input.update(cx, |input, cx| input.set_value("Latest notebook note", window, cx));
@@ -114,34 +121,35 @@ async fn notebook_editor_confirms_saves_keeps_failed_drafts_and_gates_navigation
         })
     });
     assert_eq!(opened.get(), 0, "navigation must wait for the save acknowledgement");
-    visual.condition(&latest, |editor, _| matches!(editor.state, EditorState::Closed)).await;
+    visual.condition(&latest, |editor, _| matches!(editor.state, annotation_editor::EditorState::Closed)).await;
     assert_eq!(opened.get(), 1);
     let saved = backend.annotations(id).await.unwrap().remove(0);
     assert_eq!(saved.note, "Latest notebook note");
 
     // Backend validation supplies a real failing write without relying on
     // conflicts. The failed draft and requested navigation must survive retry.
-    let failed = visual.update(|window, cx| show_editor(library.clone(), book.title.clone(), saved.clone(), window, cx));
+    let failed = visual.update(|window, cx| show(library.clone(), book.title.clone(), saved.clone(), window, cx));
     visual.update(|window, cx| {
         failed.update(cx, |editor, cx| {
-            editor.save_annotation_changes(None, Some(0x1000000), cx);
+            editor.draft.color = 0x1000000;
+            editor.save(cx);
             editor.input.update(cx, |input, cx| input.set_value("Keep this failed draft", window, cx));
             editor.finish(Completion::OpenReader, window, cx);
         })
     });
-    visual.condition(&failed, |editor, _| matches!(editor.state, EditorState::Failed { .. })).await;
+    visual.condition(&failed, |editor, _| matches!(editor.state, annotation_editor::EditorState::Failed { .. })).await;
     failed.read_with(visual, |editor, cx| {
         assert_eq!(editor.saved.note, saved.note);
         assert_eq!(editor.input.read(cx).value().as_str(), "Keep this failed draft");
     });
     visual.run_until_parked();
     visual.simulate_keystrokes("escape");
-    visual.condition(&failed, |editor, _| matches!(editor.state, EditorState::Failed { .. })).await;
+    visual.condition(&failed, |editor, _| matches!(editor.state, annotation_editor::EditorState::Failed { .. })).await;
     assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
     assert_eq!(opened.get(), 1, "a failed save must not open the reader");
 
     visual.update(|window, cx| failed.update(cx, |editor, cx| editor.finish(Completion::OpenReader, window, cx)));
-    visual.condition(&failed, |editor, _| matches!(editor.state, EditorState::Failed { .. })).await;
+    visual.condition(&failed, |editor, _| matches!(editor.state, annotation_editor::EditorState::Failed { .. })).await;
     visual.update(|window, cx| {
         failed.update(cx, |editor, cx| {
             editor.draft.color = saved.color;
@@ -149,23 +157,23 @@ async fn notebook_editor_confirms_saves_keeps_failed_drafts_and_gates_navigation
         })
     });
     assert_eq!(opened.get(), 1);
-    visual.condition(&failed, |editor, _| matches!(editor.state, EditorState::Closed)).await;
+    visual.condition(&failed, |editor, _| matches!(editor.state, annotation_editor::EditorState::Closed)).await;
     assert_eq!(opened.get(), 2);
     let persisted = backend.annotations(id).await.unwrap().remove(0);
     assert_eq!(persisted.note, "Keep this failed draft");
 
-    let unchanged = visual.update(|window, cx| show_editor(library.clone(), book.title.clone(), persisted.clone(), window, cx));
+    let unchanged = visual.update(|window, cx| show(library.clone(), book.title.clone(), persisted.clone(), window, cx));
     visual.update(|window, cx| {
         unchanged.update(cx, |editor, cx| {
             editor.finish(Completion::Dismiss, window, cx);
-            assert!(matches!(editor.state, EditorState::Closed), "unchanged dismissal must finish synchronously");
+            assert!(matches!(editor.state, annotation_editor::EditorState::Closed), "unchanged dismissal must finish synchronously");
         })
     });
     assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
 
-    let deleted = visual.update(|window, cx| show_editor(library, book.title, persisted, window, cx));
-    visual.update(|window, cx| deleted.update(cx, |editor, cx| editor.delete_edited_annotation(window, cx)));
-    visual.condition(&deleted, |editor, _| matches!(editor.state, EditorState::Closed)).await;
+    let deleted = visual.update(|window, cx| show(library, book.title, persisted, window, cx));
+    visual.update(|window, cx| deleted.update(cx, |editor, cx| editor.finish(Completion::Delete, window, cx)));
+    visual.condition(&deleted, |editor, _| matches!(editor.state, annotation_editor::EditorState::Closed)).await;
     assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
     assert!(backend.annotations(id).await.unwrap().is_empty());
 }

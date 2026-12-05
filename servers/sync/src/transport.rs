@@ -1,9 +1,8 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::net::UnixListener;
 use axum::Router;
 use server_account::ClientAddressSource;
 use std::error::Error;
-use std::fmt::{Display, Formatter};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,25 +26,12 @@ enum Transport {
     Unix(PathBuf),
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub struct ConfigError(String);
-
-impl ConfigError {
-    fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
+pub(crate) fn invalid_config(message: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message)
 }
-
-impl Display for ConfigError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl Error for ConfigError {}
 
 impl ServerConfig {
-    pub fn from_env() -> Result<Self, ConfigError> {
+    pub fn from_env() -> io::Result<Self> {
         Self::from_values(|name| std::env::var(name).ok())
     }
 
@@ -57,32 +43,32 @@ impl ServerConfig {
         }
     }
 
-    fn from_values(mut value: impl FnMut(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    fn from_values(mut value: impl FnMut(&str) -> Option<String>) -> io::Result<Self> {
         reject_removed_tls_settings(&mut value)?;
         let socket = value("SYNC_SERVER_SOCKET");
         let address = value("SYNC_SERVER_ADDR");
         if socket.is_some() && address.is_some() {
-            return Err(ConfigError::new("SYNC_SERVER_SOCKET and SYNC_SERVER_ADDR are mutually exclusive"));
+            return Err(invalid_config("SYNC_SERVER_SOCKET and SYNC_SERVER_ADDR are mutually exclusive"));
         }
 
         if let Some(socket) = socket {
             if value("SYNC_ALLOW_INSECURE_HTTP").is_some() {
-                return Err(ConfigError::new("SYNC_ALLOW_INSECURE_HTTP is not valid with SYNC_SERVER_SOCKET"));
+                return Err(invalid_config("SYNC_ALLOW_INSECURE_HTTP is not valid with SYNC_SERVER_SOCKET"));
             }
             let socket = PathBuf::from(socket);
             if !socket.is_absolute() {
-                return Err(ConfigError::new("SYNC_SERVER_SOCKET must be an absolute path"));
+                return Err(invalid_config("SYNC_SERVER_SOCKET must be an absolute path"));
             }
             #[cfg(unix)]
             return Ok(Self { transport: Transport::Unix(socket) });
             #[cfg(not(unix))]
-            return Err(ConfigError::new("SYNC_SERVER_SOCKET is only supported on Unix platforms"));
+            return Err(invalid_config("SYNC_SERVER_SOCKET is only supported on Unix platforms"));
         }
 
-        let address = address.unwrap_or_else(|| DEFAULT_ADDRESS.to_owned()).parse::<SocketAddr>().map_err(|error| ConfigError::new(format!("invalid SYNC_SERVER_ADDR: {error}")))?;
+        let address = address.unwrap_or_else(|| DEFAULT_ADDRESS.to_owned()).parse::<SocketAddr>().map_err(|error| invalid_config(format!("invalid SYNC_SERVER_ADDR: {error}")))?;
         let allow_insecure = parse_bool(value("SYNC_ALLOW_INSECURE_HTTP"), "SYNC_ALLOW_INSECURE_HTTP")?.unwrap_or(false);
         if !address.ip().is_loopback() && !allow_insecure {
-            return Err(ConfigError::new("plain TCP HTTP may only bind to loopback; use SYNC_SERVER_SOCKET behind Caddy or explicitly set SYNC_ALLOW_INSECURE_HTTP=true"));
+            return Err(invalid_config("plain TCP HTTP may only bind to loopback; use SYNC_SERVER_SOCKET behind Caddy or explicitly set SYNC_ALLOW_INSECURE_HTTP=true"));
         }
         Ok(Self { transport: Transport::Tcp(address) })
     }
@@ -164,19 +150,19 @@ fn bind_unix_socket(path: &Path) -> Result<UnixListener, std::io::Error> {
     Ok(listener)
 }
 
-fn reject_removed_tls_settings(value: &mut impl FnMut(&str) -> Option<String>) -> Result<(), ConfigError> {
+fn reject_removed_tls_settings(value: &mut impl FnMut(&str) -> Option<String>) -> io::Result<()> {
     if let Some(name) = REMOVED_TLS_SETTINGS.iter().find(|name| value(name).is_some()) {
-        return Err(ConfigError::new(format!("{name} is no longer accepted; terminate public HTTPS in Caddy and configure SYNC_SERVER_SOCKET")));
+        return Err(invalid_config(format!("{name} is no longer accepted; terminate public HTTPS in Caddy and configure SYNC_SERVER_SOCKET")));
     }
     Ok(())
 }
 
-fn parse_bool(value: Option<String>, name: &str) -> Result<Option<bool>, ConfigError> {
+fn parse_bool(value: Option<String>, name: &str) -> io::Result<Option<bool>> {
     value
         .map(|value| match value.trim().to_ascii_lowercase().as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
-            other => Err(ConfigError::new(format!("invalid {name} {other:?}; expected true or false"))),
+            other => Err(invalid_config(format!("invalid {name} {other:?}; expected true or false"))),
         })
         .transpose()
 }
@@ -189,7 +175,7 @@ mod tests {
     #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn config(values: &[(&str, &str)]) -> Result<ServerConfig, ConfigError> {
+    fn config(values: &[(&str, &str)]) -> io::Result<ServerConfig> {
         let values: HashMap<_, _> = values.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect();
         ServerConfig::from_values(|name| values.get(name).cloned())
     }

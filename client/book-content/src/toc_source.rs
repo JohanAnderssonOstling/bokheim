@@ -10,8 +10,8 @@ impl BookToc {
     /// entries; flattened ordinals retain unresolved headings for exports.
     pub fn from_reading(reading: &ReadingBook, toc: &[BookTocEntry]) -> Self {
         Self::from_documents(reading.document_uris(), reading.publication_cfi_bases(), toc, None, |uri| {
-            let bytes = reading.resources.read_bytes(uri).ok()?;
-            let xml = reading.resources.media_type(uri).ok().flatten().as_deref() == Some("application/xhtml+xml") || uri.to_ascii_lowercase().ends_with(".xhtml");
+            let bytes = reading.text.resources.read_bytes(uri).ok()?;
+            let xml = reading.text.resources.media_type(uri).ok().flatten().as_deref() == Some("application/xhtml+xml") || uri.to_ascii_lowercase().ends_with(".xhtml");
             Some((bytes, xml))
         })
     }
@@ -43,7 +43,11 @@ impl BookToc {
             let anchors = if xml { xml_anchors(&bytes)? } else { html_anchors(&String::from_utf8_lossy(&bytes)) };
             Some(BookToc::positions_for_anchors(&resolutions, document, |anchor| anchors.get(anchor).cloned()))
         });
-        Self { entries: toc.to_vec(), resolutions, source_positions: positions, document_count: documents.len(), packages }
+        let mut index = Self::new(toc.to_vec(), resolutions);
+        index.source_positions = positions;
+        index.document_count = documents.len();
+        index.packages = packages;
+        index
     }
 
     /// Resolve a publication CFI using the package addresses loaded by
@@ -245,7 +249,7 @@ mod tests {
     fn toc() -> Vec<BookTocEntry> {
         vec![BookTocEntry {
             title: "Part".into(),
-            target: String::new(),
+            target: (String::new()).into(),
             children: vec![
                 BookTocEntry { title: "Unavailable".into(), target: "/missing.xhtml".into(), children: vec![] },
                 BookTocEntry { title: "Chapter".into(), target: "/OPS/one.xhtml".into(), children: vec![BookTocEntry { title: "Section".into(), target: "/OPS/one.xhtml#second".into(), children: vec![] }] },

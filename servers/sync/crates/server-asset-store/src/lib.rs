@@ -1,13 +1,13 @@
-use std::io::ErrorKind;
-use std::future::{ready, Future};
-use std::mem::take;
-use std::time::Instant;
+use content_address::{BookId, ContentHash};
 use std::collections::HashMap;
+use std::future::{ready, Future};
+use std::io::ErrorKind;
+use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use sync_common::BookId;
-use content_address::ContentHash;
+use std::time::Instant;
+use thumbnail_contract::MAX_THUMBNAIL_BYTES;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -30,7 +30,7 @@ impl AssetKind {
     pub const fn max_bytes(self) -> Option<u64> {
         match self {
             Self::Book => None,
-            Self::Thumbnail | Self::ThumbnailBrowse => Some(sync_common::MAX_THUMBNAIL_BYTES),
+            Self::Thumbnail | Self::ThumbnailBrowse => Some(MAX_THUMBNAIL_BYTES),
         }
     }
 }
@@ -174,8 +174,12 @@ pub struct StagedAsset {
 }
 
 impl StagedAsset {
-    pub fn size_bytes(&self) -> u64 { self.total }
-    pub fn discard(self) -> Result<(), AssetError> { self.temp.remove().map_err(storage_error) }
+    pub fn size_bytes(&self) -> u64 {
+        self.total
+    }
+    pub fn discard(self) -> Result<(), AssetError> {
+        self.temp.remove().map_err(storage_error)
+    }
 
     pub async fn publish(self) -> Result<u64, AssetError> {
         let Self { temp, final_path, kind, total, checksum, _permit, catalog_pin } = self;
@@ -206,10 +210,14 @@ impl StagedAsset {
                         let mut buffer = vec![0; 64 * 1024];
                         loop {
                             let count = file.read(&mut buffer).await.map_err(storage_error)?;
-                            if count == 0 { break; }
+                            if count == 0 {
+                                break;
+                            }
                             hasher.update(&buffer[..count]);
                         }
-                        if hasher.finalize().as_bytes() != expected.as_bytes() { return Err(AssetError::HashMismatch); }
+                        if hasher.finalize().as_bytes() != expected.as_bytes() {
+                            return Err(AssetError::HashMismatch);
+                        }
                     }
                     if existing != total {
                         return Err(AssetError::Storage(format!("existing content-addressed asset has length {existing}, uploaded copy has length {total}")));
@@ -226,7 +234,9 @@ impl StagedAsset {
     }
 }
 
-fn storage_error(error: std::io::Error) -> AssetError { AssetError::Storage(error.to_string()) }
+fn storage_error(error: std::io::Error) -> AssetError {
+    AssetError::Storage(error.to_string())
+}
 
 fn remove_if_present(path: &Path) -> Result<(), AssetError> {
     match std::fs::remove_file(path) {
@@ -366,18 +376,6 @@ impl FsAssetStore {
         Ok(())
     }
 
-    pub async fn book_hashes(&self) -> Result<Vec<BookId>, AssetError> {
-        let mut hashes = Vec::new();
-        self.visit_book_batches(|batch| {
-            hashes.extend(batch);
-            ready(Ok(()))
-        })
-        .await?;
-        hashes.sort_unstable();
-        hashes.dedup();
-        Ok(hashes)
-    }
-
     pub async fn thumbnail_objects(&self) -> Result<Vec<(String, BookId)>, AssetError> {
         let mut objects = Vec::new();
         self.visit_thumbnail_batches(|batch| {
@@ -396,22 +394,30 @@ impl FsAssetStore {
     /// The application holds its publication lock and authorizes the source.
     pub async fn link_book_revision(&self, source: &BookId, destination: &BookId, checksum: ContentHash, length: u64) -> Result<bool, AssetError> {
         let source_id = source;
-        let source = self.resolved_path("", AssetKind::Book, source_id).await?;
-        let catalog_source = self.catalog_pin(source_id).as_deref() == Some(source.as_path());
+        let private = self.path("", AssetKind::Book, source_id)?;
+        let pin = self.catalog_pin(&BookId::from_initial_content(checksum));
+        let catalog_source = !tokio::fs::try_exists(&private).await.map_err(storage_error)? && pin.is_some();
+        let source = if catalog_source { pin.expect("catalog pin exists") } else { private };
         let mut file = match File::open(&source).await {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(storage_error(error)),
         };
-        if file.metadata().await.map_err(storage_error)?.len() != length { return Err(AssetError::HashMismatch); }
+        if file.metadata().await.map_err(storage_error)?.len() != length {
+            return Err(AssetError::HashMismatch);
+        }
         let mut hasher = blake3::Hasher::new();
         let mut buffer = vec![0; 64 * 1024];
         loop {
             let count = file.read(&mut buffer).await.map_err(storage_error)?;
-            if count == 0 { break; }
+            if count == 0 {
+                break;
+            }
             hasher.update(&buffer[..count]);
         }
-        if hasher.finalize().as_bytes() != checksum.as_bytes() { return Err(AssetError::HashMismatch); }
+        if hasher.finalize().as_bytes() != checksum.as_bytes() {
+            return Err(AssetError::HashMismatch);
+        }
         let target = self.path("", AssetKind::Book, destination)?;
         tokio::fs::create_dir_all(target.parent().expect("book path has a parent")).await.map_err(storage_error)?;
         match tokio::fs::hard_link(&source, &target).await {
@@ -421,10 +427,14 @@ impl FsAssetStore {
                 let mut hash = blake3::Hasher::new();
                 loop {
                     let count = existing.read(&mut buffer).await.map_err(storage_error)?;
-                    if count == 0 { break; }
+                    if count == 0 {
+                        break;
+                    }
                     hash.update(&buffer[..count]);
                 }
-                if hash.finalize().as_bytes() != checksum.as_bytes() { return Err(AssetError::HashMismatch); }
+                if hash.finalize().as_bytes() != checksum.as_bytes() {
+                    return Err(AssetError::HashMismatch);
+                }
             }
             // Catalog pins live beside the public catalog and can be on a
             // different filesystem. The application's checksum mapping reads
@@ -450,7 +460,9 @@ impl FsAssetStore {
 
     pub fn remove_book(&self, hash: &BookId) -> Result<(), AssetError> {
         remove_if_present(&self.path("", AssetKind::Book, hash)?)?;
-        if let Some(pin) = self.catalog_pin(hash) { remove_if_present(&pin)?; }
+        if let Some(pin) = self.catalog_pin(hash) {
+            remove_if_present(&pin)?;
+        }
         Ok(())
     }
 
@@ -526,7 +538,7 @@ impl FsAssetStore {
                 return Ok(Some(if kind == AssetKind::Thumbnail { bytes.len() } else { browse.len() } as u64));
             }
         }
-        match tokio::fs::metadata(self.resolved_path(user_id, kind, hash).await?).await {
+        match tokio::fs::metadata(self.path(user_id, kind, hash)?).await {
             Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
             Ok(_) => Ok(None),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -544,8 +556,8 @@ impl FsAssetStore {
             if variant.is_empty() {
                 return Err(AssetError::InvalidInput("thumbnail variants must not be empty".into()));
             }
-            if variant.len() as u64 > sync_common::MAX_THUMBNAIL_BYTES {
-                return Err(AssetError::TooLarge { limit: sync_common::MAX_THUMBNAIL_BYTES });
+            if variant.len() as u64 > MAX_THUMBNAIL_BYTES {
+                return Err(AssetError::TooLarge { limit: MAX_THUMBNAIL_BYTES });
             }
         }
         let path = self.thumbnail_pair_path(user_id, hash);
@@ -574,12 +586,12 @@ impl FsAssetStore {
             Err(error) => return Err(AssetError::Storage(error.to_string())),
         };
         let mut data = Vec::new();
-        file.take(2 * sync_common::MAX_THUMBNAIL_BYTES + 13).read_to_end(&mut data).await.map_err(|error| AssetError::Storage(error.to_string()))?;
-        if data.len() < 12 || &data[..4] != b"BTH1" || data.len() as u64 > 2 * sync_common::MAX_THUMBNAIL_BYTES + 12 {
+        file.take(2 * MAX_THUMBNAIL_BYTES + 13).read_to_end(&mut data).await.map_err(|error| AssetError::Storage(error.to_string()))?;
+        if data.len() < 12 || &data[..4] != b"BTH1" || data.len() as u64 > 2 * MAX_THUMBNAIL_BYTES + 12 {
             return Err(AssetError::Storage("invalid stored thumbnail pair".into()));
         }
         let count = u64::from_le_bytes(data[4..12].try_into().unwrap());
-        if count == 0 || count > sync_common::MAX_THUMBNAIL_BYTES || count >= (data.len() - 12) as u64 || (data.len() - 12) as u64 - count > sync_common::MAX_THUMBNAIL_BYTES {
+        if count == 0 || count > MAX_THUMBNAIL_BYTES || count >= (data.len() - 12) as u64 || (data.len() - 12) as u64 - count > MAX_THUMBNAIL_BYTES {
             return Err(AssetError::Storage("invalid stored thumbnail variant lengths".into()));
         }
         let browse = data.split_off(12 + count as usize);
@@ -603,28 +615,12 @@ impl FsAssetStore {
         Ok(())
     }
 
-    /// A cheap validator for the atomically published cover pair. Replacing a cover uses
-    /// atomic rename, so a new inode changes this token even when byte length
-    /// and filesystem timestamp resolution are unchanged.
-    pub async fn thumbnail_revision(&self, user_id: &str, hash: &BookId) -> Result<Option<BookId>, AssetError> {
-        let metadata = match tokio::fs::metadata(self.thumbnail_pair_path(user_id, hash)).await {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(AssetError::Storage(error.to_string())),
-        };
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&metadata.len().to_le_bytes());
-        let modified = metadata.modified().map_err(|error| AssetError::Storage(error.to_string()))?
-            .duration_since(std::time::UNIX_EPOCH).map_err(|error| AssetError::Storage(error.to_string()))?;
-        hasher.update(&modified.as_nanos().to_le_bytes());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            hasher.update(&metadata.dev().to_le_bytes());
-            hasher.update(&metadata.ino().to_le_bytes());
+    pub async fn has_thumbnail_pair(&self, user_id: &str, hash: &BookId) -> Result<bool, AssetError> {
+        match tokio::fs::metadata(self.thumbnail_pair_path(user_id, hash)).await {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(AssetError::Storage(error.to_string())),
         }
-        Ok(Some(BookId::from(hasher.finalize())))
     }
 
     pub async fn open_from(&self, user_id: &str, kind: AssetKind, hash: &BookId, offset: u64) -> Result<Option<StoredAsset>, AssetError> {
@@ -640,7 +636,7 @@ impl FsAssetStore {
                 return Ok(Some(StoredAsset { reader: Box::new(reader), total_len: len, offset, book_id: *hash }));
             }
         }
-        let mut file = match File::open(self.resolved_path(user_id, kind, hash).await?).await {
+        let mut file = match File::open(self.path(user_id, kind, hash)?).await {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(AssetError::Storage(error.to_string())),
@@ -654,11 +650,13 @@ impl FsAssetStore {
     }
 
     pub async fn book_tracks(&self, book_id: &BookId) -> Result<Vec<audiobook_archive::ArchivedTrack>, AssetError> {
-        let path = self.resolved_path("", AssetKind::Book, book_id).await?;
+        let path = self.path("", AssetKind::Book, book_id)?;
         tokio::task::spawn_blocking(move || {
             let file = std::fs::File::open(path).map_err(|error| AssetError::Storage(error.to_string()))?;
             audiobook_archive::archived_tracks(file).map_err(|error| AssetError::InvalidInput(error.to_string()))
-        }).await.map_err(|error| AssetError::Storage(error.to_string()))?
+        })
+        .await
+        .map_err(|error| AssetError::Storage(error.to_string()))?
     }
 
     pub async fn put(&self, user_id: &str, kind: AssetKind, hash: &BookId, expected_len: Option<u64>, reader: AssetReader) -> Result<u64, AssetError> {
@@ -666,11 +664,13 @@ impl FsAssetStore {
     }
 
     pub async fn stage(&self, user_id: &str, kind: AssetKind, hash: &BookId, expected_len: Option<u64>, reader: AssetReader) -> Result<StagedAsset, AssetError> {
-        self.stage_with_checksum(user_id, kind, hash, expected_len, hash.content_hash(), reader).await
+        self.stage_with_checksum(user_id, kind, hash, expected_len, None, reader).await
     }
 
     pub async fn stage_with_checksum(&self, user_id: &str, kind: AssetKind, hash: &BookId, expected_len: Option<u64>, checksum: Option<ContentHash>, mut reader: AssetReader) -> Result<StagedAsset, AssetError> {
-        if kind == AssetKind::Book && checksum.is_none() { return Err(AssetError::HashMismatch); }
+        if kind == AssetKind::Book && checksum.is_none() {
+            return Err(AssetError::HashMismatch);
+        }
         let permit = if kind == AssetKind::Book { Some(self.staging.acquire(user_id, expected_len.ok_or(AssetError::LengthRequired)?)?) } else { None };
         let final_path = self.path(user_id, kind, hash)?;
         let parent = final_path.parent().ok_or_else(|| AssetError::Storage("asset path has no parent".to_string()))?;
@@ -692,7 +692,9 @@ impl FsAssetStore {
                 Ok(count) => count,
                 Err(error) => return Err(AssetError::InvalidInput(error.to_string())),
             };
-            if let Some(started) = read_started { read_time += started.elapsed(); }
+            if let Some(started) = read_started {
+                read_time += started.elapsed();
+            }
             if count == 0 {
                 break;
             }
@@ -708,7 +710,9 @@ impl FsAssetStore {
             }
             let write_started = measure.then(Instant::now);
             file.write_all(&buffer[..count]).await.map_err(|error| AssetError::Storage(error.to_string()))?;
-            if let Some(started) = write_started { write_time += started.elapsed(); }
+            if let Some(started) = write_started {
+                write_time += started.elapsed();
+            }
         }
         if expected_len.is_some_and(|expected| total != expected) {
             return Err(AssetError::LengthMismatch { expected: expected_len.unwrap_or(0), actual: total });
@@ -726,7 +730,7 @@ impl FsAssetStore {
         durable_file.sync_all().await.map_err(|error| AssetError::Storage(error.to_string()))?;
         drop(durable_file);
         tracing::debug!(target: "sync_performance", phase = "file_flush_fsync", elapsed_ms = durable_started.elapsed().as_secs_f64() * 1000.0);
-        Ok(StagedAsset { temp, final_path, kind, total, checksum, _permit: permit, catalog_pin: (checksum == hash.content_hash()).then(|| self.catalog_pin(hash)).flatten() })
+        Ok(StagedAsset { temp, final_path, kind, total, checksum, _permit: permit, catalog_pin: checksum.and_then(|checksum| self.catalog_pin(&BookId::from_initial_content(checksum))) })
     }
 }
 
@@ -811,19 +815,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = FsAssetStore::new(temp.path().join("books"), temp.path().join("thumbs"));
         store.initialize().await.unwrap();
-        let identity = BookId::for_local_content(&[4;16], blake3::hash(b"original").into());
+        let identity = BookId::from_initial_content(blake3::hash(b"original").into());
         let accepted = b"first uploaded PDF".to_vec();
         let checksum = ContentHash::from(blake3::hash(&accepted));
         assert!(matches!(store.stage("user", AssetKind::Book, &identity, Some(accepted.len() as u64), reader(accepted.clone())).await, Err(AssetError::HashMismatch)));
-        store.stage_with_checksum("user",AssetKind::Book,&identity,Some(accepted.len() as u64),Some(checksum),reader(accepted.clone())).await.unwrap().publish().await.unwrap();
+        store.stage_with_checksum("user", AssetKind::Book, &identity, Some(accepted.len() as u64), Some(checksum), reader(accepted.clone())).await.unwrap().publish().await.unwrap();
         let changed = b"later modified PDF".to_vec();
         let changed_checksum = ContentHash::from(blake3::hash(&changed));
-        let staged = store.stage_with_checksum("user",AssetKind::Book,&identity,Some(changed.len() as u64),Some(changed_checksum),reader(changed)).await.unwrap();
-        assert!(matches!(staged.publish().await,Err(AssetError::HashMismatch)));
-        let mut stored = store.open_from("user",AssetKind::Book,&identity,0).await.unwrap().unwrap();
+        let staged = store.stage_with_checksum("user", AssetKind::Book, &identity, Some(changed.len() as u64), Some(changed_checksum), reader(changed)).await.unwrap();
+        assert!(matches!(staged.publish().await, Err(AssetError::HashMismatch)));
+        let mut stored = store.open_from("user", AssetKind::Book, &identity, 0).await.unwrap().unwrap();
         let mut actual = Vec::new();
         stored.reader.read_to_end(&mut actual).await.unwrap();
-        assert_eq!(actual,accepted);
+        assert_eq!(actual, accepted);
     }
 
     #[tokio::test]
@@ -833,7 +837,7 @@ mod tests {
         store.initialize().await.unwrap();
         let bytes = epub(false);
         let len = bytes.len() as u64;
-        let hash = BookId::from(blake3::hash(&bytes));
+        let hash = BookId::from_initial_content((blake3::hash(&bytes)).into());
         store.put("user", AssetKind::Book, &hash, Some(len), reader(bytes)).await.unwrap();
         assert!(store.size("other-user", AssetKind::Book, &hash).await.unwrap().is_some(), "book blobs remain globally deduplicated");
         let wrong = epub_with_chapter("different book", false);
@@ -862,7 +866,7 @@ mod tests {
         let bytes = epub(false);
         let expected_suffix = bytes[4..].to_vec();
         let expected_len = bytes.len() as u64;
-        let hash = BookId::from(blake3::hash(&bytes));
+        let hash = BookId::from_initial_content((blake3::hash(&bytes)).into());
         store.put("user", AssetKind::Book, &hash, Some(expected_len), reader(bytes)).await.unwrap();
 
         let mut stored = store.open_from("user", AssetKind::Book, &hash, 4).await.unwrap().unwrap();
@@ -878,7 +882,7 @@ mod tests {
         let store = FsAssetStore::new(temp.path().join("books"), temp.path().join("thumbs"));
         store.initialize().await.unwrap();
         let bytes = epub(false);
-        let hash = BookId::from(blake3::hash(&bytes));
+        let hash = BookId::from_initial_content((blake3::hash(&bytes)).into());
         assert!(matches!(store.put("user", AssetKind::Book, &hash, Some(bytes.len() as u64 - 1), reader(bytes)).await, Err(AssetError::LengthMismatch { .. })));
         assert!(store.size("user", AssetKind::Book, &hash).await.unwrap().is_none());
     }
@@ -888,7 +892,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(FsAssetStore::new(temp.path().join("books"), temp.path().join("thumbs")));
         store.initialize().await.unwrap();
-        let hash = BookId::new(&"a".repeat(64));
+        let hash = BookId::from_bytes([0xaa; 32]);
         let final_path = store.path("user", AssetKind::Book, &hash).unwrap();
         let parent = final_path.parent().unwrap().to_path_buf();
         let (mut writer, reader) = tokio::io::duplex(8);
@@ -914,21 +918,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thumbnail_pairs_are_atomic_bounded_and_revisioned_together() {
+    async fn thumbnail_pairs_are_atomic_and_bounded() {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(FsAssetStore::new(temp.path().join("books"), temp.path().join("thumbs")));
         store.initialize().await.unwrap();
-        let hash = BookId::new(&"d".repeat(64));
+        let hash = BookId::from_bytes([0xdd; 32]);
         store.put_thumbnail_pair("alice", &hash, b"master", b"browse-one").await.unwrap();
-        let old_revision = store.thumbnail_revision("alice", &hash).await.unwrap();
         store.put_thumbnail_pair("alice", &hash, b"master", b"browse-two").await.unwrap();
-        assert_ne!(store.thumbnail_revision("alice", &hash).await.unwrap(), old_revision, "a browse-only replacement changes the pair revision");
-        for (master, browse) in [(Vec::new(), b"browse".to_vec()), (b"master".to_vec(), Vec::new()), (vec![0; sync_common::MAX_THUMBNAIL_BYTES as usize + 1], b"browse".to_vec()), (b"master".to_vec(), vec![0; sync_common::MAX_THUMBNAIL_BYTES as usize + 1])] {
+        for (master, browse) in [(Vec::new(), b"browse".to_vec()), (b"master".to_vec(), Vec::new()), (vec![0; MAX_THUMBNAIL_BYTES as usize + 1], b"browse".to_vec()), (b"master".to_vec(), vec![0; MAX_THUMBNAIL_BYTES as usize + 1])] {
             assert!(store.put_thumbnail_pair("alice", &hash, &master, &browse).await.is_err());
             assert_eq!(store.thumbnail_pair("alice", &hash).await.unwrap(), Some((b"master".to_vec(), b"browse-two".to_vec())));
         }
         assert!(store.thumbnail_pair("bob", &hash).await.unwrap().is_none());
-        assert!(store.thumbnail_revision("bob", &hash).await.unwrap().is_none());
+        assert!(!store.has_thumbnail_pair("bob", &hash).await.unwrap());
         let mut pinned = store.open_from("alice", AssetKind::ThumbnailBrowse, &hash, 0).await.unwrap().unwrap();
         store.put_thumbnail_pair("alice", &hash, &[0; 100], &[0; 40]).await.unwrap();
         let mut bytes = Vec::new();
@@ -957,10 +959,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = FsAssetStore::new(temp.path().join("books"), temp.path().join("thumbs"));
         store.initialize().await.unwrap();
-        let hash = BookId::new(&"e".repeat(64));
+        let hash = BookId::from_bytes([0xee; 32]);
         store.put("alice", AssetKind::Thumbnail, &hash, None, reader(b"old master".to_vec())).await.unwrap();
         assert!(store.thumbnail_pair("alice", &hash).await.unwrap().is_none());
-        assert!(store.thumbnail_revision("alice", &hash).await.unwrap().is_none());
+        assert!(!store.has_thumbnail_pair("alice", &hash).await.unwrap());
         tokio::fs::write(store.thumbnail_pair_path("alice", &hash), b"BTH1bad").await.unwrap();
         assert!(store.thumbnail_pair("alice", &hash).await.is_err());
     }
@@ -971,16 +973,14 @@ mod tests {
         let thumbnails = temp.path().join("thumbs");
         let store = FsAssetStore::new(temp.path().join("books"), thumbnails.clone());
         store.initialize().await.unwrap();
-        let hash = BookId::new(&"a".repeat(64));
+        let hash = BookId::from_bytes([0xaa; 32]);
         let thumbnail_limit = AssetKind::Thumbnail.max_bytes().unwrap();
         assert!(matches!(store.put("alice", AssetKind::Thumbnail, &hash, None, reader(vec![0; thumbnail_limit as usize + 1])).await, Err(AssetError::TooLarge { .. })));
 
         let first = jpeg([1, 2, 3]);
         let second = jpeg([9, 8, 7]);
         store.put_thumbnail_pair("alice", &hash, &first, &first).await.unwrap();
-        let first_revision = store.thumbnail_revision("alice", &hash).await.unwrap().unwrap();
         store.put_thumbnail_pair("alice", &hash, &second, &first).await.unwrap();
-        assert_ne!(store.thumbnail_revision("alice", &hash).await.unwrap(), Some(first_revision));
         store.put_thumbnail_pair("bob", &hash, &second, &second).await.unwrap();
 
         for (user, expected) in [("alice", &second), ("bob", &second)] {
@@ -993,13 +993,13 @@ mod tests {
         store.remove_thumbnail("alice", &hash).await.unwrap();
         store.remove_thumbnail("alice", &hash).await.unwrap();
         assert!(store.size("alice", AssetKind::Thumbnail, &hash).await.unwrap().is_none());
-        assert!(store.thumbnail_revision("alice", &hash).await.unwrap().is_none());
+        assert!(!store.has_thumbnail_pair("alice", &hash).await.unwrap());
         assert!(store.size("alice", AssetKind::ThumbnailBrowse, &hash).await.unwrap().is_none());
         assert!(store.size("bob", AssetKind::Thumbnail, &hash).await.unwrap().is_some());
 
         // The server intentionally does not inspect cover contents. Clients
         // validate and decode within their own limits before display.
-        let opaque_hash = BookId::new(&"b".repeat(64));
+        let opaque_hash = BookId::from_bytes([0xbb; 32]);
         let opaque = b"arbitrary private client bytes".to_vec();
         store.put("alice", AssetKind::Thumbnail, &opaque_hash, None, reader(opaque.clone())).await.unwrap();
         let mut stored = store.open_from("alice", AssetKind::Thumbnail, &opaque_hash, 0).await.unwrap().unwrap();

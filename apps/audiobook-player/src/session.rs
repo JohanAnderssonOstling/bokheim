@@ -1,13 +1,14 @@
 use crate::PlaybackError;
+use gpui::Task;
+use library_backend::{client::persistence::ReadingPositionUpdate, library::PlaybackOpening};
 use ui_text::text;
 
 use super::*;
+use library_backend::AudiobookBook as OpenedAudiobook;
 #[cfg(not(target_arch = "wasm32"))]
 use library_backend::ThumbnailResolution;
 #[cfg(not(target_arch = "wasm32"))]
 use library_backend::library::AudioStreamControl;
-#[cfg(target_arch = "wasm32")]
-use library_backend::library::BrowserAudiobook;
 use library_model::PlaybackMetadata;
 use std::future::Future;
 use std::pin::Pin;
@@ -44,100 +45,116 @@ impl ActiveAudiobook {
     }
 }
 
-/// Shown position, playing, buffering, rate and sleep label.
-type ShownState = (Duration, bool, bool, f64, Option<SharedString>);
-
 /// Playback resources and behavior, independent of focus, menus, and view layout.
 /// The application controller retains this session when individual views disappear.
-pub struct PlaybackSession {
-    refresh_task: Option<gpui::Task<()>>,
-    cover_task: Option<gpui::Task<()>>,
+pub type PlaybackSession = Playback<Audiobook>;
+
+/// Loading and streaming resources retire together on replacement or stop.
+#[derive(Default)]
+struct AudioSource {
+    task: Option<Task<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    control: Option<AudioStreamControl>,
+    #[cfg(not(target_arch = "wasm32"))]
+    track: Option<book_model::AudiobookTrack>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AudioSource {
+    fn drop(&mut self) {
+        if let Some(control) = &self.control {
+            control.cancel();
+        }
+    }
+}
+
+pub struct Audiobook {
+    cover_task: Option<Task<()>>,
     restore_cover: Vec<u8>,
     #[cfg(target_os = "android")]
     stopped_position: Option<android::PositionSnapshot>,
     #[cfg(target_os = "android")]
     seek_source: Option<android::PositionSnapshot>,
-    position_task: Option<gpui::Task<Result<(), PlaybackError>>>,
     #[cfg(target_os = "android")]
     release: Option<Pin<Box<dyn Future<Output = Result<(), PlaybackError>>>>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    stream_control: Option<AudioStreamControl>,
-    resolve_task: Option<gpui::Task<()>>,
-    load_task: Option<gpui::Task<()>>,
+    audio: AudioSource,
     save_speed: SaveSpeed,
-    playback_requested: bool,
     pending_seek: Option<Duration>,
     #[cfg(not(target_arch = "wasm32"))]
-    active_track: Option<book_model::AudiobookTrack>,
-    #[cfg(not(target_arch = "wasm32"))]
     tracks: Vec<book_model::AudiobookTrack>,
-    origin: Option<(BookLocator, LibraryClient)>,
-    source_pending: bool,
-    pub(super) stopped: bool,
+    origin: (BookLocator, LibraryClient),
     pub(super) book: Option<Arc<AudiobookBook>>,
-    pub(super) audio: Option<AudioEngine>,
     pub(super) position: Duration,
     pub(super) read_status: ChapterReadStatus,
     pub(super) rate: f64,
-    pub(super) observed_playing: bool,
-    observed_buffering: bool,
-    /// What the dock showed after the last notification; see `shown_state`.
-    shown: ShownState,
-    pub(super) error: Option<String>,
-    pub(super) sleep: Option<SleepPlan>,
-    pub(super) position_updates: async_channel::Sender<PlaybackPosition>,
     #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
     pub(super) last_saved_position: Option<Duration>,
 }
 
 impl PlaybackSession {
+    pub(super) fn origin(&self) -> (BookLocator, LibraryClient) {
+        self.source.origin.clone()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn track_offset(&self) -> Duration {
-        self.active_track.as_ref().map(|track| Duration::from_millis(track.start_ms)).unwrap_or_default()
+    fn detach_track(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(audio) = &self.backend {
+            self.source.seek_source = Some(audio.position_snapshot());
+            audio.detach();
+        }
+        self.backend.take();
+        self.source.audio = AudioSource::default();
+    }
+    fn release_failed_source(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(audio) = self.backend.as_ref().filter(|audio| audio.has_failed()) {
+            // A failed media element cannot resume its exhausted range source.
+            // Only this explicit user action releases and resolves a fresh one.
+            self.source.position = audio.last_confirmed_position();
+            self.backend.take();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let failed = self.source.audio.control.as_ref().is_some_and(|control| control.failure().is_some());
+        #[cfg(target_os = "android")]
+        let failed = failed || self.backend.as_ref().is_some_and(AudioEngine::released);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.transport_playing() && failed {
+            if let Some(audio) = &self.backend {
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.source.position = self.track_offset().saturating_add(audio.last_confirmed_position());
+                }
+                #[cfg(target_os = "android")]
+                {
+                    self.source.position = self.track_offset().saturating_add(audio.position());
+                    audio.stop();
+                }
+            }
+            self.backend.take();
+            self.source.audio = AudioSource::default();
+        }
     }
 
     /// Refreshes a device-local restore record only from a confirmed playback
     /// position. A pending decoder seek must not become a durable resume point.
     pub fn update_restoration_record(&self, record: &mut ActiveAudiobook) -> bool {
-        let Some(book) = &self.book else {
+        let Some(book) = &self.source.book else {
             return false;
         };
-        #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-        let position = match &self.audio {
-            Some(audio) => match audio.confirmed_position() {
-                Some(position) => self.track_offset().saturating_add(position),
-                None => return false,
-            },
-            None => self.position,
-        };
-        #[cfg(target_os = "android")]
-        let position = match &self.audio {
-            Some(audio) => match audio.confirmed_position() {
-                Some(position) => self.track_offset().saturating_add(position),
-                None => return false,
-            },
-            None => self.stopped_position.as_ref().map(|snapshot| self.track_offset().saturating_add(snapshot.last_position())).unwrap_or(self.position),
-        };
-        #[cfg(target_arch = "wasm32")]
-        let position = match &self.audio {
-            Some(audio) => match audio.confirmed_position() {
-                Some(position) => position,
-                None => return false,
-            },
-            None => self.position,
-        };
+        let Some(position) = self.source.confirmed_position(self.backend.as_ref()) else { return false };
         record.position_ms = position.min(book.duration).as_millis() as u64;
-        record.speed = self.rate;
+        record.speed = self.source.rate;
         record.metadata.title = book.title.clone();
         record.metadata.author = book.author.clone().unwrap_or_default();
         record.metadata.narrator = book.narrator.clone();
         record.metadata.duration_ms = book.duration.as_millis() as u64;
-        record.cover.clone_from(&self.restore_cover);
+        record.cover.clone_from(&self.source.restore_cover);
         record.metadata.chapters = book.chapters.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            record.metadata.tracks = self.tracks.clone();
-            record.metadata.format = if self.tracks.is_empty() { book_model::BookFormat::M4b } else { book_model::BookFormat::Mp3Folder };
+            record.metadata.tracks = self.source.tracks.clone();
+            record.metadata.format = if self.source.tracks.is_empty() { book_model::BookFormat::M4b } else { book_model::BookFormat::Mp3Folder };
         }
         true
     }
@@ -147,13 +164,11 @@ impl PlaybackSession {
     pub fn final_restoration_snapshot(&self, mut record: ActiveAudiobook) -> Box<dyn FnOnce() -> ActiveAudiobook> {
         self.update_restoration_record(&mut record);
         #[cfg(target_os = "android")]
-        let position = self.stopped_position.clone();
-        #[cfg(target_os = "android")]
-        let track_offset = self.track_offset();
+        let position = self.source.stopped_position.clone();
         Box::new(move || {
             #[cfg(target_os = "android")]
             if let Some(position) = position {
-                record.position_ms = (track_offset.saturating_add(position.last_position()).as_millis() as u64).min(record.metadata.duration_ms);
+                record.position_ms = (position.last_position().as_millis() as u64).min(record.metadata.duration_ms);
             }
             record
         })
@@ -161,18 +176,17 @@ impl PlaybackSession {
 
     pub fn restore(record: &ActiveAudiobook, library: LibraryClient, save_speed: SaveSpeed, cx: &mut Context<Self>) -> Self {
         let mut session = Self::create(record.locator.clone(), library, None, None, record.speed, save_speed, cx);
-        session.playback_requested = false;
-        session.position = Duration::from_millis(record.position_ms);
+        session.source.position = Duration::from_millis(record.position_ms);
         let book = Self::book_from_metadata(record.metadata.clone());
         #[cfg(not(target_arch = "wasm32"))]
         let book = {
-            session.restore_cover.clone_from(&record.cover);
-            AudiobookBook { cover: Self::cover_image(&session.restore_cover), ..book }
+            session.source.restore_cover.clone_from(&record.cover);
+            AudiobookBook { cover: Self::cover_image(&session.source.restore_cover), ..book }
         };
-        session.book = Some(Arc::new(book));
+        session.source.book = Some(Arc::new(book));
         #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
         {
-            session.last_saved_position = Some(session.position);
+            session.source.last_saved_position = Some(session.source.position);
         }
         session
     }
@@ -180,13 +194,11 @@ impl PlaybackSession {
     /// Rebuild a stopped session after an aborted removal, without opening media.
     /// Keep the entity identity so existing dock/full-player observers still work.
     pub fn recover_paused(&mut self, record: &ActiveAudiobook, cx: &mut Context<Self>) -> bool {
-        if !self.stopped {
+        if self.is_active() {
             return false;
         }
-        let Some((_, library)) = self.origin.clone() else {
-            return false;
-        };
-        let replacement = Self::restore(record, library, self.save_speed, cx);
+        let (_, library) = self.source.origin.clone();
+        let replacement = Self::restore(record, library, self.source.save_speed, cx);
         *self = replacement;
         cx.notify();
         true
@@ -216,296 +228,190 @@ impl PlaybackSession {
 
     fn apply_cover(&mut self, bytes: Vec<u8>) -> bool {
         // Keep device-local restoration small even when source artwork is large.
-        if self.stopped || bytes.len() > 256 * 1024 || bytes == self.restore_cover {
+        if !self.is_active() || bytes.len() > 256 * 1024 || bytes == self.source.restore_cover {
             return false;
         }
         let Some(cover) = Self::cover_image(&bytes) else {
             return false;
         };
         #[cfg(target_os = "android")]
-        if let Some(audio) = &self.audio {
+        if let Some(audio) = &self.backend {
             if let Err(error) = audio.set_artwork(&bytes) {
                 log::warn!("Could not update Android audiobook artwork: {error}");
             }
         }
-        self.restore_cover = bytes;
-        if let Some(book) = &mut self.book {
+        self.source.restore_cover = bytes;
+        if let Some(book) = &mut self.source.book {
             Arc::make_mut(book).cover = Some(cover);
         }
         true
     }
 
     pub fn ensure_source(&mut self, cx: &mut Context<Self>) {
-        if self.stopped || !(self.playback_requested || cfg!(target_os = "android") && self.pending_seek.is_some()) || self.audio.is_some() || self.source_pending {
+        if !self.is_active() || !(self.is_running() || cfg!(target_os = "android") && self.source.pending_seek.is_some()) || self.backend.is_some() || self.source.audio.task.is_some() {
             return;
         }
-        let Some((locator, library)) = self.origin.clone() else {
-            return;
-        };
-        let target = audiobook_toc_target(self.position.as_millis() as u64);
+        let target = self.source.position.as_millis() as u64;
         self.error = None;
-        self.start_load(locator, library, None, Some(target), cx);
+        self.start_load(None, Some(target), cx);
     }
 
     /// Toggle transport intent from the dock.
     pub fn request_toggle(&mut self, cx: &mut Context<Self>) {
-        self.release_failed_source();
-        if self.transport_playing() {
-            self.pause();
-        } else {
-            self.toggle_playback();
-        }
-        self.ensure_source(cx);
-        cx.notify();
-    }
-
-    fn release_failed_source(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(audio) = self.audio.as_ref().filter(|audio| audio.has_failed()) {
-            // A failed media element cannot resume its exhausted range source.
-            // Only this explicit user action releases and resolves a fresh one.
-            self.position = audio.last_confirmed_position();
-            self.audio.take();
-            self.playback_requested = false;
-            self.observed_playing = false;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if !self.transport_playing() && self.stream_control.as_ref().is_some_and(|control| control.failure().is_some()) {
-            if let Some(audio) = &self.audio {
-                #[cfg(not(target_os = "android"))]
-                {
-                    self.position = self.track_offset().saturating_add(audio.last_confirmed_position());
-                }
-                #[cfg(target_os = "android")]
-                {
-                    self.position = self.track_offset().saturating_add(audio.position());
-                    audio.stop();
-                }
-            }
-            if let Some(control) = self.stream_control.take() {
-                control.cancel();
-            }
-            self.audio.take();
-            self.playback_requested = false;
-            self.observed_playing = false;
-        }
+        Playback::toggle(self, cx);
     }
 
     pub(super) fn transport_playing(&self) -> bool {
-        self.is_playing() || self.is_buffering() || (self.source_pending && self.playback_requested)
+        self.backend.as_ref().map_or(self.source.audio.task.is_some() && self.is_running(), AudioEngine::playback_requested)
     }
 
     /// Reopening the active book reuses its source and decoder. A target received
     /// while loading takes precedence over the asynchronously read saved position.
-    pub fn activate(&mut self, target: Option<&str>) {
-        if self.stopped {
-            return;
+    pub fn activate(&mut self, position_ms: Option<u64>, cx: &mut Context<Self>) {
+        if !self.is_active() {
+            self.observe_running(false, cx);
         }
         self.release_failed_source();
-        if let Some(position) = target.and_then(book_model::audiobook_toc_position) {
+        if let Some(position) = position_ms {
             self.seek_to(Duration::from_millis(position));
         }
-        self.playback_requested = true;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(control) = &self.stream_control {
-            control.set_paused(false);
-        }
-        if self.audio.is_some() && !self.is_playing() && !self.is_buffering() {
-            self.toggle_playback();
-        }
+        Playback::play(self, cx);
     }
 
     pub(super) fn set_rate(&mut self, rate: f64, cx: &mut Context<Self>) {
-        let applied = tempo_for(rate).map_err(PlaybackError::from).and_then(|tempo| match self.audio.as_mut() {
+        let applied = tempo_for(rate).map_err(PlaybackError::from).and_then(|tempo| match self.backend.as_mut() {
             Some(audio) => audio.set_tempo(tempo),
             None => Ok(()),
         });
         match applied {
             Ok(()) => {
-                self.rate = rate;
-                (self.save_speed)(rate, cx);
+                self.source.rate = rate;
+                (self.source.save_speed)(rate, cx);
             }
             Err(error) => self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned()),
         }
         cx.notify();
     }
 
-    pub fn open(locator: BookLocator, library: LibraryClient, resolved: ResolvedBook, initial_target: Option<String>, speed: f64, save_speed: fn(f64, &mut App), cx: &mut Context<Self>) -> Self {
-        Self::create(locator, library, Some(resolved), initial_target, speed, save_speed, cx)
+    pub fn open(locator: BookLocator, library: LibraryClient, resolved: OpenedAudiobook, requested_position: Option<u64>, speed: f64, save_speed: fn(f64, &mut App), cx: &mut Context<Self>) -> Self {
+        Self::create(locator, library, Some(resolved), requested_position, speed, save_speed, cx)
     }
 
-    fn create(locator: BookLocator, library: LibraryClient, resolved: Option<ResolvedBook>, initial_target: Option<String>, speed: f64, save_speed: SaveSpeed, cx: &mut Context<Self>) -> Self {
-        let (position_updates, saved_positions) = async_channel::unbounded::<PlaybackPosition>();
-        let persistence_library = library.clone();
-        let persistence_hash = locator.book_id();
-        #[cfg(not(target_arch = "wasm32"))]
-        let position_task = cx.background_executor().spawn(async move {
-            let mut result = Ok(());
-            while let Ok(update) = saved_positions.recv().await {
-                result = match update {
-                    PlaybackPosition::Position { position, progress } => persistence_library.update_reading_position(persistence_hash, book_model::audiobook_reading_position(position.as_millis() as u64), Some(progress), None).await,
-                    PlaybackPosition::ResetReadStatus { target } => match target {
-                        Some(target) => persistence_library.reset_chapter_read_status_at(persistence_hash, target).await.map(|_| ()),
-                        None => persistence_library.reset_chapter_read_status(persistence_hash).await.map(|_| ()),
-                    },
-                };
-                if let Err(error) = &result {
-                    let title = persistence_library.book_detail(persistence_hash).await.ok().map(|detail| detail.book.title).unwrap_or_else(|| text!(audiobook::untitled).into());
-                    log::warn!("failed to persist audiobook position for book {title:?}: {error}");
-                }
-            }
-            result.map_err(PlaybackError::operation)
-        });
-
-        #[cfg(target_arch = "wasm32")]
-        let position_task = cx.spawn(async move |_, _| {
-            let mut result = Ok(());
-            while let Ok(update) = saved_positions.recv().await {
-                result = match update {
-                    PlaybackPosition::Position { position, progress } => persistence_library.update_reading_position(persistence_hash, book_model::audiobook_reading_position(position.as_millis() as u64), Some(progress), None).await,
-                    PlaybackPosition::ResetReadStatus { target } => match target {
-                        Some(target) => persistence_library.reset_chapter_read_status_at(persistence_hash, target).await.map(|_| ()),
-                        None => persistence_library.reset_chapter_read_status(persistence_hash).await.map(|_| ()),
-                    },
-                };
-                if let Err(error) = &result {
-                    let title = persistence_library.book_detail(persistence_hash).await.ok().map(|detail| detail.book.title).unwrap_or_else(|| text!(audiobook::untitled).into());
-                    log::warn!("failed to persist audiobook position for book {title:?}: {error}");
-                }
-            }
-            result.map_err(PlaybackError::operation)
-        });
-
-        #[cfg(feature = "kobo")]
-        let (refresh_events, refresh_requests) = async_channel::bounded(1);
-        #[cfg(feature = "kobo")]
-        cx.observe_self(move |_, _| {
-            let _ = refresh_events.try_send(());
-        })
-        .detach();
-        let timer = cx.background_executor().clone();
-        let refresh_task = cx.spawn(async move |this, cx| {
-            loop {
-                #[cfg(feature = "kobo")]
-                {
-                    while refresh_requests.try_recv().is_ok() {}
-                    let Ok(delay) = this.update(cx, |this, _| this.kobo_refresh_delay()) else { break };
-                    match delay {
-                        None => {
-                            if refresh_requests.recv().await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(delay) if delay <= Duration::from_millis(250) => timer.timer(delay).await,
-                        Some(delay) => {
-                            futures_util::future::select(Box::pin(timer.timer(delay)), Box::pin(refresh_requests.recv())).await;
-                        }
-                    }
-                }
-                #[cfg(not(feature = "kobo"))]
-                timer.timer(Duration::from_millis(250)).await;
-                if this
-                    .update(cx, |this, cx| {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        this.advance_track_if_finished(cx);
-                        #[cfg(target_os = "android")]
-                        {
-                            let previous_target = this.seek_source.as_ref().and_then(android::PositionSnapshot::take_seek_request);
-                            let target = if let Some(audio) = &this.audio {
-                                let current_target = audio.take_seek_request();
-                                if current_target.is_some() {
-                                    this.playback_requested = audio.playback_requested();
-                                }
-                                // Retain the old state until Java has replaced its
-                                // media item, so presses during loading are not lost.
-                                if audio.confirmed_position().is_some() {
-                                    this.seek_source = None;
-                                }
-                                current_target.or(previous_target)
-                            } else {
-                                previous_target
-                            };
-                            if let Some(target) = target {
-                                this.seek_to(target);
-                                this.finish_seek(cx);
-                            }
-                        }
-                        if this.refresh_playback_state() {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        let mut session = Self::new(speed, position_updates);
-        session.refresh_task = Some(refresh_task);
-        session.position_task = Some(position_task);
-        session.save_speed = save_speed;
-        session.origin = Some((locator.clone(), library.clone()));
+    fn create(locator: BookLocator, library: LibraryClient, resolved: Option<OpenedAudiobook>, requested_position: Option<u64>, speed: f64, save_speed: SaveSpeed, cx: &mut Context<Self>) -> Self {
         let status_library = library.clone();
         let status_hash = locator.book_id();
+        let mut session = Self::with_source(
+            Audiobook {
+                cover_task: None,
+                restore_cover: Vec::new(),
+                #[cfg(target_os = "android")]
+                stopped_position: None,
+                #[cfg(target_os = "android")]
+                seek_source: None,
+                #[cfg(target_os = "android")]
+                release: None,
+                audio: AudioSource::default(),
+                save_speed,
+                pending_seek: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                tracks: Vec::new(),
+                origin: (locator, library),
+                book: None,
+                position: Duration::ZERO,
+                read_status: Default::default(),
+                rate: speed,
+                #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+                last_saved_position: None,
+            },
+            cx,
+        );
+        session.observe_running(resolved.is_some(), cx);
         cx.spawn(async move |this, cx| {
             if let Ok(detail) = status_library.book_detail(status_hash).await {
                 let _ = this.update(cx, |this, cx| {
-                    this.read_status.completed.extend(detail.chapter_read_status.completed);
+                    this.source.read_status.completed.extend(detail.chapter_read_status.completed);
                     cx.notify();
                 });
             }
         })
         .detach();
         if let Some(resolved) = resolved {
-            session.start_load(locator, library, Some(resolved), initial_target, cx);
+            session.start_load(Some(resolved), requested_position, cx);
         }
         session
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn advance_track_if_finished(&mut self, cx: &mut Context<Self>) {
-        if !self.playback_requested || !self.audio.as_ref().is_some_and(AudioEngine::finished) {
-            return;
-        }
-        let Some(current) = &self.active_track else { return };
-        let Some(next) = self.tracks.iter().find(|track| track.start_ms == current.end_ms).cloned() else { return };
-        self.position = Duration::from_millis(next.start_ms);
+    fn audio_changed(&mut self, _: (), _cx: &mut Context<Self>) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.advance_track_if_finished(_cx);
         #[cfg(target_os = "android")]
-        if let Some(audio) = &self.audio {
-            audio.stop();
+        {
+            let previous_target = self.source.seek_source.as_ref().and_then(android::PositionSnapshot::take_seek_request);
+            let target = if let Some(audio) = &self.backend {
+                let current_target = audio.take_seek_request();
+                // Retain the old state until Java has replaced its
+                // media item, so presses during loading are not lost.
+                if audio.confirmed_position().is_some() {
+                    self.source.seek_source = None;
+                }
+                current_target.or(previous_target)
+            } else {
+                previous_target
+            };
+            if let Some(target) = target {
+                self.seek_to(target);
+                self.finish_seek(_cx);
+            }
         }
-        self.audio.take();
-        if let Some(control) = self.stream_control.take() {
-            control.cancel();
+        if let (Some(audio), Some(book)) = (&self.backend, &self.source.book) {
+            self.source.position = clamp_position(self.track_offset().saturating_add(audio.position()), book.duration);
         }
-        self.active_track = None;
-        self.observed_playing = false;
-        self.observed_buffering = false;
-        self.ensure_source(cx);
+        self.update_chapter_read_status();
+        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+        if let Some(audio) = &self.backend {
+            self.source.rate = audio.rate();
+        }
+        true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn load_source_at(&mut self, mut source: AudiobookSource, initial_position: Duration, cx: &mut Context<Self>) {
-        self.stream_control = source.stream_control.clone();
-        self.active_track = source.track.clone();
-        self.tracks = source.cached_metadata.as_ref().map(|metadata| metadata.tracks.clone()).unwrap_or_default();
-        if let Some(control) = &self.stream_control {
-            control.set_paused(!self.playback_requested);
+    fn advance_track_if_finished(&mut self, cx: &mut Context<Self>) {
+        if !self.is_running() || !self.backend.as_ref().is_some_and(AudioEngine::finished) {
+            return;
+        }
+        let next = self.source.audio.track.as_ref().and_then(|current| self.source.tracks.iter().find(|track| track.start_ms == current.end_ms)).cloned();
+        if let Some(next) = next {
+            self.source.position = Duration::from_millis(next.start_ms);
+            self.detach_track();
+        } else {
+            self.observe_running(false, cx);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_audio(&mut self, opening: PlaybackOpening, cx: &mut Context<Self>) -> impl Future<Output = Result<(AudiobookBook, AudioEngine), PlaybackError>> + use<> {
+        #[cfg(target_os = "android")]
+        let initial_position = Duration::from_millis(opening.position_ms);
+        let mut source = opening.content;
+        self.source.audio.control = source.stream_control.clone();
+        self.source.audio.track = opening.track.clone();
+        self.source.tracks = opening.metadata.as_ref().map(|metadata| metadata.tracks.clone()).unwrap_or_default();
+        if let Some(control) = &self.source.audio.control {
+            control.set_paused(!self.is_running());
         }
         self.error = None;
         cx.notify();
 
         #[cfg(target_os = "android")]
-        let position_updates = self.position_updates.clone();
-        let work = cx.background_executor().spawn(async move {
+        let persistence = self.source.origin.clone();
+        cx.background_executor().spawn(async move {
             let _opening = OpeningTiming::new("load_source");
             let metadata_timing = OpeningTiming::new("metadata_read");
-            let metadata = source.cached_metadata.take().ok_or("Audiobook metadata is not yet available")?;
+            let metadata = opening.metadata.ok_or("Audiobook metadata is not yet available")?;
             let book = Self::book_from_metadata(metadata);
             #[cfg(target_os = "android")]
-            let track_start = source.track.as_ref().map(|track| Duration::from_millis(track.start_ms)).unwrap_or_default();
-            let track_duration = source.track.as_ref().map(|track| Duration::from_millis(track.end_ms - track.start_ms)).unwrap_or(book.duration);
+            let track_start = opening.track.as_ref().map(|track| Duration::from_millis(track.start_ms)).unwrap_or_default();
+            let track_duration = opening.track.as_ref().map(|track| Duration::from_millis(track.end_ms - track.start_ms)).unwrap_or(book.duration);
             #[cfg(target_os = "android")]
             let track_position = initial_position.saturating_sub(track_start).min(track_duration);
             drop(metadata_timing);
@@ -513,41 +419,38 @@ impl PlaybackSession {
             source.reader.seek(SeekFrom::Start(0)).map_err(|error| PlaybackError::operation(error).context("Could not rewind M4B"))?;
             drop(rewind_timing);
             #[cfg(target_os = "android")]
-            let audio = AudioEngine::open(source.reader, source.playback_file, source.stream_control, &book, source.track.as_ref(), track_position, position_updates)?;
+            let audio = AudioEngine::open(source.reader, source.playback_file, source.stream_control, &book, persistence.0.clone(), opening.track.as_ref(), track_position, move |position, progress| {
+                save_position(&persistence, position, progress);
+            })?;
             #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
             let audio = AudioEngine::open(source.reader, track_duration, source.stream_control).map_err(|error| PlaybackError::operation(error).context("Could not open audiobook audio"))?;
             Ok::<_, PlaybackError>((book, audio))
-        });
-        self.load_task = Some(cx.spawn(async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_load(result, initial_position);
-                if this.audio.is_none() {
-                    this.ensure_source(cx);
-                }
-                cx.notify();
-            });
-        }));
+        })
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn load_source_at(&mut self, source: BrowserAudiobook, initial: Duration, cx: &mut Context<Self>) {
+    fn prepare_audio(&mut self, opening: PlaybackOpening, _cx: &mut Context<Self>) -> impl Future<Output = Result<(AudiobookBook, AudioEngine), PlaybackError>> + use<> {
+        let initial = Duration::from_millis(opening.position_ms);
+        let source = opening.content;
         let result = (|| {
-            let book = Self::book_from_metadata(source.metadata.clone());
-            let audio = AudioEngine::open(source, &book, initial, self.position_updates.clone())?;
+            let book = Self::book_from_metadata(source.source.metadata.clone());
+            let persistence = self.source.origin.clone();
+            let audio = AudioEngine::open(source, &book, initial, move |position, progress| {
+                save_position(&persistence, position, progress);
+            })?;
             Ok((book, audio))
         })();
-        self.finish_load(result, initial);
-        cx.notify();
+        std::future::ready(result)
     }
 
-    fn start_load(&mut self, locator: BookLocator, library: LibraryClient, resolved: Option<ResolvedBook>, initial_target: Option<String>, cx: &mut Context<Self>) {
-        self.source_pending = true;
+    fn start_load(&mut self, resolved: Option<OpenedAudiobook>, requested_position: Option<u64>, cx: &mut Context<Self>) {
+        self.source.audio = AudioSource::default();
+        let (locator, library) = self.source.origin.clone();
         let book_id = locator.book_id();
         #[cfg(not(target_arch = "wasm32"))]
-        if self.restore_cover.is_empty() {
+        if self.source.restore_cover.is_empty() {
             let cover_library = library.clone();
-            self.cover_task = Some(cx.spawn(async move |this, cx| {
+            self.source.cover_task = Some(cx.spawn(async move |this, cx| {
                 if let Ok(Some(bytes)) = cover_library.thumbnail(book_id, ThumbnailResolution::Browse).await {
                     let _ = this.update(cx, |session, cx| {
                         if session.apply_cover(bytes) {
@@ -557,117 +460,52 @@ impl PlaybackSession {
                 }
             }));
         }
-        self.resolve_task = Some(cx.spawn(async move |this, cx| {
+        self.source.audio.task = Some(cx.spawn(async move |this, cx| {
             let result = async {
-                let position_timing = OpeningTiming::new("saved_position_read");
-                let saved_position = library.reading_position(book_id).await.map_err(|error| PlaybackError::operation(error).context("Could not load audiobook position"))?;
-                drop(position_timing);
-                let requested_position = initial_target.as_deref().and_then(book_model::audiobook_toc_position);
-                let saved_position = saved_position.as_deref().and_then(book_model::audiobook_position_millis);
-                let initial_position = Duration::from_millis(requested_position.or(saved_position).unwrap_or(0));
-                #[cfg(not(target_arch = "wasm32"))]
-                let cached_metadata = match library.audiobook_playback_metadata(book_id).await {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        log::warn!("Cached audiobook metadata unavailable: {error}");
-                        None
-                    }
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                let selected_track = cached_metadata.as_ref().filter(|metadata| metadata.format == book_model::BookFormat::Mp3Folder).and_then(|metadata| {
-                    let position = initial_position.as_millis() as u64;
-                    metadata
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .find(|(_, track)| position >= track.start_ms && position < track.end_ms)
-                        .or_else(|| metadata.tracks.last().map(|track| (metadata.tracks.len() - 1, track)))
-                        .map(|(index, track)| (index, track.clone()))
-                });
-                #[cfg(not(target_arch = "wasm32"))]
-                let resolved = if let Some((index, _)) = &selected_track {
-                    library.resolve_audiobook_track(book_id, *index).await.map_err(PlaybackError::operation)?
-                } else {
-                    match resolved {
-                        Some(resolved) => resolved,
-                        None => library.resolve_book(book_id).await.map_err(PlaybackError::operation)?,
-                    }
-                };
-                #[cfg(target_arch = "wasm32")]
-                let resolved = match resolved {
-                    Some(resolved) => resolved,
-                    None => library.resolve_book(book_id).await.map_err(PlaybackError::operation)?,
-                };
-                let resolved = match resolved {
-                    ResolvedBook::Audiobook(book) => book,
-                    ResolvedBook::Document(_) | ResolvedBook::Pdf(_) => return Err("expected an audiobook".into()),
-                };
-                #[cfg(not(target_arch = "wasm32"))]
-                let mut source = AudiobookSource::new(resolved.reader);
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    source.stream_control = resolved.stream_control;
-                    source.track = selected_track.map(|(_, track)| track);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    source.cached_metadata = cached_metadata;
-                }
-                #[cfg(target_arch = "wasm32")]
-                let source = resolved;
-                #[cfg(target_os = "android")]
-                let source = AudiobookSource { playback_file: resolved.playback_file, ..source };
-                Ok::<_, PlaybackError>((source, initial_position))
+                let opening_timing = OpeningTiming::new("playback_open");
+                let opening = library.open_playback(book_id, requested_position, resolved).await.map_err(PlaybackError::operation)?;
+                drop(opening_timing);
+                let initial = Duration::from_millis(opening.position_ms);
+                let work = this.update(cx, |this, cx| this.prepare_audio(opening, cx)).map_err(PlaybackError::operation)?;
+                Ok::<_, PlaybackError>((work.await?, initial))
             }
             .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok((source, initial_position)) => this.load_source_at(source, initial_position, cx),
-                Err(error) => {
-                    this.source_pending = false;
-                    this.playback_requested = false;
-                    this.pending_seek = None;
-                    #[cfg(target_os = "android")]
-                    if this.seek_source.take().is_some() {
-                        android::stop_detached_service();
-                    }
-                    this.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned());
-                    cx.notify();
-                }
+            let _ = this.update(cx, |this, cx| {
+                this.source.audio.task = None;
+                this.finish_load(result, cx);
+                this.ensure_source(cx);
+                cx.notify();
             });
         }));
     }
 
-    fn finish_load(&mut self, result: Result<(AudiobookBook, AudioEngine), PlaybackError>, _initial_position: Duration) {
-        if self.stopped {
+    fn finish_load(&mut self, result: Result<((AudiobookBook, AudioEngine), Duration), PlaybackError>, cx: &mut Context<Self>) {
+        if !self.is_active() {
             return;
         }
-        self.source_pending = false;
         match result {
-            Ok((mut book, mut audio)) => {
-                book.cover = Self::cover_image(&self.restore_cover);
+            Ok(((mut book, mut audio), _initial_position)) => {
+                book.cover = Self::cover_image(&self.source.restore_cover);
                 #[cfg(target_os = "android")]
-                if let Some(target) = self.seek_source.as_ref().and_then(android::PositionSnapshot::take_seek_request) {
-                    self.pending_seek = Some(target);
+                if let Some(target) = self.source.seek_source.as_ref().and_then(android::PositionSnapshot::take_seek_request) {
+                    self.source.pending_seek = Some(target);
                 }
-                let pending_seek = self.pending_seek.take();
+                let pending_seek = self.source.pending_seek.take();
                 #[cfg(not(target_arch = "wasm32"))]
-                if let (Some(track), Some(position)) = (&self.active_track, pending_seek) {
+                if let (Some(track), Some(position)) = (&self.source.audio.track, pending_seek) {
                     let millis = position.as_millis() as u64;
                     if millis < track.start_ms || (millis >= track.end_ms && position < book.duration) {
-                        self.position = position;
-                        self.pending_seek = Some(position);
-                        self.book = Some(Arc::new(book));
+                        self.source.position = position;
+                        self.source.pending_seek = Some(position);
+                        self.source.book = Some(Arc::new(book));
                         return;
                     }
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                let track_start = self.active_track.as_ref().map(|track| Duration::from_millis(track.start_ms)).unwrap_or_default();
+                let track_start = self.track_offset();
                 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
                 let initial_position = pending_seek.unwrap_or(_initial_position).min(book.duration).saturating_sub(track_start);
-                #[cfg(target_os = "android")]
-                let initial_position = pending_seek.map(|position| position.min(book.duration).saturating_sub(track_start)).unwrap_or_default();
-                #[cfg(target_arch = "wasm32")]
-                let initial_position = pending_seek.unwrap_or(Duration::ZERO).min(book.duration);
+                #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+                let initial_position = pending_seek.unwrap_or_default().min(book.duration).saturating_sub(track_start);
                 if (!initial_position.is_zero() || pending_seek.is_some())
                     && let Err(error) = audio.seek_to(initial_position)
                 {
@@ -676,364 +514,95 @@ impl PlaybackSession {
                 }
                 // The saved speed is applied before playback is heard, so a book
                 // never starts at 1× and then jumps.
-                if let Ok(tempo) = tempo_for(self.rate)
+                if let Ok(tempo) = tempo_for(self.source.rate)
                     && let Err(error) = audio.set_tempo(tempo)
                 {
                     self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned());
                 }
-                if self.playback_requested {
-                    audio.play();
-                }
-                #[cfg(target_os = "android")]
-                if !self.playback_requested {
-                    audio.prepare_paused();
-                }
-                #[cfg(not(target_arch = "wasm32"))]
                 let audio_position = track_start.saturating_add(audio.position());
-                #[cfg(target_arch = "wasm32")]
-                let audio_position = audio.position();
-                self.position = clamp_position(audio_position, book.duration);
+                self.source.position = clamp_position(audio_position, book.duration);
                 if let Some(error) = audio.take_error() {
                     self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned());
                 }
                 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
                 {
-                    self.last_saved_position = Some(self.position);
+                    self.source.last_saved_position = Some(self.source.position);
                 }
-                self.audio = Some(audio);
+                let events = audio.events();
+                self.connect(audio, events, cx, Self::audio_changed);
                 #[cfg(target_os = "android")]
                 if let Some(cover) = &book.cover {
-                    if let Some(audio) = &self.audio {
+                    if let Some(audio) = &self.backend {
                         if let Err(error) = audio.set_artwork(cover.bytes()) {
                             log::warn!("Could not restore Android audiobook artwork: {error}");
                         }
                     }
                 }
-                self.book = Some(Arc::new(book));
+                self.source.book = Some(Arc::new(book));
             }
             Err(error) => {
-                self.playback_requested = false;
-                self.pending_seek = None;
+                self.source.pending_seek = None;
                 #[cfg(target_os = "android")]
-                if self.seek_source.take().is_some() {
+                if self.source.seek_source.take().is_some() {
                     android::stop_detached_service();
                 }
-                self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned());
+                self.fail(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)));
             }
         }
-    }
-
-    pub(super) fn new(rate: f64, position_updates: async_channel::Sender<PlaybackPosition>) -> Self {
-        Self {
-            refresh_task: None,
-            cover_task: None,
-            restore_cover: Vec::new(),
-            position_task: None,
-            #[cfg(target_os = "android")]
-            stopped_position: None,
-            #[cfg(target_os = "android")]
-            seek_source: None,
-            #[cfg(target_os = "android")]
-            release: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            stream_control: None,
-            resolve_task: None,
-            load_task: None,
-            save_speed: |_, _| {},
-            playback_requested: true,
-            pending_seek: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            active_track: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            tracks: Vec::new(),
-            origin: None,
-            source_pending: false,
-            stopped: false,
-            book: None,
-            audio: None,
-            position: Duration::ZERO,
-            read_status: Default::default(),
-            rate,
-            observed_playing: false,
-            observed_buffering: false,
-            shown: (Duration::ZERO, false, false, rate, None),
-            error: None,
-            sleep: None,
-            position_updates,
-            #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-            last_saved_position: None,
-        }
-    }
-
-    pub fn stop_playback(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(control) = &self.stream_control {
-            control.cancel();
-        }
-        self.resolve_task.take();
-        self.load_task.take();
-        self.cover_task.take();
-        if self.stopped {
-            return;
-        }
-        #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-        if let Some(audio) = &self.audio {
-            audio.pause();
-            self.position = self.track_offset().saturating_add(audio.last_confirmed_position());
-        }
-        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
-        if let Some(audio) = &self.audio {
-            audio.stop();
-        }
-        #[cfg(target_arch = "wasm32")]
-        if let Some(audio) = &self.audio {
-            self.position = audio.last_confirmed_position();
-        }
-        #[cfg(target_os = "android")]
-        if let Some(audio) = &self.audio {
-            self.stopped_position = Some(audio.position_snapshot());
-            self.release = Some(audio.release_completion());
-        }
-        self.audio.take();
-        self.persist_position(true);
-        #[cfg(target_os = "android")]
-        if self.seek_source.take().is_some() && self.audio.is_none() {
-            android::stop_detached_service();
-        }
-        self.stopped = true;
-        self.playback_requested = false;
-        self.pending_seek = None;
-        self.sleep = None;
-        self.observed_playing = false;
     }
 
     /// Release decoder, network reads and ALSA before the Kobo powers down its radios.
     /// Retain the book and confirmed position for an explicit Play after waking.
     #[cfg(feature = "kobo")]
     pub fn prepare_sleep(&mut self, cx: &mut Context<Self>) {
-        if self.stopped {
+        if !self.is_active() {
             return;
         }
-        self.stop_playback();
-        self.stream_control = None;
-        self.source_pending = false;
-        self.observed_buffering = false;
-        self.stopped = false;
+        self.stop();
+        self.observe_running(false, cx);
         cx.notify();
     }
 
-    #[cfg(feature = "kobo")]
-    fn kobo_refresh_delay(&self) -> Option<Duration> {
-        if self.playback_requested || self.is_playing() || self.source_pending || self.audio.as_ref().is_some_and(|audio| audio.confirmed_position().is_none()) {
-            return Some(Duration::from_millis(250));
-        }
-        self.sleep.and_then(SleepPlan::deadline).map(|deadline| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(60)))
-    }
-
-    /// Stop all producers, close the position queue, and await its final write.
-    /// Used before deleting the originating library and during normal shutdown.
+    /// Stop producers and save their final confirmed position before deletion or shutdown.
     pub fn stop_and_flush(&mut self) -> Pin<Box<dyn Future<Output = Result<(), PlaybackError>>>> {
-        self.stop_playback();
+        self.stop();
+        let origin = self.source.origin.clone();
+        let duration = self.source.book.as_ref().map(|book| book.duration);
         #[cfg(not(target_os = "android"))]
-        self.position_updates.close();
-        let task = self.position_task.take();
+        let position = Some(self.source.position);
         #[cfg(target_os = "android")]
-        let release = self.release.take();
+        let release = self.source.release.take();
         #[cfg(target_os = "android")]
-        let updates = self.position_updates.clone();
+        let snapshot = self.source.stopped_position.clone();
         Box::pin(async move {
             #[cfg(target_os = "android")]
-            {
-                if let Some(release) = release {
-                    if let Err(error) = release.await {
-                        if let Some(task) = task {
-                            task.detach();
-                        }
-                        return Err(error);
-                    }
-                }
-                updates.close();
+            if let Some(release) = release {
+                release.await?;
             }
-            match task {
-                Some(task) => task.await,
-                None => Ok(()),
+            #[cfg(target_os = "android")]
+            let position = snapshot.and_then(|snapshot| snapshot.saved_position());
+            let (locator, library) = origin;
+            if let (Some(duration), Some(position)) = (duration, position) {
+                library.update_reading_position(locator.book_id(), position_update(position, playback_progress(position, duration))).await.map_err(PlaybackError::operation)?;
             }
+            Ok(())
         })
     }
 
-    /// The playback state as the dock displays it. The refresh loop notifies
-    /// only when this changes, so ticks that would redraw identical pixels
-    /// draw nothing.
-    fn shown_state(&self) -> ShownState {
-        (shown_position(self.position), self.observed_playing, self.observed_buffering, self.rate, self.sleep_label())
+    pub fn is_buffering(&self) -> bool {
+        self.backend.as_ref().is_some_and(AudioEngine::is_buffering)
     }
 
-    pub(super) fn refresh_playback_state(&mut self) -> bool {
-        #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-        if let Some(audio) = &mut self.audio {
-            audio.refresh_output();
-        }
-        if let (Some(audio), Some(book)) = (&self.audio, &self.book) {
-            #[cfg(not(target_arch = "wasm32"))]
-            let position = self.track_offset().saturating_add(audio.position());
-            #[cfg(target_arch = "wasm32")]
-            let position = audio.position();
-            self.position = clamp_position(position, book.duration);
-        }
-        let chapters_changed = self.update_chapter_read_status();
-        let playing = self.is_playing();
-        #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-        if self.audio.as_ref().is_some_and(AudioEngine::take_output_lost) {
-            self.playback_requested = false;
-            if let Some(control) = &self.stream_control {
-                control.set_paused(true);
-            }
-        }
-        if self.observed_playing && !playing && !self.is_buffering() {
-            self.playback_requested = false;
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(control) = &self.stream_control {
-                control.set_paused(true);
-            }
-        }
-        self.observed_playing = playing;
-        self.observed_buffering = self.is_buffering();
-        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
-        if let Some(audio) = &self.audio {
-            self.rate = audio.rate();
-        }
-        let error = self.audio.as_ref().and_then(AudioEngine::take_error);
-        let has_error = error.is_some();
-        if let Some(error) = error {
+    pub(super) fn choose_audiobook_sleep(&mut self, choice: SleepChoice, cx: &mut Context<Self>) {
+        if let Err(error) = self.choose_sleep(choice, self.source.book.as_ref().map(|_| self.active_chapter_index()), cx) {
             self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned());
         }
-        let slept = self.tick_sleep_timer();
-        self.persist_position(has_error);
-        // Compared with what was last shown rather than with the start of this
-        // tick: the sleep countdown runs on the wall clock, even while paused.
-        let shown = self.shown_state();
-        let changed = shown != self.shown;
-        self.shown = shown;
-        has_error || slept || changed || chapters_changed
-    }
-
-    pub fn is_buffering(&self) -> bool {
-        self.audio.as_ref().is_some_and(AudioEngine::is_buffering)
-    }
-
-    #[cfg(not(target_os = "android"))]
-    pub(super) fn tick_sleep_timer(&mut self) -> bool {
-        let Some(plan) = self.sleep else { return false };
-        let chapters = self.book.as_ref().map(|book| book.chapters.as_slice()).unwrap_or_default();
-        let remaining = sleep_remaining(plan, self.position, chapters, Instant::now(), self.rate);
-        if let Some(audio) = &self.audio {
-            audio.set_volume(sleep_gain(remaining));
-        }
-        if !remaining.is_zero() {
-            return false;
-        }
-        self.sleep = None;
-        self.pause();
-        if let Some(audio) = &self.audio {
-            audio.set_volume(1.0);
-        }
-        true
-    }
-
-    /// Android's service owns the timer while the activity is suspended.
-    #[cfg(target_os = "android")]
-    pub(super) fn tick_sleep_timer(&mut self) -> bool {
-        if let Some((deadline, chapter_end)) = self.audio.as_ref().and_then(AudioEngine::take_sleep_reset) {
-            self.sleep = deadline.map(SleepPlan::Until).or_else(|| {
-                let end = chapter_end?;
-                self.book.as_ref()?.chapters.iter().position(|chapter| chapter.end() == end).map(SleepPlan::EndOfChapter)
-            });
-        }
-        if self.audio.as_ref().is_some_and(AudioEngine::take_sleep_finished) {
-            self.sleep = None;
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn sleep_label(&self) -> Option<SharedString> {
-        self.sleep.map(|plan| plan.label(Instant::now()))
-    }
-
-    pub(super) fn choose_sleep(&mut self, choice: SleepChoice, cx: &mut Context<Self>) {
-        self.set_sleep(choice.plan(self.active_chapter_index()));
         cx.notify();
     }
 
-    fn set_sleep(&mut self, plan: Option<SleepPlan>) {
-        #[cfg(target_os = "android")]
-        if let Some(audio) = &self.audio {
-            let deadline = match plan {
-                Some(SleepPlan::Until(deadline)) => Some(deadline.saturating_duration_since(Instant::now())),
-                _ => None,
-            };
-            let chapter_end = match plan {
-                Some(SleepPlan::EndOfChapter(index)) => self.book.as_ref().and_then(|book| book.chapters.get(index)).map(|chapter| chapter.end()),
-                _ => None,
-            };
-            if let Err(error) = audio.set_sleep(deadline, chapter_end) {
-                self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned());
-                return;
-            }
-        }
-        #[cfg(not(target_os = "android"))]
-        if let Some(audio) = &self.audio {
-            audio.set_volume(1.0);
-        }
-        self.sleep = plan;
-    }
-
-    pub(super) fn pause(&mut self) {
-        if self.stopped {
-            return;
-        }
-        if let Some(audio) = &self.audio {
-            #[cfg(not(target_os = "android"))]
-            audio.pause();
-            #[cfg(target_os = "android")]
-            if let Err(error) = audio.pause() {
-                self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned());
-                return;
-            }
-        }
-        self.playback_requested = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(control) = &self.stream_control {
-            control.set_paused(true);
-        }
-        self.persist_position(true);
-    }
-
-    pub(super) fn toggle_playback(&mut self) {
-        if self.stopped {
-            return;
-        }
-        let Some(audio) = self.audio.as_mut() else {
-            self.playback_requested = !self.playback_requested;
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(control) = &self.stream_control {
-                control.set_paused(!self.playback_requested);
-            }
-            return;
-        };
-        match audio.toggle() {
-            Ok(()) => {
-                self.playback_requested = audio.is_playing() || audio.is_buffering();
-                self.error = None;
-                self.persist_position(true);
-            }
-            Err(error) => self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned()),
-        }
-    }
-
     pub(super) fn seek_by(&mut self, seconds: f64) {
-        let Some(book) = &self.book else { return };
-        let position = relative_seek_position(self.position, seconds, book.duration);
+        let Some(book) = &self.source.book else { return };
+        let position = relative_seek_position(self.source.position, seconds, book.duration);
         self.seek_to(position);
     }
 
@@ -1044,60 +613,38 @@ impl PlaybackSession {
     fn seek_to_inner(&mut self, position: Duration, persist: bool) {
         self.update_chapter_read_status();
         if persist {
-            self.persist_position(true);
+            self.source.persist_position(self.backend.as_ref(), true);
         }
-        if self.stopped {
+        if !self.is_active() {
             return;
         }
-        if self.audio.is_none() {
-            let position = self.book.as_ref().map(|book| clamp_position(position, book.duration)).unwrap_or(position);
-            self.pending_seek = Some(position);
-            if self.book.is_some() {
-                self.position = position;
-                if persist {
-                    self.persist_position(true);
-                }
-            }
-            return;
-        }
-        let Some(book) = &self.book else { return };
-        let position = clamp_position(position, book.duration);
+        let position = self.source.book.as_ref().map(|book| clamp_position(position, book.duration)).unwrap_or(position);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(track) = &self.active_track {
+        if self.backend.is_some()
+            && let Some(track) = &self.source.audio.track
+        {
             let millis = position.as_millis() as u64;
-            if millis < track.start_ms || (millis >= track.end_ms && position < book.duration) {
+            if millis < track.start_ms || (millis >= track.end_ms && self.source.book.as_ref().is_some_and(|book| position < book.duration)) {
+                self.detach_track();
                 #[cfg(target_os = "android")]
-                if let Some(audio) = &self.audio {
-                    self.seek_source = Some(audio.position_snapshot());
-                    audio.stop_for_seek();
+                if persist && let Some(book) = &self.source.book {
+                    save_position(&self.source.origin, position, playback_progress(position, book.duration));
                 }
-                self.audio.take();
-                if let Some(control) = self.stream_control.take() {
-                    control.cancel();
-                }
-                self.active_track = None;
-                self.observed_playing = false;
-                self.observed_buffering = false;
-                self.position = position;
-                self.pending_seek = Some(position);
-                #[cfg(target_os = "android")]
-                if persist {
-                    let _ = self.position_updates.try_send(PlaybackPosition::new(position, playback_progress(position, book.duration)));
-                }
-                if persist {
-                    self.persist_position(true);
-                }
-                return;
             }
         }
-        let Some(audio) = self.audio.as_ref() else { return };
-        #[cfg(not(target_arch = "wasm32"))]
-        let engine_position = position.saturating_sub(self.track_offset());
-        #[cfg(target_arch = "wasm32")]
-        let engine_position = position;
-        match audio.seek_to(engine_position) {
-            Ok(()) => self.position = position,
-            Err(error) => self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned()),
+        if let Some(audio) = &self.backend {
+            match audio.seek_to(position.saturating_sub(self.track_offset())) {
+                Ok(()) => self.source.position = position,
+                Err(error) => self.error = Some(ui_components::user_facing_error(&error, text!(audiobook::playback_failed)).to_owned()),
+            }
+        } else {
+            self.source.pending_seek = Some(position);
+            if self.source.book.is_some() {
+                self.source.position = position;
+                if persist {
+                    self.source.persist_position(None, true);
+                }
+            }
         }
     }
 
@@ -1125,35 +672,27 @@ impl PlaybackSession {
     }
 
     pub(super) fn finish_scrub(&mut self, cx: &mut Context<Self>) {
-        self.persist_position(true);
+        self.source.persist_position(self.backend.as_ref(), true);
         cx.notify();
     }
 
     pub(super) fn previous_chapter(&mut self, cx: &mut Context<Self>) {
-        if let Some(position) = self.book.as_ref().map(|book| previous_chapter_position(&book.chapters, self.position)) {
+        if let Some(position) = self.source.book.as_ref().map(|book| previous_chapter_position(&book.chapters, self.source.position)) {
             self.seek_to(position);
         }
         self.finish_seek(cx);
     }
 
     pub(super) fn next_chapter(&mut self, cx: &mut Context<Self>) {
-        if let Some(position) = self.book.as_ref().map(|book| next_chapter_position(&book.chapters, self.position, book.duration)) {
+        if let Some(position) = self.source.book.as_ref().map(|book| next_chapter_position(&book.chapters, self.source.position, book.duration)) {
             self.seek_to(position);
-        }
-        self.finish_seek(cx);
-    }
-
-    /// Seeks to the start of a chapter picked from the chapter list.
-    pub(super) fn go_to_chapter(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(start) = self.book.as_ref().and_then(|book| book.chapters.get(index)).map(|chapter| chapter.start()) {
-            self.seek_to(start);
         }
         self.finish_seek(cx);
     }
 
     /// Seeks to a fraction of the current chapter, as a scrub on the progress bar.
     pub(super) fn seek_in_chapter(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        let target = self.book.as_ref().and_then(|book| book.chapters.get(self.active_chapter_index())).map(|chapter| chapter_position_at_fraction(chapter.start(), chapter.end(), fraction));
+        let target = self.source.book.as_ref().and_then(|book| book.chapters.get(self.active_chapter_index())).map(|chapter| chapter_position_at_fraction(chapter.start(), chapter.end(), fraction));
         if let Some(target) = target {
             self.seek_to(target);
         }
@@ -1167,7 +706,7 @@ impl PlaybackSession {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.audio.as_ref().is_some_and(AudioEngine::is_playing)
+        self.backend.as_ref().is_some_and(AudioEngine::is_playing)
     }
 
     /// Loading and buffering an explicitly started book also count as listening.
@@ -1176,123 +715,136 @@ impl PlaybackSession {
         self.transport_playing()
     }
 
-    /// Where playback is and how far through the book that is, in per cent —
-    /// live, for the playing book's detail page, which would otherwise show
-    /// the last position saved to the library.
-    pub fn listening_position(&self) -> Option<(Duration, f32)> {
-        let book = self.book.as_ref()?;
-        Some((self.position, playback_progress(self.position, book.duration)))
-    }
-
     pub fn chapter_read_status(&self) -> ChapterReadStatus {
-        self.read_status.clone()
+        self.source.read_status.clone()
     }
 
-    fn update_chapter_read_status(&mut self) -> bool {
-        let Some(book) = &self.book else { return false };
-        let target = book.chapters.get(self.active_chapter_index()).map(|chapter| audiobook_toc_target(chapter.start_ms));
-        let at_end = !book.duration.is_zero() && self.position >= book.duration;
-        if !at_end && self.read_status.active_target() == target.as_deref() {
-            return false;
+    fn update_chapter_read_status(&mut self) {
+        let Some(book) = &self.source.book else { return };
+        let target = book.chapters.get(self.active_chapter_index()).map(|chapter| BookLocation::Audiobook(chapter.start_ms));
+        let at_end = !book.duration.is_zero() && self.source.position >= book.duration;
+        if !at_end && self.source.read_status.active_target() == target.as_ref() {
+            return;
         }
-        let entries: Vec<_> = book.chapters.iter().map(|chapter| BookTocEntry { title: chapter.title.clone(), target: audiobook_toc_target(chapter.start_ms), children: Vec::new() }).collect();
-        self.read_status.update(&entries, target.as_deref(), at_end)
+        let entries: Vec<_> = book.chapters.iter().map(|chapter| BookTocEntry { title: chapter.title.clone(), target: BookLocation::Audiobook(chapter.start_ms), children: Vec::new() }).collect();
+        self.source.read_status.update(&entries, target.as_ref(), at_end);
     }
 
-    pub fn reset_chapter_read_status(&mut self, cx: &mut Context<Self>) {
-        self.reset_read_status(None, cx);
-    }
-
-    pub fn reset_chapter_read_status_at(&mut self, target: String, cx: &mut Context<Self>) {
-        self.reset_read_status(Some(target), cx);
-    }
-
-    fn reset_read_status(&mut self, target: Option<String>, cx: &mut Context<Self>) {
-        self.persist_position(true);
-        if self.position_updates.try_send(PlaybackPosition::ResetReadStatus { target: target.clone() }).is_err() {
-            self.error = Some(text!(audiobook::could_not_reset_read_status).into());
-        } else {
-            if let Some(target) = target {
-                self.read_status.completed.remove(&target);
-            } else {
-                self.read_status.reset();
-            }
-        }
+    pub fn reset_read_status(&mut self, cx: &mut Context<Self>) {
+        self.source.persist_position(self.backend.as_ref(), true);
+        let (locator, library) = &self.source.origin;
+        let operation = library.reset_read_status(locator.book_id());
+        library.save("reset audiobook read status", async move { operation.await.map(|_| ()) });
+        self.source.read_status.reset();
         cx.notify();
     }
 
     pub(super) fn active_chapter_index(&self) -> usize {
-        let Some(book) = &self.book else { return 0 };
-        active_chapter_index(&book.chapters, self.position)
+        let Some(book) = &self.source.book else { return 0 };
+        active_chapter_index(&book.chapters, self.source.position)
+    }
+}
+
+fn position_update(position: Duration, progress: f32) -> ReadingPositionUpdate {
+    ReadingPositionUpdate { position: BookLocation::Audiobook(position.as_millis() as u64), percent: progress, entry: None }
+}
+fn save_position((locator, library): &(BookLocator, LibraryClient), position: Duration, progress: f32) {
+    library.save("save audiobook position", library.update_reading_position(locator.book_id(), position_update(position, progress)));
+}
+
+impl PlaybackHost for PlaybackSession {
+    type Source = Audiobook;
+    fn playback(&mut self) -> &mut PlaybackSession {
+        self
+    }
+    fn prepare_playback(&mut self, cx: &mut Context<Self>) {
+        self.release_failed_source();
+        #[cfg(target_os = "android")]
+        {
+            self.source.stopped_position = None;
+        }
+        self.ensure_source(cx);
+    }
+    fn sync_playback(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(control) = &self.source.audio.control
+            && control.is_paused() == self.is_running()
+        {
+            control.set_paused(!self.is_running());
+        }
+        if let Some(book) = &self.source.book {
+            let chapter = self.active_chapter_index();
+            #[cfg(not(target_os = "android"))]
+            let remaining = book.chapters.get(chapter).map(|chapter| chapter.end().saturating_sub(self.source.position).div_f64(self.source.rate.max(0.01)));
+            #[cfg(target_os = "android")]
+            let remaining = {
+                let _ = book;
+                None
+            };
+            self.progress(chapter, remaining, cx);
+        }
+        self.source.persist_position(self.backend.as_ref(), !self.is_running());
+    }
+}
+
+impl Audiobook {
+    fn track_offset(&self) -> Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.audio.track.as_ref().map(|track| Duration::from_millis(track.start_ms)).unwrap_or_default()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Duration::ZERO
+        }
     }
 
-    #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
-    pub(super) fn persist_position(&mut self, force: bool) {
-        let Some(book) = &self.book else { return };
-        let position = match &self.audio {
-            Some(audio) => {
-                let Some(position) = audio.confirmed_position() else { return };
-                self.track_offset().saturating_add(position)
-            }
-            None => self.position,
+    fn confirmed_position(&self, backend: Option<&AudioEngine>) -> Option<Duration> {
+        if let Some(audio) = backend {
+            return audio.confirmed_position().map(|position| self.track_offset().saturating_add(position));
         }
-        .min(book.duration);
+        #[cfg(target_os = "android")]
+        if let Some(snapshot) = &self.stopped_position {
+            return Some(snapshot.last_position());
+        }
+        Some(self.position)
+    }
+    #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
+    pub(super) fn persist_position(&mut self, backend: Option<&AudioEngine>, force: bool) {
+        let Some(book) = &self.book else { return };
+        let Some(position) = self.confirmed_position(backend) else { return };
+        let position = position.min(book.duration);
         if !position_save_required(self.last_saved_position, position, force) {
             return;
         }
         let progress = playback_progress(position, book.duration);
-        if self.position_updates.try_send(PlaybackPosition::new(position, progress)).is_err() {
-            log::warn!("audiobook position persistence stopped");
-        }
+        save_position(&self.origin, position, progress);
         self.last_saved_position = Some(position);
     }
-
     #[cfg(any(target_os = "android", target_arch = "wasm32"))]
-    pub(super) fn persist_position(&mut self, _force: bool) {}
+    pub(super) fn persist_position(&mut self, _backend: Option<&AudioEngine>, _force: bool) {}
 }
 
-impl Drop for PlaybackSession {
-    fn drop(&mut self) {
-        if !self.stopped {
-            self.stop_playback();
-        }
-        // Ordinary view/session release must not cancel a queued final save.
+impl PlaybackSource for Audiobook {
+    type Backend = AudioEngine;
+
+    fn stopped(&mut self, backend: Option<&AudioEngine>) {
+        self.cover_task = None;
         #[cfg(not(target_os = "android"))]
-        self.position_updates.close();
-        if let Some(task) = self.position_task.take() {
-            task.detach();
+        if let Some(audio) = backend {
+            self.position = self.track_offset().saturating_add(audio.last_confirmed_position());
         }
-    }
-}
-
-#[cfg(all(test, feature = "kobo"))]
-mod kobo_power_tests {
-    use super::*;
-    use gpui::{AppContext, TestAppContext};
-
-    #[gpui::test]
-    fn sleep_releases_pending_work_but_keeps_explicit_resume_available(cx: &mut TestAppContext) {
-        let (updates, _) = async_channel::unbounded();
-        let session = cx.new(|_| PlaybackSession::new(1.0, updates));
-        session.update(cx, |session, cx| {
-            let control = AudioStreamControl::default();
-            session.stream_control = Some(control.clone());
-            session.position = Duration::from_secs(42);
-            session.source_pending = true;
-            assert!(session.prevents_idle_sleep());
-            session.prepare_sleep(cx);
-            assert!(control.is_cancelled());
-            assert!(!session.source_pending);
-            assert!(!session.stopped);
-            assert!(!session.playback_requested);
-            assert!(!session.prevents_idle_sleep());
-            assert_eq!(session.position, Duration::from_secs(42));
-            assert_eq!(session.kobo_refresh_delay(), None);
-            session.sleep = Some(SleepPlan::Until(Instant::now() + Duration::from_secs(120)));
-            assert_eq!(session.kobo_refresh_delay(), Some(Duration::from_secs(60)));
-            session.toggle_playback();
-            assert!(session.playback_requested);
-            assert_eq!(session.kobo_refresh_delay(), Some(Duration::from_millis(250)));
-        });
+        #[cfg(target_os = "android")]
+        if let Some(audio) = backend {
+            self.stopped_position = Some(audio.position_snapshot());
+            self.release = Some(audio.release_completion());
+        }
+        self.audio = AudioSource::default();
+        self.persist_position(None, true);
+        #[cfg(target_os = "android")]
+        if self.seek_source.take().is_some() {
+            android::stop_detached_service();
+        }
+        self.pending_seek = None;
     }
 }

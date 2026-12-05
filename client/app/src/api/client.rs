@@ -9,6 +9,7 @@ use library_management::management::ManagementClient;
 /// ```
 #[derive(Clone)]
 pub struct AppClient {
+    pub(crate) backend: std::sync::Arc<crate::app::AppBackend>,
     pub management: ManagementClient,
     pub account: AccountClient,
     pub preferences: app_preferences::Client,
@@ -18,6 +19,9 @@ pub struct AppClient {
 #[path = "../../tests/library_client/tests.rs"]
 mod library_client_tests;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "../../tests/app/preferences/annotation_export_tests.rs"]
-mod annotation_export_tests;
+impl AppClient {
+    /// Start background side effects after the host has accepted startup.
+    pub fn start_background(&self) {
+        self.backend.start_background();
+    }
+}

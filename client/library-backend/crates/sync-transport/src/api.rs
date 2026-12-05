@@ -1,6 +1,6 @@
 use crate::{PerformanceTrace, SyncRequestError};
 use client_platform_runtime::executor::timeout;
-use reqwest::{header, RequestBuilder, Url};
+use reqwest::{RequestBuilder, header};
 use std::time::Duration;
 use sync_common::http as wire;
 use sync_common::http::Contract;
@@ -34,36 +34,17 @@ pub(crate) async fn send_with_trace<T: Contract, R: Contract>(request: RequestBu
     result
 }
 
-#[derive(Clone, Debug)]
-pub struct SyncCredentials {
-    server_url: Url,
-    access_token: String,
-}
-
-impl SyncCredentials {
-    pub fn new(server_url: Url, access_token: impl Into<String>) -> Self {
-        Self { server_url, access_token: access_token.into() }
-    }
-
-    pub fn server_url(&self) -> &Url {
-        &self.server_url
-    }
-
-    pub fn access_token(&self) -> &str {
-        &self.access_token
-    }
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use axum::{
+        Router,
         body::Bytes,
         extract::Path,
         http::{HeaderMap, StatusCode},
         routing::post,
-        Router,
     };
+    use reqwest::Url;
 
     #[tokio::test]
     async fn sync_requests_preserve_recovery_statuses_and_codec_errors() {
@@ -97,9 +78,11 @@ mod tests {
     #[tokio::test]
     async fn sync_exchange_transports_compact_payloads_and_book_hashes() {
         use crate::exchange_changes;
+        use content_address::BookId;
+        use sync_common::LibraryId;
         use sync_common::{
-            BookId, ConflictRank, LibraryId, LibraryRevision, OpaquePublication, OpaqueStateEntry, PullStateResponse, PushMutationsResponse, ReplicaId, ReplicaSeq, StateAddress, StateDelivery, SyncCursor, SyncExchangeRequest,
-            SyncExchangeResponse, VersionKey, Versioned,
+            ConflictRank, LibraryRevision, OpaquePublication, OpaqueStateEntry, PullStateResponse, PushMutationsResponse, ReplicaId, ReplicaSeq, StateAddress, StateDelivery, SyncCursor, SyncExchangeRequest, SyncExchangeResponse,
+            VersionKey, Versioned,
         };
 
         let app = Router::new().route(
@@ -123,17 +106,24 @@ mod tests {
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let credentials = SyncCredentials::new(Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap(), "test-token");
+        let server_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let book = BookId::from_bytes([0xab; 32]);
         let state = Versioned {
             value: OpaqueStateEntry { address: StateAddress { kind: "reading_position".into(), entity_key: book.into(), entity_subkey: "epub".into() }, book: Some(book), bytes: (0..128 * 1024).map(|byte| byte as u8).collect() },
             version: VersionKey::new(1, ConflictRank::Update, ReplicaId::from_u128(1), ReplicaSeq::new(1).unwrap()),
         };
-        let response =
-            exchange_changes(&http_response::client(), &credentials, LibraryId::from_u128(3), ReplicaId::from_u128(1), vec![OpaquePublication { publisher_seq: ReplicaSeq::new(1).unwrap(), state: state.clone() }], SyncCursor::default())
-                .await
-                .unwrap();
+        let response = exchange_changes(
+            &http_response::client(),
+            &server_url,
+            "test-token",
+            LibraryId::from_u128(3),
+            ReplicaId::from_u128(1),
+            vec![OpaquePublication { publisher_seq: ReplicaSeq::new(1).unwrap(), state: state.clone() }],
+            SyncCursor::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.pull.mutations[0].state, state);
         assert_eq!(response.pull.next_cursor.generation, Some(LibraryId::from_u128(2)));
         server.abort();

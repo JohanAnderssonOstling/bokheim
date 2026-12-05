@@ -1,5 +1,6 @@
+use content_address::BookId;
 use library_database::{Database, ImportCommit};
-use sync_common::{BookId, ROOT_DIR_ID};
+use library_model::ROOT_DIR_ID;
 
 fn database() -> Database {
     let db = Database::open(":memory:").unwrap();
@@ -8,13 +9,12 @@ fn database() -> Database {
 }
 
 fn import() -> ImportCommit {
-    let hash = BookId::new(&"9".repeat(64));
+    let hash = BookId::from_bytes([0x99; 32]);
     ImportCommit {
         source_identity: None,
         byte_checksum: None,
         audiobook_content_hash: None,
         parent_id: ROOT_DIR_ID,
-        file_name: "book.epub".into(),
         format: book_model::BookFormat::Epub,
         book_id: hash,
         size_bytes: 10,
@@ -28,7 +28,7 @@ fn import() -> ImportCommit {
             },
             toc: vec![book_model::BookTocEntry { title: "Chapter".into(), target: "ch1".into(), children: vec![] }],
         }),
-        published: library_model::PublishedStagedBook { name: "book.epub".into(), relative_path: "/book.epub".into(), published: false, fingerprint: None },
+        published: library_model::PublishedStagedBook { physical_size_bytes: None, name: "book.epub".into(), relative_path: "/book.epub".into(), published: false, fingerprint: None },
         request_thumbnail: false,
         restore_paths: vec![],
     }
@@ -40,9 +40,7 @@ fn downloaded_book() -> (Database, BookId) {
     let db = database();
     let commit = import();
     let hash = commit.book_id;
-    db.commit_import(commit).unwrap();
-    db.sync_request_book_downloads(&[hash], library_model::TransferOrigin::UserInitiated).unwrap();
-    db.complete_local_book_request(&hash).unwrap();
+    db.commit_import(commit, None, None).unwrap();
     assert!(db.is_book_downloaded(&hash).unwrap(), "setup must leave the book downloaded");
     (db, hash)
 }

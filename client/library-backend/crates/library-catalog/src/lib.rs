@@ -1,13 +1,13 @@
 //! Shared catalog snapshots, hosted books checked against their hashes,
 //! and retained cover images. Downloads need no account.
 use client_platform_runtime::executor::run_blocking;
-use client_protocol::{BackendError, Failure};
-use content_address::BookId;
-use futures_util::StreamExt;
-use library_model::{CardKey, CatalogImportProgress};
+pub type CatalogError = Box<dyn std::error::Error + Send + Sync>;
+use content_address::{BookId, ContentHash};
+use futures_util::{Stream, StreamExt, TryStreamExt};
+use library_model::{CardKey, ImportProgress};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 use thumbnail_contract::{card_thumbnail_suffix, BROWSE_THUMBNAIL_WIDTH, THUMBNAIL_WIDTH};
 use web_time::Instant;
@@ -57,102 +57,74 @@ fn origin() -> String {
     std::env::var("BOKHEIM_CATALOG_ORIGIN").unwrap_or_else(|_| "https://catalogs.bokheim.se".into())
 }
 
-async fn in_catalog(hash: BookId) -> bool {
-    run_blocking(move || library_database::catalog::contains(CardKey::from(hash), Some(false)).unwrap_or(false)).await.unwrap_or(false)
+async fn in_catalog(hash: ContentHash) -> bool {
+    run_blocking(move || library_database::catalog::contains(CardKey(*hash.as_bytes()), Some(false)).unwrap_or(false)).await.unwrap_or(false)
 }
 
 /// The catalog book's file, after checking it is the book the catalog names.
-pub async fn download_book(hash: BookId) -> Result<Vec<u8>, BackendError> {
+pub async fn download_book(hash: ContentHash) -> Result<Vec<u8>, CatalogError> {
     download_book_with_progress(hash, &|_| {}).await
 }
 
-pub async fn download_book_with_progress(hash: BookId, progress: &impl Fn(CatalogImportProgress)) -> Result<Vec<u8>, BackendError> {
+pub async fn download_book_with_progress(hash: ContentHash, progress: &impl Fn(ImportProgress)) -> Result<Vec<u8>, CatalogError> {
     if !in_catalog(hash).await {
-        return Err(BackendError::classified(Failure::NotFound, "the book is not in the catalog"));
+        return Err(CatalogError::from(operation_failure::OperationError::classified(operation_failure::Failure::NotFound, "the book is not in the catalog")));
     }
     let url = format!("{}/books/{hash}.epub", origin());
     let bytes = download_with_progress(&url, progress).await?;
-    progress(CatalogImportProgress::Importing);
+    progress(ImportProgress::Importing { name: String::new() });
     run_blocking(move || {
-        if Some(content_address::hash_reader(&mut bytes.as_slice())?) != hash.content_hash() {
-            return Err(BackendError::classified(Failure::UnreadableBook, "the downloaded book differs from the catalog's"));
+        if content_address::hash_reader(&mut bytes.as_slice())? != hash {
+            return Err(CatalogError::from(operation_failure::OperationError::classified(operation_failure::Failure::UnreadableBook, "the downloaded book differs from the catalog's")));
         }
         Ok(bytes)
     })
-    .await
-    .map_err(BackendError::operation)?
+    .await?
 }
 
 /// Browser acquisitions use private OPFS generations, never whole-archive buffers.
 #[cfg(target_arch = "wasm32")]
-pub async fn download_audiobook_reader_with_progress(entry: CardKey, temporary_name: &str, progress: &impl Fn(CatalogImportProgress)) -> Result<client_platform_web::web_storage::FileReader, BackendError> {
+pub async fn download_audiobook_reader_with_progress(entry: CardKey, temporary_name: &str, progress: &impl Fn(ImportProgress)) -> Result<client_platform_web::web_storage::FileReader, CatalogError> {
     use client_platform_web::web_storage;
     let url = run_blocking(move || library_database::catalog::audiobook_url(entry))
-        .await
-        .map_err(BackendError::operation)?
-        .map_err(BackendError::operation)?
-        .ok_or_else(|| BackendError::classified(Failure::NotFound, "the audiobook is not offered for download"))?;
-    let mut source = web_storage::begin_write(temporary_name).await.map_err(BackendError::operation)?;
-    progress(CatalogImportProgress::Downloading { downloaded_bytes: 0, total_bytes: None });
-    let response = http_response::get(&url).await.and_then(|response| response.error_for_status()).map_err(|error| BackendError::http("could not download the audiobook", error))?;
-    let total_bytes = response.content_length().filter(|size| *size > 0);
-    let mut stream = response.bytes_stream();
-    let mut last_report = Instant::now();
+        .await??
+        .ok_or_else(|| CatalogError::from(operation_failure::OperationError::classified(operation_failure::Failure::NotFound, "the audiobook is not offered for download")))?;
+    let mut source = web_storage::begin_write(temporary_name).await?;
+    let stream = download_chunks(&url, progress).await?;
+    futures_util::pin_mut!(stream);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| BackendError::http("could not download the audiobook", error))?;
-        source.write_all(&chunk).await.map_err(BackendError::operation)?;
-        if last_report.elapsed() >= Duration::from_millis(100) {
-            progress(CatalogImportProgress::Downloading { downloaded_bytes: source.length(), total_bytes });
-            last_report = Instant::now();
-        }
+        source.write_all(chunk?.as_ref()).await?;
     }
-    progress(CatalogImportProgress::Downloading { downloaded_bytes: source.length(), total_bytes });
-    progress(CatalogImportProgress::Importing);
-    let reader = source.open_reader().await.map_err(BackendError::operation)?;
+    progress(ImportProgress::Importing { name: String::new() });
+    let reader = source.open_reader().await?;
     web_storage::stage_file_with(temporary_name, move |writer| {
         let _source = source;
         audiobook_archive::repack_zip_into(reader, writer, None).map(|_| ())
     })
     .await
-    .map_err(|error| BackendError::classified(Failure::UnreadableBook, format!("could not prepare the downloaded audiobook: {error}")))
+    .map_err(CatalogError::from)
 }
 
 /// Stream both archives through hidden temporary files. Ownership removes them
 /// on failure or cancellation, including while the blocking repacker is running.
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn download_audiobook_file_with_progress(entry: CardKey, root: &Path, progress: &impl Fn(CatalogImportProgress)) -> Result<tempfile::NamedTempFile, BackendError> {
+pub async fn download_audiobook_file_with_progress(entry: CardKey, root: &Path, progress: &impl Fn(ImportProgress)) -> Result<tempfile::NamedTempFile, CatalogError> {
     use tokio::io::AsyncWriteExt;
     let url = run_blocking(move || library_database::catalog::audiobook_url(entry))
-        .await
-        .map_err(BackendError::operation)?
-        .map_err(BackendError::operation)?
-        .ok_or_else(|| BackendError::classified(Failure::NotFound, "the audiobook is not offered for download"))?;
+        .await??
+        .ok_or_else(|| CatalogError::from(operation_failure::OperationError::classified(operation_failure::Failure::NotFound, "the audiobook is not offered for download")))?;
 
     let root = root.to_owned();
-    let (source, output) = run_blocking(move || Ok::<_, std::io::Error>((tempfile::Builder::new().prefix(".catalog-source-").tempfile_in(&root)?, tempfile::Builder::new().prefix(".catalog-audiobook-").tempfile_in(&root)?)))
-        .await
-        .map_err(BackendError::operation)?
-        .map_err(BackendError::operation)?;
-    progress(CatalogImportProgress::Downloading { downloaded_bytes: 0, total_bytes: None });
-    let response = http_response::get(&url).await.and_then(|response| response.error_for_status()).map_err(|error| BackendError::http("could not download the audiobook", error))?;
-    let total_bytes = response.content_length().filter(|size| *size > 0);
-    let mut stream = response.bytes_stream();
-    let mut file = tokio::fs::OpenOptions::new().write(true).open(source.path()).await.map_err(BackendError::operation)?;
-    let mut downloaded_bytes = 0u64;
-    let mut last_report = Instant::now();
+    let (source, output) = run_blocking(move || Ok::<_, std::io::Error>((tempfile::Builder::new().prefix(".catalog-source-").tempfile_in(&root)?, tempfile::Builder::new().prefix(".catalog-audiobook-").tempfile_in(&root)?))).await??;
+    let stream = download_chunks(&url, progress).await?;
+    futures_util::pin_mut!(stream);
+    let mut file = tokio::fs::OpenOptions::new().write(true).open(source.path()).await?;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| BackendError::http("could not download the audiobook", error))?;
-        file.write_all(&chunk).await.map_err(BackendError::operation)?;
-        downloaded_bytes += chunk.len() as u64;
-        if last_report.elapsed() >= Duration::from_millis(100) {
-            progress(CatalogImportProgress::Downloading { downloaded_bytes, total_bytes });
-            last_report = Instant::now();
-        }
+        file.write_all(chunk?.as_ref()).await?;
     }
-    file.flush().await.map_err(BackendError::operation)?;
+    file.flush().await?;
     drop(file);
-    progress(CatalogImportProgress::Downloading { downloaded_bytes, total_bytes });
-    progress(CatalogImportProgress::Importing);
+    progress(ImportProgress::Importing { name: String::new() });
     run_blocking(move || {
         let reader = source.reopen()?;
         let writer = output.reopen()?;
@@ -162,36 +134,40 @@ pub async fn download_audiobook_file_with_progress(entry: CardKey, root: &Path, 
         drop(writer);
         Ok::<_, std::io::Error>(output)
     })
-    .await
-    .map_err(BackendError::operation)?
-    .map_err(|error| BackendError::classified(Failure::UnreadableBook, format!("could not prepare the downloaded audiobook: {error}")))
+    .await?
+    .map_err(CatalogError::from)
 }
 
-async fn download_with_progress(url: &str, progress: &impl Fn(CatalogImportProgress)) -> Result<Vec<u8>, BackendError> {
-    // Catalog acquisitions are explicit user downloads.
-    progress(CatalogImportProgress::Downloading { downloaded_bytes: 0, total_bytes: None });
-    let response = http_response::get(url).await.and_then(|response| response.error_for_status()).map_err(|error| BackendError::http("could not download the book", error))?;
+async fn download_with_progress(url: &str, progress: &impl Fn(ImportProgress)) -> Result<Vec<u8>, CatalogError> {
+    download_chunks(url, progress)
+        .await?
+        .try_fold(Vec::new(), async |mut bytes, chunk| {
+            bytes.extend_from_slice(chunk.as_ref());
+            Ok(bytes)
+        })
+        .await
+}
+
+async fn download_chunks<'a>(url: &str, progress: &'a impl Fn(ImportProgress)) -> Result<impl Stream<Item = Result<impl AsRef<[u8]>, CatalogError>> + 'a, CatalogError> {
+    progress(ImportProgress::Downloading { downloaded_bytes: 0, total_bytes: None });
+    let response = http_response::get(url).await.and_then(|response| response.error_for_status())?;
     let total_bytes = response.content_length().filter(|size| *size > 0);
-    progress(CatalogImportProgress::Downloading { downloaded_bytes: 0, total_bytes });
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    let mut last_report = Instant::now();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| BackendError::http("could not download the book", error))?;
-        bytes.extend_from_slice(&chunk);
-        if last_report.elapsed() >= Duration::from_millis(100) {
-            progress(CatalogImportProgress::Downloading { downloaded_bytes: bytes.len() as u64, total_bytes });
+    let stream = Box::pin(response.bytes_stream());
+    Ok(futures_util::stream::try_unfold((stream, 0, Instant::now()), move |(mut stream, mut downloaded_bytes, mut last_report)| async move {
+        let chunk = stream.next().await.transpose()?;
+        downloaded_bytes += chunk.as_ref().map_or(0, |chunk| chunk.len() as u64);
+        if chunk.is_none() || last_report.elapsed() >= Duration::from_millis(100) {
+            progress(ImportProgress::Downloading { downloaded_bytes, total_bytes });
             last_report = Instant::now();
         }
-    }
-    progress(CatalogImportProgress::Downloading { downloaded_bytes: bytes.len() as u64, total_bytes });
-    Ok(bytes)
+        Ok(chunk.map(|chunk| (chunk, (stream, downloaded_bytes, last_report))))
+    }))
 }
 
 /// Fetch a cover directly by book hash, independently of catalog membership.
 /// A failed fetch is not remembered, so the next request tries again.
-pub async fn cover(hash: BookId, high_density: bool) -> Option<Vec<u8>> {
-    fetch_cover(CardKey::from(hash), high_density).await
+pub async fn cover(book: BookId, high_density: bool) -> Option<Vec<u8>> {
+    fetch_cover(CardKey::from(book), high_density).await
 }
 
 /// An external entry's retained image. The entry identity is not a book hash
@@ -203,7 +179,7 @@ pub async fn external_cover(entry: CardKey, high_density: bool) -> Option<Vec<u8
 /// Fetch selected artwork for a hosted or external catalog import.
 /// Prefer the current master, but keep cached catalog artwork usable when
 /// the cover server is unavailable. This never modifies the book archive.
-pub async fn fresh_catalog_cover(entry: CardKey) -> Result<Option<Vec<u8>>, BackendError> {
+pub async fn fresh_catalog_cover(entry: CardKey) -> Result<Option<Vec<u8>>, CatalogError> {
     let generation = COVER_GENERATION.load(Ordering::SeqCst);
     let origin = origin();
     let cache = COVERS.get_or_init(Default::default);
@@ -227,7 +203,7 @@ async fn fetch_cover(key: CardKey, high_density: bool) -> Option<Vec<u8>> {
     fetch_cover_at(key, &suffix, COVER_GENERATION.load(Ordering::SeqCst)).await.ok().flatten()
 }
 
-async fn fetch_cover_at(key: CardKey, suffix: &str, generation: u64) -> Result<Option<Vec<u8>>, BackendError> {
+async fn fetch_cover_at(key: CardKey, suffix: &str, generation: u64) -> Result<Option<Vec<u8>>, CatalogError> {
     let address: Address = (origin(), key, suffix.to_owned());
     let cache = COVERS.get_or_init(Default::default);
     if let Some(cover) = cache.get(&address).await {
@@ -238,7 +214,7 @@ async fn fetch_cover_at(key: CardKey, suffix: &str, generation: u64) -> Result<O
     Ok(cover)
 }
 
-async fn fetch_cover_asset(origin: &str, key: CardKey, suffix: &str) -> Result<Option<Vec<u8>>, BackendError> {
+async fn fetch_cover_asset(origin: &str, key: CardKey, suffix: &str) -> Result<Option<Vec<u8>>, CatalogError> {
     let url = format!("{origin}/covers/{key}-{suffix}.jpg");
     let request = http_response::client().get(&url);
     // A manually supplied Cache-Control header triggers a CORS preflight.
@@ -247,10 +223,10 @@ async fn fetch_cover_asset(origin: &str, key: CardKey, suffix: &str) -> Result<O
     let request = request.fetch_cache_no_cache();
     #[cfg(not(target_arch = "wasm32"))]
     let request = request.header(reqwest::header::CACHE_CONTROL, "no-cache");
-    let response = request.send().await.map_err(|error| BackendError::operation(error).context("could not download the cover"))?;
+    let response = request.send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let response = response.error_for_status().map_err(|error| BackendError::operation(error).context("could not download the cover"))?;
-    Ok(Some(response.bytes().await.map_err(|error| BackendError::operation(error).context("could not download the cover"))?.to_vec()))
+    let response = response.error_for_status()?;
+    Ok(Some(response.bytes().await?.to_vec()))
 }

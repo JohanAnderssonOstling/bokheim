@@ -1,7 +1,8 @@
 //! Android's in-app browser. Each session owns its download directory until
 //! the WebView closes and all of its transfers have finished.
-use client_protocol::{BackendError, Failure, OperationError};
 use super::{BrowserEvent, BrowserFeedback, BrowserRequest};
+use crate::BrowserError;
+use operation_failure::{Failure, OperationError};
 use serde::Deserialize;
 use serde_json::{from_str, json};
 use std::collections::HashMap;
@@ -22,9 +23,18 @@ static SESSIONS: LazyLock<Mutex<HashMap<u64, UnboundedSender<Event>>>> = LazyLoc
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Event {
     Opened,
-    Downloaded { path: PathBuf, download: String },
-    CancelDownload { download: String },
-    Error { message: String, #[serde(default)] failure: Option<Failure> },
+    Downloaded {
+        path: PathBuf,
+        download: String,
+    },
+    CancelDownload {
+        download: String,
+    },
+    Error {
+        message: String,
+        #[serde(default)]
+        failure: Option<Failure>,
+    },
     Closed,
 }
 
@@ -56,7 +66,7 @@ pub struct BrowserWindow {
 pub struct BrowserFeedbackSender(u64);
 
 impl BrowserFeedbackSender {
-    pub async fn send(&self, feedback: BrowserFeedback) -> Result<(), BackendError> {
+    pub async fn send(&self, feedback: BrowserFeedback) -> Result<(), BrowserError> {
         TRANSPORT.get().ok_or("Android browser unavailable")?(&json!({ "command": "feedback", "id": self.0, "feedback": feedback }).to_string()).map_err(Into::into)
     }
 }
@@ -96,9 +106,9 @@ impl Drop for BrowserWindow {
     }
 }
 
-pub(super) async fn open(request: BrowserRequest) -> Result<BrowserWindow, BackendError> {
+pub(super) async fn open(request: BrowserRequest) -> Result<BrowserWindow, BrowserError> {
     let transport = TRANSPORT.get().ok_or("the Android browser is unavailable")?;
-    let downloads = request.downloads.canonicalize().map_err(BackendError::operation)?;
+    let downloads = request.downloads.canonicalize()?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (sender, events) = unbounded_channel();
     SESSIONS.lock().unwrap_or_else(PoisonError::into_inner).insert(id, sender);
@@ -106,7 +116,7 @@ pub(super) async fn open(request: BrowserRequest) -> Result<BrowserWindow, Backe
     transport(&json!({ "command": "open", "id": id, "request": request }).to_string())?;
     match tokio::time::timeout(Duration::from_secs(30), window.events.recv()).await {
         Ok(Some(Event::Opened)) => Ok(window),
-        Ok(Some(Event::Error { message, failure })) => Err(failure.map_or_else(|| BackendError::message(message.clone()), |failure| BackendError::classified(failure, message.clone()))),
+        Ok(Some(Event::Error { message, failure })) => Err(failure.map_or_else(|| BrowserError::from(message.clone()), |failure| BrowserError::from(OperationError::classified(failure, message.clone())))),
         _ => Err("the Android browser did not open".into()),
     }
 }

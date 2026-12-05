@@ -26,7 +26,7 @@ impl library_files::hashing::HashService for WorkerHashService {
     fn start(&self) -> BoxedBackendFuture<'static, Result<Box<dyn library_files::hashing::HashSession>, AssetStoreError>> {
         let host = self.0.clone();
         Box::pin(async move {
-            let session = RemoteHashSession::new(&host).await.map_err(AssetStoreError::operation)?;
+            let session = RemoteHashSession::new(&host).await.map_err(AssetStoreError::other)?;
             Ok(Box::new(WorkerHashSession(session)) as Box<dyn library_files::hashing::HashSession>)
         })
     }
@@ -36,9 +36,9 @@ struct WorkerHashSession(RemoteHashSession);
 #[cfg(target_arch = "wasm32")]
 impl library_files::hashing::HashSession for WorkerHashSession {
     fn update<'a>(&'a mut self, bytes: &'a [u8]) -> BoxedBackendFuture<'a, Result<(), AssetStoreError>> {
-        Box::pin(async move { self.0.update(bytes).await.map_err(AssetStoreError::operation) })
+        Box::pin(async move { self.0.update(bytes).await.map_err(AssetStoreError::other) })
     }
-    fn finish(self: Box<Self>) -> BoxedBackendFuture<'static, Result<sync_common::BookId, AssetStoreError>> {
-        Box::pin(async move { self.0.finish().await.map_err(AssetStoreError::operation) })
+    fn finish(self: Box<Self>) -> BoxedBackendFuture<'static, Result<content_address::ContentHash, AssetStoreError>> {
+        Box::pin(async move { self.0.finish().await.map_err(AssetStoreError::other) })
     }
 }

@@ -43,13 +43,6 @@ message StateDelivery {
   uint64 revision = 2;
 }
 
-message PushMutationsRequest {
-  bytes library_id = 1;
-  bytes replica_id = 2;
-  // Maximum entries: 1000.
-  repeated OpaquePublication mutations = 3;
-}
-
 message PushMutationsResponse {
   // Maximum entries: 1000.
   repeated MutationRejection rejected = 1;
@@ -66,12 +59,6 @@ message PullStateResponse {
   repeated StateDelivery mutations = 1;
   SyncCursor next_cursor = 2;
   bool has_more = 3;
-}
-
-message PullStateQuery {
-  bytes library_id = 1;
-  bytes replica_id = 2;
-  SyncCursor cursor = 3;
 }
 
 message SyncExchangeRequest {
@@ -102,13 +89,6 @@ message ThumbnailPresenceRequest {
 message ThumbnailPresenceResponse {
   // Maximum entries: 4096.
   repeated bytes present = 1;
-  // Maximum entries: 4096.
-  repeated ThumbnailRevision revisions = 2;
-}
-
-message ThumbnailRevision {
-  bytes book_id = 1;
-  bytes revision = 2;
 }
 
 message BlobManifestEntry {
@@ -158,41 +138,6 @@ message ThumbnailBatchDownloadResponse {
   repeated ThumbnailBatchEntry thumbnails = 1;
   // Maximum entries: 16.
   repeated bytes missing = 2;
-}
-
-message LibrarySummary {
-  bytes library_id = 1;
-  string library_name = 2;
-  // 0 = Local, 1 = Bokheim
-  int32 storage = 3;
-}
-
-message LibraryNameRequest {
-  bytes library_id = 1;
-  string library_name = 2;
-  // 0 = Local, 1 = Bokheim
-  int32 storage = 3;
-}
-
-message CloudStorageChange {
-  bytes change_id = 1;
-  bool enabled = 2;
-}
-
-message LibraryCloudStorage {
-  bytes library_id = 1;
-  bool enabled = 2;
-}
-
-message DeleteLibraryResponse {
-  bytes library_id = 1;
-}
-
-message Notification {
-  uint32 kind = 1; // 1=hello, 2=library_changed, 3=libraries_changed, 4=reconcile
-  optional uint64 heartbeat_seconds = 2;
-  optional uint64 timeout_seconds = 3;
-  optional bytes library_id = 4;
 }
 
 // Each HTTP body wraps one endpoint-specific message in payload.

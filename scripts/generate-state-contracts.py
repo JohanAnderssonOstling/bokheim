@@ -1,163 +1,117 @@
 #!/usr/bin/env python3
-"""Generate client-owned typed stored-state messages; field order assigns tags.
+"""Generate client-owned typed stored-state messages; field and variant numbers are explicit.
 
 Changes require reviewing library_replica::storage::VERSION, independently of
-HTTP. The maintenance tool alone interprets the previous generic payloads.
+HTTP. Only the current stored-state format is supported.
 """
 import os
 import subprocess
 from pathlib import Path
+from recording_contracts import recording_contracts
+from protobuf_contracts import SCALARS, base, decode_field, message as rust_message, write_field, decode_scalar, value_writer, proto_message, union, BOOK_LOCATION_VARIANTS, EPUB_CFI_FIELDS, EPUB_CFI_SCOPES
 os.chdir(Path(__file__).resolve().parents[1])
 
+recording = recording_contracts('state')
 structs = {
- 'BookFacts': [('added_at','u64'),('format','format')],
- 'ReadingPositionState': [('location','position'),('progress','f32')],
- 'BookAddition': [('facts','BookFacts'),('record','record'),('navigation','?BookTocDocument'),('pdf','?PdfReaderMetadata'),('recording','?LookupRequest'),('enrichment','?EnrichmentResult')],
- 'BookTocEntry': [('title','str'),('target','str'),('children','*BookTocEntry:100000')],
- 'BookTocDocument': [('entries','*BookTocEntry:100000'),('duration_ms','?u64'),('tracks','?Tracks')],
- 'Tracks': [('items','*AudiobookTrack:32767')],
- 'TocEntries': [('items','*BookTocEntry:100000')],
- 'AudiobookTrack': [('name','str'),('start_ms','u64'),('end_ms','u64'),('offset','u64'),('length','u64'),('archive_hash','?book')],
- 'AudiobookChapter': [('title','str'),('start_ms','u64'),('end_ms','u64')],
- 'RecordingEvidence': [('album','?str'),('subtitle','?str'),('narrators','*str:4096'),('asins','*str:4096'),('isbns','*str:4096'),('publishers','*str:4096'),('date','?str'),('recording_release_date','?str'),('recording_release_year','?i32')],
- 'LookupRequest': [('title','str'),('authors','*str:4096'),('duration_ms','u64'),('recording','RecordingEvidence'),('chapters','*AudiobookChapter:32767')],
- 'ChapterReadStatus': [('completed','*str:100000'),('active','?str')],
- 'Annotation': [('id','str'),('book_id','book'),('anchor','AnnotationAnchor'),('exact_text','text'),('style','AnnotationStyle'),('color','u32'),('note','text'),('created_at','u64'),('toc_ordinal','?i64'),('progress','?f32'),('modified_at','u64'),('deleted','bool')],
- 'PdfAnnotationAnchor': [('page_index','u32'),('rects','*PdfAnnotationRect:4096'),('fallback_cfi','?str')],
- 'PdfAnnotationRect': [('left','f32'),('top','f32'),('width','f32'),('height','f32')],
- 'PdfReaderMetadata': [('version','u32'),('book_id','str'),('pages','PageColumns'),('annotations','*PdfStoredAnnotation:16384')],
- 'PdfStoredAnnotation': [('page_index','usize'),('index','usize'),('kind','PdfStoredAnnotationKind'),('rects','*Rect:4096'),('color','str'),('text','text'),('note','text')],
- 'Rect': [('left','f32'),('top','f32'),('width','f32'),('height','f32')],
+ 'BookFacts': [(1, 'added_at', 'u64'), (2, 'format', 'format')],
+ 'ReadingPositionState': [(1, 'location', 'BookLocation'), (2, 'progress', 'progress')],
+ 'BookAddition': [(1, 'facts', 'BookFacts'), (2, 'record', 'record'), (3, 'navigation', '?BookTocDocument'), (4, 'pdf', '?PdfReaderMetadata'), (5, 'recording', '?LookupRequest'), (6, 'enrichment', '?EnrichmentResult')],
+ 'BookTocEntry': [(1, 'title', 'str'), (2, 'target', 'BookLocation'), (3, 'children', '*BookTocEntry:100000')],
+ 'BookTocDocument': [(1, 'entries', '*BookTocEntry:100000'), (2, 'duration_ms', '?u64'), (3, 'tracks', '?Tracks')],
+ 'Tracks': [(1, 'items', '*AudiobookTrack:32767'), (2, 'book_id', 'book')],
+ 'TocEntries': [(1, 'items', '*BookTocEntry:100000')],
+ 'AudiobookTrack': [(1, 'name', 'str'), (2, 'start_ms', 'u64'), (3, 'end_ms', 'u64'), (4, 'offset', 'u64'), (5, 'length', 'u64')],
+ 'AudiobookChapter': recording['AudiobookChapter'],
+ 'RecordingEvidence': recording['RecordingEvidence'],
+ 'LookupRequest': recording['LookupRequest'],
+ 'ChapterReadStatus': [(1, 'completed', '*BookLocation:100000'), (2, 'active', '?BookLocation')],
+ 'Annotation': [(1, 'id', 'str'), (2, 'book_id', 'book'), (3, 'anchor', 'AnnotationAnchor'), (4, 'exact_text', 'text'), (5, 'style', 'AnnotationStyle'), (6, 'color', 'u32'), (7, 'note', 'text'), (8, 'created_at', 'u64'), (9, 'toc_ordinal', '?i64'), (10, 'progress', '?progress'), (11, 'modified_at', 'u64'), (12, 'deleted', 'bool'), (13, 'recurrence', '?AnnotationRecurrence'), (14, 'kind', 'AnnotationKind'), (15, 'source', 'AnnotationSource')],
+ 'EpubCfi': EPUB_CFI_FIELDS,
+ 'AnnotationRecurrence': [(1, 'scope', 'RecurringScope'), (2, 'aliases', '*str:4096')],
+ 'PdfAnnotationAnchor': [(1, 'page_index', 'u32'), (2, 'rects', '*NormalizedRect:4096')],
+ 'NormalizedRect': [(1, 'left', 'f32'), (2, 'top', 'f32'), (3, 'width', 'f32'), (4, 'height', 'f32')],
+ 'PdfReaderMetadata': [(1, 'version', 'u32'), (2, 'book_id', 'book'), (3, 'pages', 'PageColumns')],
 }
 # Tuple variants use the field name "inner"; all others use named fields.
 variants = {
- 'BookLifecycleState': {'Present':[], 'Deleted':[('origin_folder_id','?str')], 'Purged':[]},
- 'EnrichmentResult': {'Found':[('toc','?TocEntries'),('cover_id','?str')], 'NoMatch':[]},
- 'AnnotationAnchor': {'EpubCfi':[('cfi','str')], 'Pdf':[('inner','PdfAnnotationAnchor')], 'Recurring':[('origin','box:AnnotationAnchor'),('scope','RecurringScope')], 'RecurringAliases':[('origin','box:AnnotationAnchor'),('scope','RecurringScope'),('aliases','*str:4096')]},
- 'LibraryStateEntry': {
-  'DirectoryName':[('dir_id','uuid'),('name','str')],
-  'DirectoryParent':[('dir_id','uuid'),('parent_id','uuid')],
-  'DirectoryLifecycle':[('dir_id','uuid'),('value','DirectoryLifecycleState')],
-  'BookLifecycle':[('book_id','book'),('value','BookLifecycleState')],
-  'Placement':[('dir_id','uuid'),('book_id','book'),('present','bool'),('origin_folder_id','?str')],
-  'ReadingPosition':[('book_id','book'),('value','ReadingPositionState')],
-  'Annotation':[('value','Annotation')],
-  'BookAdd':[('book_id','book'),('value','BookAddition')],
-  'ChapterReadStatus':[('book_id','book'),('value','ChapterReadStatus')],
-  'BookContent':[('book_id','book'),('checksum','hash'),('size_bytes','?u64'),('pdf','?PdfReaderMetadata')],
- }
+ 'BookLocation': BOOK_LOCATION_VARIANTS,
+ 'BookLifecycleState': {'Present': (1, []), 'Deleted': (2, [(1, 'origin_folder_id', '?str')]), 'Purged': (3, [])},
+ 'EnrichmentResult': {'Found': (1, [(1, 'toc', '?TocEntries'), (2, 'cover_id', '?str')]), 'NoMatch': (2, [])},
+ 'AnnotationKind': {'Passage': (1, []), 'Bookmark': (2, [(1, 'name', 'str')])},
+ 'AnnotationSource': {'User': (1, []), 'EmbeddedPdf': (2, [(1, 'index', 'u32'), (2, 'kind', 'PdfStoredAnnotationKind')])},
+ 'AnnotationAnchor': {'EpubCfi': (1, [(1, 'cfi', 'EpubCfi')]), 'Pdf': (2, [(1, 'inner', 'PdfAnnotationAnchor')])},
+ 'LibraryStateEntry': {'DirectoryName': (1, [(1, 'dir_id', 'uuid'), (2, 'name', 'str')]), 'DirectoryParent': (2, [(1, 'dir_id', 'uuid'), (2, 'parent_id', 'uuid')]), 'DirectoryLifecycle': (3, [(1, 'dir_id', 'uuid'), (2, 'value', 'DirectoryLifecycleState')]), 'BookLifecycle': (4, [(1, 'book_id', 'book'), (2, 'value', 'BookLifecycleState')]), 'Placement': (5, [(1, 'dir_id', 'uuid'), (2, 'book_id', 'book'), (3, 'present', 'bool'), (4, 'origin_folder_id', '?str')]), 'ReadingPosition': (6, [(1, 'book_id', 'book'), (2, 'value', 'ReadingPositionState')]), 'Annotation': (7, [(1, 'value', 'Annotation')]), 'BookAdd': (8, [(1, 'book_id', 'book'), (2, 'value', 'BookAddition')]), 'ChapterReadStatus': (9, [(1, 'book_id', 'book'), (2, 'value', 'ChapterReadStatus')]), 'BookContent': (10, [(1, 'book_id', 'book'), (2, 'checksum', 'hash'), (3, 'size_bytes', '?u64'), (4, 'pdf', '?PdfReaderMetadata')])},
 }
-enums={'DirectoryLifecycleState':['Present','Deleted','Purged'],'AnnotationStyle':['Highlight','Underline','Squiggly','Strikethrough'],'RecurringScope':['Chapter','Book','Library'],'PdfStoredAnnotationKind':['Highlight','Underline','Squiggly','Strikethrough','Note']}
-prim={'str':('String','string','Bytes(16384)'), 'text':('String','string','Bytes(4 * 1024 * 1024)'), 'position':('String','string','Bytes(16384)'), 'record':('Vec<u8>','bytes','Message(book_model::record_transport::schema)'), 'uuid':('Vec<u8>','bytes','Bytes(16)'), 'book':('Vec<u8>','bytes','Bytes(33)'), 'hash':('Vec<u8>','bytes','Bytes(32)'), 'format':('u32','uint32','Varint(u8::MAX as u64)'), 'f32':('f32','float','Fixed32')}
-for t,r,w,m in [('u64','u64','uint64','u64::MAX'),('u32','u32','uint32','u32::MAX as u64'),('u16','u32','uint32','u16::MAX as u64'),('usize','u64','uint64','usize::MAX as u64'),('i32','i32','sint32','u32::MAX as u64'),('i64','i64','int64','u64::MAX'),('bool','bool','bool','1')]:prim[t]=(r,w,f'Varint({m})')
-def base(t):return t.removeprefix('box:').lstrip('?*').split(':')[0]
-def domain(t):return {'Tracks':'Vec<AudiobookTrack>','TocEntries':'Vec<BookTocEntry>','Rect':'[f32; 4]','PageColumns':'Vec<PdfStoredPage>'}.get(t,t)
+enums = {
+ 'DirectoryLifecycleState': {'Present': 0, 'Deleted': 1, 'Purged': 2},
+ 'AnnotationStyle': {'Highlight': 0, 'Underline': 1, 'Squiggly': 2, 'Strikethrough': 3},
+ 'PdfStoredAnnotationKind': {'Highlight': 0, 'Underline': 1, 'Squiggly': 2, 'Strikethrough': 3, 'Note': 4},
+ 'EpubCfiScope': EPUB_CFI_SCOPES,
+ 'RecurringScope': {'Chapter': 0, 'Book': 1, 'Library': 2},
+}
+prim={'str':('String','string','Bytes(16384)'), 'text':('String','string','Bytes(4 * 1024 * 1024)'), 'record':('Vec<u8>','bytes','Message(metadata_contract::record_transport::schema)'), 'uuid':('Vec<u8>','bytes','Bytes(16)'), 'book':('Vec<u8>','bytes','Bytes(32)'), 'hash':('Vec<u8>','bytes','Bytes(32)'), 'format':('u32','uint32','Varint(u8::MAX as u64)')}
+prim.update(SCALARS)
+prim['progress'] = SCALARS['f32']
+def snake_case(name):return "".join(("_"+c.lower()) if c.isupper() else c for c in name).lstrip("_")
+def domain(t):return {'Tracks':'AudiobookTrackIndex','TocEntries':'Vec<BookTocEntry>','PageColumns':'Vec<PdfPageSize>'}.get(t,t)
 def dec(b,e):
- if b in enums:return 'match '+(e[1:-1] if e.startswith('(') else e)+' { '+', '.join(f'{i} => {b}::{v}' for i,v in enumerate(enums[b]))+f', _ => return Err(invalid("unknown {b}")) }}'
  if b=='uuid':return 'DirId::from_slice(&'+e+').map_err(invalid)?'
  if b=='book':return 'BookId::try_from('+e+'.as_slice()).map_err(invalid)?'
  if b=='hash':return 'ContentHash::try_from('+e+'.as_slice()).map_err(invalid)?'
  if b=='format':return 'BookFormat::from_code(i64::from('+e+')).ok_or_else(|| invalid("invalid book format"))?'
- if b=='position':return 'ReadingPosition::parse(&'+e+').map_err(invalid)?'
- if b=='record':return 'book_model::record_transport::decode(&'+e+')?'
- if b in ('u16','usize'):return b+'::try_from('+e+').map_err(invalid)?'
- if b in prim:return e
+ if b=='progress':return 'ReadProgress::new('+e+').map_err(invalid)?'
+ if b=='record':return 'metadata_contract::record_transport::decode(&'+e+')?'
+ scalar=decode_scalar(b,e,prim,enums)
+ if scalar is not None:return scalar
  return '<'+domain(b)+' as Codec>::from_proto('+e+')?'
 
-def write_value(tag,b,e,explicit=False):
- arg=e[1:-1] if e.startswith('(') and e.endswith(')') else e
- if b in ('str','text','uuid','book','hash'):
-  v=e+'.as_bytes()'
-  code=f'encoder.bytes({tag}, {v})?;'
-  return code if explicit else f'if !{v}.is_empty() {{ {code} }}'
- if b=='position':return f'encoder.display({tag}, {arg})?;'
- if b=='record':return f'encoder.message({tag}, |encoder| record_transport::encode_fields({arg}, encoder))?;'
- if b not in prim and b not in enums:return f'encoder.message({tag}, |encoder| {e}.encode_fields(encoder))?;'
- if b=='f32':
-  code=f'encoder.float({tag}, *{e})?;'
-  return code if explicit else f'if *{e} != 0.0 {{ {code} }}'
- if b in enums:
-  v='match '+arg+' { '+', '.join(f'{b}::{v} => {i}' for i,v in enumerate(enums[b]))+' }'
- elif b=='i32':v=f'(((*{e} as u32) << 1) ^ ((*{e} >> 31) as u32)) as u64'
- else:v=f'*{e} as u64'
- code=f'encoder.varint({tag}, scalar)?;'
- return f'{{ let scalar = {v}; '+(code if explicit else f'if scalar != 0 {{ {code} }}')+' }'
+write_value=value_writer(prim,enums,
+ {t:lambda e:e+'.as_bytes()' for t in ('str','text','uuid','book','hash')},
+ {'record':lambda tag,e:f'encoder.message({tag}, |encoder| record_transport::encode_fields({e}, encoder))?;',
+  'progress':lambda tag,e:f'encoder.float({tag}, ({e}).value())?;'})
 
-def write_field(tag,t,e):
- b=base(t)
- if t.startswith('*'):return f'for item in {e}.iter() {{ '+write_value(tag,b,'item',True)+' }'
- if t.startswith('?'):return f'if let Some(item) = {e}.as_ref() {{ '+write_value(tag,b,'item',True)+' }'
- if t.startswith('box:'):e=e+'.as_ref()'
- return write_value(tag,b,e)
-
-def decode_field(field,t,e):
- b=base(t)
- if t.startswith('*'):return e+'.into_iter().map(|item| Ok('+dec(b,'item')+')).collect::<Result<_, WireError>>()?'
- if t.startswith('?'):return e+'.map(|item| Ok('+dec(b,'item')+')).transpose()?'
- if t.startswith('box:'):return 'Box::new('+dec(b,'*required('+e+')?')+')'
- return dec(b,'required('+e+')?' if b not in prim and b not in enums else e)
-
-out=['//! Generated by scripts/generate-state-contracts.py.', 'use super::*;', 'use prost::{Message, Oneof};']
+out=['//! Generated by scripts/generate-state-contracts.py.', 'use super::*;', 'use prost::Message;']
 proto=['// Generated by scripts/generate-state-contracts.py.', 'syntax = "proto3";', 'package bokheim.state;', '']
 
-# Client-owned columns: IEEE-754 f32 bits and u16 rotations, little-endian.
+# Client-owned dimensions: IEEE-754 f32 bits, little-endian.
 proto.extend(['message PageColumns {', '  uint32 count = 1;',
  '  bytes widths = 2; // One or count little-endian f32 values.',
  '  bytes heights = 3; // One or count little-endian f32 values.',
- '  bytes rotations = 4; // Zero, one or count little-endian u16 values.', '}', ''])
+ '  reserved 4; // Retired rotation column; dimensions already include rotation.', '}', ''])
 
-def message(name,fields,oneof=False):
- out.extend(['#[derive(Clone, PartialEq, Message)]',f'pub(super) struct {name}Proto {{'])
- specs=[];proto.append(f'message {name} {{')
- for tag,(f,t) in enumerate(fields,1):
-  b=base(t); repeated=t.startswith('*');optional=t.startswith('?');boxed=t.startswith('box:');msg=b not in prim and b not in enums
-  rust,wire,kind=prim[b] if b in prim else ('i32','int32',f'Varint({len(enums[b])-1})') if b in enums else (b+'Proto','message',f'Message({b}Proto::fields)')
-  label='repeated' if repeated else 'optional' if optional or msg else ''
-  if boxed:rust='Box<'+rust+'>'
-  rust=f'Vec<{rust}>' if repeated else f'Option<{rust}>' if optional or msg else rust
-  attr=(', '+label if label else '')+(', boxed' if boxed else '')
-  out.extend([f'    #[prost({wire}{attr}, tag="{tag}")]',f'    pub {f}: {rust},'])
-  count=t.split(':')[-1] if repeated else '1'
-  specs.append(f'Field {{ tag: {tag}, kind: Kind::{kind}, count: {count} }}')
-  plabel='repeated ' if repeated else 'optional ' if optional else ''
-  proto.append(f'  {plabel}{wire if not msg else b} {f} = {tag};')
- out.extend(['}',f'impl Schema for {name}Proto {{ fn fields() -> &\'static [Field] {{ &[ '+', '.join(specs)+' ] } }'])
- proto.extend(['}', ''])
+def message(name,fields):
+ out.extend(rust_message(name,fields,prim,enums,lambda b:b+'Proto','pub(super)'))
+ lines=proto_message(name,fields,prim,enums)
+ if name=='AudiobookTrack':lines.insert(-2,'  reserved 6; // Retired per-track book identity.')
+ if name=='PdfReaderMetadata':lines.insert(-2,'  reserved 4; // Retired document-wide annotation cache.')
+ proto.extend(lines)
 
 for name,fields in structs.items():
  message(name,fields)
  encoded=[];decoded=[]
- for i,(f,t) in enumerate(fields):
+ for tag,f,t in fields:
   expr='(&self.'+f+')'
-  if name in ('Tracks','TocEntries'):expr='self'
-  elif name=='Rect':expr=f'(&self[{i}])'
+  if name=='EpubCfi':expr='(&self.as_str())' if f=='value' else '(&self.scope())'
+  elif name=='TocEntries':expr='self'
   elif name=='ChapterReadStatus' and f=='active':expr='(self.active_target())'
-  encoded.append(write_field(i+1,t,expr))
-  decoded.append(f'{f}: '+decode_field(f,t,'value.'+f))
+  encoded.append(write_field(tag,t,expr,write_value))
+  decoded.append(f'{f}: '+decode_field(t,'value.'+f,dec,base(t) not in prim and base(t) not in enums))
  construct='Self { '+', '.join(decoded)+' }'
- if name in ('Tracks','TocEntries'):construct=decode_field('items',fields[0][1],'value.items')
- elif name=='Rect':construct='[value.left, value.top, value.width, value.height]'
- elif name=='ChapterReadStatus':construct='Self::from_parts('+decode_field('completed',fields[0][1],'value.completed')+', value.active)'
+ if name=='EpubCfi':construct='Self::new(value.value, '+dec('EpubCfiScope','value.scope')+')'
+ elif name=='TocEntries':construct=decode_field(fields[0][2],'value.items',dec,True)
+ elif name=='ChapterReadStatus':construct='Self::from_parts('+decode_field(fields[0][2],'value.completed',dec,True)+', '+decode_field(fields[1][2],'value.active',dec,True)+')'
  out.extend([f'impl Codec for {domain(name)} {{',f'    type Proto = {name}Proto;',"    fn encode_fields(&self, encoder: &mut Encoder<'_>) -> Result<(), WireError> { "+' '.join(encoded)+' Ok(()) }',f'    fn from_proto(value: Self::Proto) -> Result<Self, WireError> {{ Ok({construct}) }}','}'])
 
 for name,cases in variants.items():
- for variant,fields in cases.items():message(name+variant,fields)
- tags=', '.join(str(i) for i in range(1,len(cases)+1))
- out.extend(['#[derive(Clone, PartialEq, Message)]',f'pub(super) struct {name}Proto {{',f'    #[prost(oneof="{name}Kind", tags="{tags}")]',f'    pub kind: Option<{name}Kind>,','}',f'impl Schema for {name}Proto {{'])
- if name=='LibraryStateEntry':out.extend(['    const MAX_FIELDS: usize = 524_288;', '    const MAX_DEPTH: usize = 96;'])
- out.extend(['    fn fields() -> &\'static [Field] { &[ '+', '.join(f'Field {{ tag: {i}, kind: Kind::Oneof({name}{v}Proto::fields), count: 1 }}' for i,v in enumerate(cases,1))+' ] }','}', '#[derive(Clone, PartialEq, Oneof)]',f'pub(super) enum {name}Kind {{'])
- for i,v in enumerate(cases,1):out.extend([f'    #[prost(message, tag="{i}")]',f'    {v}(Box<{name}{v}Proto>),'])
- out.append('}')
- out.extend([f'impl Codec for {name} {{',f'    type Proto = {name}Proto;',"    fn encode_fields(&self, encoder: &mut Encoder<'_>) -> Result<(), WireError> { match self {"])
- for tag,(v,fields) in enumerate(cases.items(),1):
-  pat=f'Self::{v}' + ('(inner)' if fields and fields[0][0]=='inner' else ' { '+', '.join(f for f,t in fields)+' }' if fields else '')
-  out.append(pat+f' => encoder.message({tag}, |'+('encoder' if fields else '_')+'| { '+' '.join(write_field(i,t,f) for i,(f,t) in enumerate(fields,1))+' Ok(()) }),')
- out.extend(['    } }', '    fn from_proto(value: Self::Proto) -> Result<Self, WireError> { Ok(match required(value.kind)? {'])
- for v,fields in cases.items():
-  construct=f'Self::{v}' + ('('+decode_field('inner',fields[0][1],'value.inner')+')' if fields and fields[0][0]=='inner' else ' { '+', '.join(f+': '+decode_field(f,t,'value.'+f) for f,t in fields)+' }' if fields else '')
-  out.append(f'        {name}Kind::{v}('+('value' if fields else '_')+') => '+construct+',')
- out.extend(['    }) }','}'])
- proto.extend([f'message {name} {{','  oneof kind {']+[f'    {name}{v} {"".join(("_"+c.lower()) if c.isupper() else c for c in v).lstrip("_")} = {i};' for i,v in enumerate(cases,1)]+['  }','}',''])
+ rust, schema = union(name,cases,prim,enums,dec,write_value,'pub(super)',codec=True)
+ out.extend(rust)
+ proto.extend(schema)
+# Address kinds and admission use the same variants as the payload codec.
+out.extend(['impl LibraryStateEntry {', '    /// Stable state kind from the stored-state contract.', "    pub fn kind(&self) -> &'static str { match self {"])
+for v,(tag,fields) in variants['LibraryStateEntry'].items():
+ pattern=f'Self::{v}'+('(..)' if fields and fields[0][1]=='inner' else ' { .. }' if fields else '')
+ out.append(f'        {pattern} => "{snake_case(v)}",')
+out.extend(['    } }', '    pub(crate) fn is_known_kind(kind: &str) -> bool { matches!(kind, '+ ' | '.join('"'+snake_case(v)+'"' for v in variants['LibraryStateEntry']) +') }', '}'])
 Path('client/library-backend/crates/library-replica/src/storage/generated.rs').write_text('\n'.join(out)+'\n')
 Path('client/library-backend/crates/library-replica/src/storage/state.proto').write_text('\n'.join(proto)+'\n')
 subprocess.run(['rustfmt','--edition','2024','--config','skip_children=true','client/library-backend/crates/library-replica/src/storage/generated.rs'],check=True)

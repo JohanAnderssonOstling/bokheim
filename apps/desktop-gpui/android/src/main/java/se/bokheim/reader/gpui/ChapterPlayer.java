@@ -65,6 +65,13 @@ final class ChapterPlayer extends ForwardingSimpleBasePlayer {
         return chapters.size() - 1;
     }
 
+    long remainingInChapter(int index) {
+        long duration = getPlayer().getDuration();
+        return (chapters.isEmpty() ? offset + (duration == C.TIME_UNSET ? fileDuration : duration) : chapters.get(Math.min(index, chapters.size() - 1)).end) - globalPosition();
+    }
+
+    int nextSleepChapter(int index) { return Math.min(index + 1, Math.max(0, chapters.size() - 1)); }
+
     void setArtwork(MediaMetadata metadata) { this.metadata = metadata; rebuildPlaylist(); invalidateState(); }
 
     // Position suppliers read the player directly. Only chapter boundaries need a new timeline state.
@@ -99,11 +106,9 @@ final class ChapterPlayer extends ForwardingSimpleBasePlayer {
 
     private void rebuildPlaylist() {
         items = new ArrayList<>(chapters.size());
-        String author = metadata.artist == null ? "" : metadata.artist.toString();
         for (int i = 0; i < chapters.size(); i++) {
             Chapter chapter = chapters.get(i);
-            MediaMetadata chapterMetadata = metadata.buildUpon().setArtist(MediaArtwork.credit(author, chapter.label))
-                .setSubtitle(author).setDescription(chapter.label).setAlbumTitle(chapter.label).build();
+            MediaMetadata chapterMetadata = PlaybackMetadata.chapter(metadata, chapter.label);
             MediaItem item = new MediaItem.Builder().setMediaId(bookId + ":chapter:" + i).setMediaMetadata(chapterMetadata).build();
             items.add(new MediaItemData.Builder(item.mediaId).setMediaItem(item).setMediaMetadata(chapterMetadata)
                 .setIsSeekable(true).setDurationUs((chapter.end - chapter.start) * 1000).build());

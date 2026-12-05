@@ -3,7 +3,7 @@ use super::enrichment::sql_placeholders;
 use super::loc_dump::merge_lcc;
 use super::openlibrary::authority_edition_key;
 use super::work_classification::SiblingLccEvidence;
-use crate::{error, Classification, ClassificationScheme, ClassificationSource, Isbn13, IsbnClassificationResult, LookupStatus, MetadataError, WorkClassificationMatch, LCC_SCHEME};
+use crate::{error, Classification, ClassificationScheme, EvidenceScope, Isbn13, LookupStatus, MetadataError, RichIsbnMetadataResult, RichWorkMetadataMatch, LCC_SCHEME};
 use rusqlite::{
     params_from_iter,
     types::{FromSql, ToSql},
@@ -56,11 +56,11 @@ impl<V: Clone + Default, const LIMIT: usize> EvidenceCache<V, LIMIT> {
 }
 
 #[cfg(test)]
-pub(crate) fn lookup_many(connection: &Connection, requested: Vec<String>) -> Result<Vec<IsbnClassificationResult>, MetadataError> {
+pub(crate) fn lookup_many(connection: &Connection, requested: Vec<String>) -> Result<Vec<RichIsbnMetadataResult>, MetadataError> {
     lookup_many_cached(connection, requested, &mut WorkEvidenceCache::default())
 }
 
-pub(crate) fn lookup_many_cached(connection: &Connection, requested: Vec<String>, cache: &mut WorkEvidenceCache) -> Result<Vec<IsbnClassificationResult>, MetadataError> {
+pub(crate) fn lookup_many_cached(connection: &Connection, requested: Vec<String>, cache: &mut WorkEvidenceCache) -> Result<Vec<RichIsbnMetadataResult>, MetadataError> {
     let parsed = requested.iter().map(|isbn| Isbn13::parse(isbn)).collect::<Vec<_>>();
     let isbns = parsed.iter().flatten().copied().collect::<BTreeSet<_>>();
     let mut editions = BTreeMap::<Isbn13, Vec<(i64, Option<i64>)>>::new();
@@ -100,7 +100,7 @@ pub(crate) fn lookup_many_cached(connection: &Connection, requested: Vec<String>
         .zip(parsed)
         .map(|(requested_isbn, isbn)| {
             let Some(isbn) = isbn else {
-                return Ok(IsbnClassificationResult { requested_isbn, canonical_isbn13: None, status: LookupStatus::InvalidIsbn, matches: vec![] });
+                return Ok(RichIsbnMetadataResult { requested_isbn, canonical_isbn13: None, status: LookupStatus::InvalidIsbn, matches: vec![] });
             };
             let mut by_work = BTreeMap::<(Option<i64>, i64), Vec<i64>>::new();
             for &(edition, work) in editions.get(&isbn).into_iter().flatten() {
@@ -108,38 +108,40 @@ pub(crate) fn lookup_many_cached(connection: &Connection, requested: Vec<String>
             }
             let mut matches = Vec::with_capacity(by_work.len());
             for ((work_id, _), edition_ids) in by_work {
-                let mut codes = BTreeMap::<(ClassificationScheme, String), ClassificationSource>::new();
+                let mut codes = BTreeMap::<(ClassificationScheme, String), EvidenceScope>::new();
                 for edition in &edition_ids {
                     for code in exact.get(edition).into_iter().flatten() {
-                        codes.insert(code.clone(), ClassificationSource::ExactEdition);
+                        codes.insert(code.clone(), EvidenceScope::ExactEdition);
                     }
                 }
                 if let Some(work) = work_id {
                     let exact_schemes = codes.keys().map(|(scheme, _)| *scheme).collect::<BTreeSet<_>>();
                     for code in works.get(&work).into_iter().flatten() {
                         if !exact_schemes.contains(&code.0) {
-                            codes.insert(code.clone(), ClassificationSource::Work);
+                            codes.insert(code.clone(), EvidenceScope::Work);
                         }
                     }
                 }
-                matches.push(WorkClassificationMatch {
+                matches.push(RichWorkMetadataMatch {
                     open_library_work_id: work_id.map(|work| format!("OL{work}W")),
                     exact_edition_ids: edition_ids.into_iter().map(authority_edition_key).collect(),
                     classifications: classifications(codes),
+                    ..Default::default()
                 });
             }
             if let Some(direct) = direct.get(&isbn).filter(|codes| !codes.is_empty()) {
                 if matches.is_empty() {
-                    matches.push(WorkClassificationMatch {
+                    matches.push(RichWorkMetadataMatch {
                         open_library_work_id: None,
                         exact_edition_ids: vec![],
-                        classifications: direct.iter().map(|(scheme, notation)| Classification { evidence: vec![], scheme: *scheme, notation: notation.clone(), source: ClassificationSource::ExactEdition }).collect(),
+                        classifications: direct.iter().map(|(scheme, notation)| Classification { evidence: vec![], scheme: *scheme, notation: notation.clone(), source: EvidenceScope::ExactEdition }).collect(),
+                        ..Default::default()
                     });
                 } else {
                     for matched in &mut matches {
                         let mut codes = matched.classifications.iter().map(|c| ((c.scheme, c.notation.clone()), c.source)).collect::<BTreeMap<_, _>>();
                         for code in direct {
-                            codes.entry(code.clone()).or_insert(ClassificationSource::ExactEdition);
+                            codes.entry(code.clone()).or_insert(EvidenceScope::ExactEdition);
                         }
                         matched.classifications = classifications(codes);
                     }
@@ -151,7 +153,7 @@ pub(crate) fn lookup_many_cached(connection: &Connection, requested: Vec<String>
                 1 => LookupStatus::Matched,
                 _ => LookupStatus::Ambiguous,
             };
-            Ok(IsbnClassificationResult { requested_isbn, canonical_isbn13: Some(isbn.to_string()), status, matches })
+            Ok(RichIsbnMetadataResult { requested_isbn, canonical_isbn13: Some(isbn.to_string()), status, matches })
         })
         .collect()
 }
@@ -160,7 +162,7 @@ fn code_bytes(codes: &Codes) -> usize {
     codes.iter().map(|(_, notation)| notation.len() + 64).sum()
 }
 
-fn classifications(codes: BTreeMap<(ClassificationScheme, String), ClassificationSource>) -> Vec<Classification> {
+fn classifications(codes: BTreeMap<(ClassificationScheme, String), EvidenceScope>) -> Vec<Classification> {
     codes.into_iter().map(|((scheme, notation), source)| Classification { evidence: vec![], scheme, notation, source }).collect()
 }
 
