@@ -1280,6 +1280,7 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-callback",
  "web-time",
  "zune-core 0.5.3",
  "zune-jpeg 0.5.15",

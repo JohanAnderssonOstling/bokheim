@@ -5,6 +5,7 @@ use ui_text::text;
 use super::AccountSettings;
 use gpui::Context;
 use wasm_bindgen::prelude::*;
+use wasm_callback::future_to_promise_aborting;
 
 #[wasm_bindgen(module = "/web/authentication.js")]
 extern "C" {
@@ -32,7 +33,7 @@ impl AccountSettings {
         // The form sends one JSON request; never log it, it carries credentials.
         let submit = Closure::own_aborting(move |request: String| {
             let account = account.clone();
-            wasm_bindgen_futures::future_to_promise(async move {
+            future_to_promise_aborting(async move {
                 let request = serde_json::from_str::<super::AuthenticationRequest>(&request).map_err(|_| JsValue::from_str(text!(account::could_not_read_the_sign_in_form_reload_the_page_and_try)))?;
                 request.submit(&account).await.map_err(JsValue::from_str)?;
                 Ok(JsValue::UNDEFINED)

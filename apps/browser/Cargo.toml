@@ -57,6 +57,7 @@ embedded-browser = { path = "../../client/embedded-browser" }
 gpui_android = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-callback = { path = "../../client/platforms/web/crates/wasm-callback" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

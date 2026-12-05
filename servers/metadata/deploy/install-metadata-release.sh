@@ -36,6 +36,18 @@ for required in bokheim-metadata.service; do
     fi
 done
 
+answers_link=/home/johan/data/openlibrary/answers-current.sqlite
+candidate_answers=
+previous_answers=
+answers_switched=false
+if [[ -e ${source_root}/answers-path.txt ]]; then
+    [[ -f ${source_root}/answers-path.txt && ! -L ${source_root}/answers-path.txt ]] || { echo "unsafe answer snapshot selection" >&2; exit 1; }
+    candidate_answers=$(<"${source_root}/answers-path.txt")
+    [[ ${candidate_answers} =~ ^/home/johan/data/openlibrary/v3/releases/[a-zA-Z0-9._-]+/answers\.sqlite3$ ]] || { echo "unexpected answer snapshot path" >&2; exit 1; }
+    [[ -f ${candidate_answers} && ! -L ${candidate_answers} && -r ${candidate_answers} && -L ${answers_link} ]] || { echo "missing immutable answer snapshot or current link" >&2; exit 1; }
+    previous_answers=$(readlink -- "${answers_link}")
+fi
+
 rollback_root=$(mktemp -d /var/tmp/bokheim-metadata-rollback.XXXXXX)
 metadata_binary_existed=false
 metadata_unit_existed=false
@@ -56,6 +68,10 @@ cleanup() {
     if [[ ${activation_started} == true && ${deployment_succeeded} != true ]]; then
         echo "activation failed; restoring the previous metadata release" >&2
         systemctl stop bokheim-metadata.service 2>/dev/null || true
+        if [[ ${answers_switched} == true ]]; then
+            ln -s -- "${previous_answers}" "${answers_link}.rollback.$$"
+            mv -Tf -- "${answers_link}.rollback.$$" "${answers_link}"
+        fi
         if [[ ${metadata_binary_existed} == true ]]; then
             install -o root -g root -m 0755 "${rollback_root}/metadata-server" /usr/local/bin/metadata-server
         else
@@ -84,6 +100,12 @@ trap cleanup EXIT
 
 activation_started=true
 systemctl stop bokheim-metadata.service 2>/dev/null || true
+if [[ -n ${candidate_answers} ]]; then
+    [[ $(readlink -- "${answers_link}") == "${previous_answers}" ]] || { echo "answer snapshot changed during activation" >&2; exit 1; }
+    ln -s -- "${candidate_answers}" "${answers_link}.next.$$"
+    mv -Tf -- "${answers_link}.next.$$" "${answers_link}"
+    answers_switched=true
+fi
 # Do not use a process-name-wide cleanup here. Linux truncates `comm` names,
 # which can make a long-running metadata importer look exactly like the server
 # and would interrupt an unrelated resumable snapshot build.

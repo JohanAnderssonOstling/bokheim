@@ -352,6 +352,18 @@ both back together on failure. After updating these deployment scripts or the
 service template, run `provision-metadata-deploy.sh` as root once to refresh the
 installed helper and template before deploying.
 
+Schema-1 answer overlays need a separate schema-2 copy for typed classification
+provenance. The converter keeps the immutable base and previous overlay intact:
+
+```sh
+python3 servers/metadata/deploy/upgrade-answer-schema.py answers-current.sqlite /path/to/fresh-release/answers.sqlite3
+```
+
+After readiness checks pass, put the new absolute snapshot path in the staged
+`metadata-incoming/answers-path.txt`. The activation helper accepts snapshots
+under `/home/johan/data/openlibrary/v3/releases/RELEASE/answers.sqlite3` and
+switches the current link with the server, restoring both on activation failure.
+
 Subject enrichment policy `books_v26` prefers exact-edition LCC, then the
 matched work's explicitly declared LCC, then sibling-edition evidence. A
 record with any `manual:*` subject assignment or exclusion keeps its subjects;
