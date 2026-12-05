@@ -88,14 +88,11 @@ final class UiText {
     static final String COMMON_FORWARD_30_SECONDS = "Forward 30 seconds";
     static final String COMMON_NEXT_PASSAGE = "Next passage";
     static final String COMMON_PASSWORD = "Password";
-    static final String COMMON_PAUSE = "Pause";
-    static final String COMMON_PLAY = "Play";
     static final String COMMON_PREVIOUS_PASSAGE = "Previous passage";
     static final String COMMON_SIGN_IN = "Sign in";
     static final String READER_CHAPTER_WITH_TITLE = "Chapter {number} · {title}";
     static final String READER_DEVICE_VOICE = "Device voice";
     static final String READER_DEVICE_VOICE_VARIANT = "{language} · Voice {number}";
-    static final String READER_READ_ALOUD = "Read aloud";
 
     static String format(String template, Object... parameters) {
         if (parameters.length % 2 != 0) throw new IllegalArgumentException("Expected name/value pairs");
