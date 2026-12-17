@@ -1,5 +1,25 @@
 //! Kobo hardware operations that are independent of any UI framework.
 
+pub mod battery;
+#[cfg(target_os = "linux")]
+pub mod bluetooth;
+pub mod brightness;
+pub mod control;
+mod frontlight;
+pub mod natural_light;
+#[cfg(target_os = "linux")]
+pub mod power;
+#[cfg(target_os = "linux")]
+pub mod process;
+pub mod profile;
+#[cfg(target_os = "linux")]
+mod radio;
+#[cfg(target_os = "linux")]
+mod rtc;
+pub mod settings;
+#[cfg(target_os = "linux")]
+pub mod wifi;
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -16,6 +36,17 @@ const TOUCH_DEACTIVATION_DELAY: Duration = Duration::from_secs(2);
 /// Suspends the Kobo to RAM and performs the hardware recovery required after
 /// the kernel returns. This follows Plato's Kobo suspend/resume ordering.
 pub fn suspend() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let session = power::SleepSession::prepare(None)?;
+    let result = suspend_kernel();
+    #[cfg(target_os = "linux")]
+    let result = result.and(session.finish());
+    result
+}
+
+/// One kernel suspend/resume cycle. The logical sleep session owns lights and
+/// Wi-Fi separately, so an unsolicited wake need not restore either of them.
+pub fn suspend_kernel() -> io::Result<()> {
     let total_started = Instant::now();
     eprintln!("KOBO_SUSPEND phase=requested elapsed_ms=0");
 
@@ -93,14 +124,14 @@ fn key_capability_contains(capabilities: &str, code: usize) -> bool {
 
 fn resume_hardware() -> io::Result<()> {
     write_value(POWER_STATE_EXTENDED, b"0").map_err(|error| power_error("reactivate touch", POWER_STATE_EXTENDED, error))?;
-    if matches!(std::env::var("PRODUCT").as_deref(), Ok("alyssum" | "dahlia")) {
+    if profile::current()?.needs_touch_reactivation() {
         write_value(LEGACY_TOUCH_COMMAND, b"a")?;
     }
     Ok(())
 }
 
 fn sync_filesystems() {
-    // Avoid spawning BusyBox from a static musl process on Kobo.
+    // Synchronize without spawning a firmware process.
     unsafe { libc::sync() };
 }
 

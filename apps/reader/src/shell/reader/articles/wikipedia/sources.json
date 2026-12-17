@@ -1,0 +1,60 @@
+{
+  "retrieved": "2026-11-30",
+  "stylesheets": [
+    {
+      "file": "upstream-ltr.css",
+      "url": "https://en.wikipedia.org/w/load.php?modules=mediawiki.skinning.content.parsoid%7Cmediawiki.skinning.interface%7Cmediawiki.page.gallery.styles%7Cext.cite.parsoid.styles%7Cext.cite.styles%7Cext.math.styles%7Cext.imagemap.styles%7Cext.pygments%7Cext.tmh.player.styles%7Cext.phonos.styles%7Cext.phonos.icons%7Csite.styles&lang=en&only=styles&skin=vector",
+      "upstream_sha256": "6e55f26db3fd366869be94c6747aef75bef908d0b97806125c11b23308369c6f",
+      "sha256": "c659b1d943d3cb4576ad5ccecdd254c60d8b5be021623b5b913f2001b91b91d4",
+      "bytes": 32297,
+      "modules": [
+        "mediawiki.skinning.content.parsoid",
+        "mediawiki.skinning.interface",
+        "mediawiki.page.gallery.styles",
+        "ext.cite.parsoid.styles",
+        "ext.cite.styles",
+        "ext.math.styles",
+        "ext.imagemap.styles",
+        "ext.pygments",
+        "ext.tmh.player.styles",
+        "ext.phonos.styles",
+        "ext.phonos.icons",
+        "site.styles"
+      ],
+      "rules": 267
+    },
+    {
+      "file": "upstream-rtl.css",
+      "url": "https://en.wikipedia.org/w/load.php?modules=mediawiki.skinning.content.parsoid%7Cmediawiki.skinning.interface%7Cmediawiki.page.gallery.styles%7Cext.cite.parsoid.styles%7Cext.cite.styles%7Cext.math.styles%7Cext.imagemap.styles%7Cext.pygments%7Cext.tmh.player.styles%7Cext.phonos.styles%7Cext.phonos.icons%7Csite.styles&lang=ar&only=styles&skin=vector",
+      "upstream_sha256": "00b72fe7908e552a5100ba6e7a9d06ea5ca2bdc11cad332c09b3555c96c6df16",
+      "sha256": "4f309e7863481e715fdccdd4ad3a584e8be3b4aa08d579963020e8bc396ceb15",
+      "bytes": 32289,
+      "modules": [
+        "mediawiki.skinning.content.parsoid",
+        "mediawiki.skinning.interface",
+        "mediawiki.page.gallery.styles",
+        "ext.cite.parsoid.styles",
+        "ext.cite.styles",
+        "ext.math.styles",
+        "ext.imagemap.styles",
+        "ext.pygments",
+        "ext.tmh.player.styles",
+        "ext.phonos.styles",
+        "ext.phonos.icons",
+        "site.styles"
+      ],
+      "rules": 267
+    }
+  ],
+  "modifications": [
+    "Resolve non-data CSS url() references against the source stylesheet URL so local serving preserves asset locations.",
+    "Add a final newline.",
+    "Remove print-only @media blocks: the Wikipedia reader uses screen media.",
+    "Remove rules requiring skin-theme-clientpref-* classes: the reader uses its own theme adaptation, not Wikipedia skin theme classes.",
+    "Remove empty rules and earlier exact duplicate selector/declaration rules within identical media/supports contexts; retain the last copy in cascade order and remove empty enclosing blocks.",
+    "Combine adjacent simple .mw-highlight token selectors with identical declaration blocks without moving rules.",
+    "Remove Wikipedia website chrome, editor and website preference rules; retain article layout and content rules.",
+    "Remove JavaScript playback-widget, pronunciation-button, volume-icon, TOC-toggle and slideshow-button styling and the two unused playback keyframe animations; preserve static media, pronunciation text, TOC and gallery layout.",
+    "Remove earlier exact duplicates under equivalent screen media contexts, retaining viewport/supports conditions and the final occurrence. Screen media are equivalent to unconditional rules for this article provider."
+  ]
+}

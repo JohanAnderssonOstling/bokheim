@@ -1,22 +1,21 @@
 //! Axum transport adapter for the synchronization server.
 
 mod account;
-mod admin;
 mod assets;
 mod bandwidth;
 mod extract;
 mod notifications;
-mod operations;
+mod playback;
 mod state;
 mod sync;
-mod traffic;
+mod trace;
 
 use axum::{
-    Router,
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{header, Method, StatusCode},
     middleware,
     routing::{delete, get, head, post},
+    Router,
 };
 use server_account::PostgresAccountService;
 use server_asset_store::FsAssetStore;
@@ -26,11 +25,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tower::limit::ConcurrencyLimitLayer;
-use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
+use tower_http::{
+    cors::{Any, CorsLayer},
+    timeout::{RequestBodyTimeoutLayer, TimeoutLayer},
+};
 
 pub use bandwidth::TransferLimits;
 pub use notifications::NotificationConfig;
-pub use operations::OperationalServices;
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = server_asset_store::MAX_BOOK_UPLOAD_DURATION;
@@ -124,39 +125,46 @@ fn parse_bounded<T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display>(n
 }
 
 pub fn router_with_operational_limits(
-    database: PostgresDatabase, account_routes: Router, account: Arc<PostgresAccountService>, sync: Arc<PostgresSyncRepository>, assets: Arc<AssetApplication>, readiness: Arc<Readiness>, transfer_limits: TransferLimits,
-    request_limits: RequestLimits, notification_config: NotificationConfig, operational_services: OperationalServices, client_address_source: server_account::ClientAddressSource,
+    account_routes: Router, account: Arc<PostgresAccountService>, sync: Arc<PostgresSyncRepository>, assets: Arc<AssetApplication>, readiness: Arc<Readiness>, transfer_limits: TransferLimits, request_limits: RequestLimits,
+    notification_config: NotificationConfig,
 ) -> Router {
-    let traffic = traffic::TrafficRecorder::new(database.clone(), client_address_source);
-    let state = AppState::new(database, account, sync, assets, readiness, transfer_limits, request_limits, notification_config, operational_services, traffic.clone());
+    let state = AppState::new(account, sync, assets, readiness, transfer_limits, request_limits, notification_config);
     let routes = Router::new()
         .route("/api/live", get(live))
         .route("/api/ready", get(ready))
         .route("/api/health", get(ready))
         .route("/api/notifications", get(notifications::connect))
-        .route("/api/account/storage", get(account::get_storage_usage))
-        .route("/api/account/storage/libraries", get(account::get_library_storage_usage))
+        .route("/api/account/snapshot", get(account::get_snapshot))
+        .route("/api/account/entitlements", get(account::get_entitlements))
+        .route("/api/account/storage/books", get(account::get_book_storage))
         .route("/api/sync/exchange", post(sync::exchange_events))
-        .route("/api/sync/inventory", post(sync::compare_state_inventory))
-        .route("/api/libraries", get(sync::list_libraries).post(sync::upsert_library))
-        .route("/api/libraries/deleted", get(sync::list_deleted_libraries))
+        .route("/api/libraries", post(sync::create_library).put(sync::rename_library))
         .route("/api/libraries/:library_id", delete(sync::delete_library))
         .route("/api/libraries/:library_id/blobs/:hash", head(assets::head_blob).get(assets::get_blob).put(assets::put_blob))
+        .route("/api/libraries/:library_id/blobs/:hash/playback", post(playback::issue))
+        .route("/api/playback/:ticket", get(playback::read).head(playback::read).delete(playback::revoke))
+        .route("/api/playback/:ticket/tracks/:index", get(playback::read_track).head(playback::read_track))
         .route("/api/libraries/:library_id/blobs/negotiate", post(assets::post_blob_manifest))
-        .route("/api/libraries/:library_id/thumbnails/:content_hash", head(assets::head_thumbnail).get(assets::get_thumbnail).put(assets::put_thumbnail))
+        .route(
+            "/api/libraries/:library_id/thumbnails/:content_hash",
+            head(assets::head_thumbnail).get(assets::get_thumbnail).put(assets::put_thumbnail).delete(assets::delete_thumbnail).layer(DefaultBodyLimit::max(sync_common::MAX_THUMBNAIL_BYTES as usize + 64 * 1024)),
+        )
+        .route("/api/libraries/:library_id/thumbnails/presence", post(assets::post_thumbnail_presence))
         .route("/api/libraries/:library_id/thumbnail-batch", post(assets::post_thumbnail_batch).put(assets::put_thumbnail_batch).layer(DefaultBodyLimit::max(sync_common::api::assets::MAX_THUMBNAIL_BATCH_BYTES + 1024 * 1024)))
-        .route("/api/admin/overview", get(admin::overview))
-        .route("/api/admin/traffic", get(admin::traffic))
-        .route("/api/admin/requests", get(admin::requests))
-        .route("/api/admin/engagement", get(admin::engagement))
-        .route("/api/admin/accounts", get(admin::accounts))
-        .route("/api/admin/services", get(admin::services))
-        .route("/api/admin/catalog-identity-reviews", get(admin::catalog_identity_reviews))
-        .route("/api/admin/catalog-identity-reviews/:review_id", post(admin::catalog_identity_review_action).layer(DefaultBodyLimit::max(16 * 1024)))
-        .route("/api/admin/login", post(admin::login).layer(DefaultBodyLimit::max(16 * 1024)))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state);
-    request_limits.apply(account_routes.merge(routes)).layer(middleware::from_fn_with_state(traffic, traffic::record_traffic))
+    request_limits.apply(account_routes.merge(routes)).layer(middleware::from_fn(trace::trace_request)).layer(browser_cors_layer())
+}
+
+/// Browser transport policy for the same bearer-token API used by native
+/// clients. This deliberately does not enable credentialed cross-origin
+/// requests. Browser clients send bearer credentials explicitly.
+fn browser_cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::HeaderName::from_static("x-bokheim-content-hash"), header::HeaderName::from_static("x-bokheim-trace-id"), header::ACCEPT, header::AUTHORIZATION, header::CONTENT_TYPE, header::IF_RANGE, header::RANGE])
+        .expose_headers([header::HeaderName::from_static("x-bokheim-content-hash"), header::ACCEPT_RANGES, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::CONTENT_TYPE, header::ETAG])
 }
 
 async fn live() -> (StatusCode, &'static str) {
@@ -174,5 +182,38 @@ fn readiness_response(result: Result<(), String>) -> (StatusCode, &'static str) 
             tracing::error!(%reason, "readiness probe failed");
             (StatusCode::SERVICE_UNAVAILABLE, "not ready")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn bearer_api_accepts_browser_preflight() {
+        let app = Router::new().route("/api/auth/login", post(|| async { StatusCode::OK })).layer(browser_cors_layer());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/auth/login")
+                    .header(header::ORIGIN, "http://localhost:4173")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "accept,content-type,x-bokheim-trace-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+        assert!(response.headers().get(header::ACCESS_CONTROL_ALLOW_METHODS).unwrap().to_str().unwrap().contains("POST"));
+        let allowed_headers = response.headers().get(header::ACCESS_CONTROL_ALLOW_HEADERS).unwrap().to_str().unwrap();
+        assert!(allowed_headers.contains("accept"));
+        assert!(allowed_headers.contains("content-type"));
+        assert!(allowed_headers.contains("x-bokheim-trace-id"));
     }
 }

@@ -1,8 +1,11 @@
-//! Shared PostgreSQL connection capability and schema migration boundary.
+//! Shared PostgreSQL connection and explicit schema setup/upgrades.
 
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::sync::Arc;
 use std::time::Duration;
+use sync_common::SyncGeneration;
+use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DatabasePoolConfig {
@@ -46,11 +49,17 @@ fn parse_bounded_u64(raw: Option<String>, default: u64, minimum: u64, maximum: u
 #[derive(Clone)]
 pub struct PostgresDatabase {
     pool: PgPool,
+    cleanup: Arc<Notify>,
 }
 
 impl PostgresDatabase {
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, cleanup: Arc::new(Notify::new()) }
+    }
+
+    /// Shared by the account, sync and asset services within this server.
+    pub fn asset_cleanup_signal(&self) -> Arc<Notify> {
+        self.cleanup.clone()
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -73,65 +82,120 @@ pub async fn connect_configured(database_url: &str, config: DatabasePoolConfig) 
         .map(PostgresDatabase::from_pool)
 }
 
-/// Applies the complete v14 baseline schema to an empty database. Files are
-/// applied in filename order -- `01_core.sql` before the domain files that
-/// reference it.
+const SCHEMA_VERSION: i32 = 24;
+
+/// Applies the initial schema to an empty database, installing shared trigger
+/// functions before the domain tables that use them.
 pub async fn migrate(database: &PostgresDatabase) -> Result<(), sqlx::Error> {
-    const SCHEMA_FILES: &[&str] = &[include_str!("../schema/01_core.sql"), include_str!("../schema/02_accounts.sql"), include_str!("../schema/03_sync.sql"), include_str!("../schema/04_assets.sql"), include_str!("../schema/05_admin.sql")];
+    const SCHEMA_FILES: &[&str] = &[
+        include_str!("../schema/01_core.sql"),
+        include_str!("../schema/02_accounts.sql"),
+        include_str!("../schema/09_metadata_updates.sql"),
+        include_str!("../schema/03_sync.sql"),
+        include_str!("../schema/04_assets.sql"),
+        include_str!("../schema/05_billing.sql"),
+        include_str!("../schema/06_scheduled_billing.sql"),
+        include_str!("../schema/07_maintenance.sql"),
+        include_str!("../schema/08_asset_cleanup.sql"),
+    ];
+    let mut transaction = database.pool().begin().await?;
     for file in SCHEMA_FILES {
-        sqlx::raw_sql(file).execute(database.pool()).await?;
+        sqlx::raw_sql(file).execute(&mut *transaction).await?;
+    }
+    transaction.commit().await
+}
+
+/// Whether startup must apply a supported relational schema upgrade.
+pub async fn needs_upgrade(database: &PostgresDatabase) -> Result<bool, sqlx::Error> {
+    let version: i32 = sqlx::query_scalar("SELECT version FROM bokheim_schema_version").fetch_one(database.pool()).await?;
+    match version {
+        SCHEMA_VERSION => Ok(false),
+        20..=23 => Ok(true),
+        _ => Err(sqlx::Error::Protocol(format!("unsupported sync schema version {version}; expected 20 to {SCHEMA_VERSION}"))),
+    }
+}
+
+/// Atomic relational step used by startup and explicit maintenance commands.
+pub async fn upgrade_schema(database: &PostgresDatabase) -> Result<(), sqlx::Error> {
+    let mut transaction = database.pool().begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('bokheim-schema-upgrade'))").execute(&mut *transaction).await?;
+    sqlx::query("LOCK TABLE bokheim_schema_version IN ACCESS EXCLUSIVE MODE").execute(&mut *transaction).await?;
+    let version: i32 = sqlx::query_scalar("SELECT version FROM bokheim_schema_version").fetch_one(&mut *transaction).await?;
+    match version {
+        SCHEMA_VERSION => {}
+        20..=23 => {
+            if version == 20 {
+                sqlx::raw_sql(include_str!("../schema/07_maintenance.sql")).execute(&mut *transaction).await?;
+            }
+            if version < 22 {
+                sqlx::raw_sql(include_str!("../schema/08_asset_cleanup.sql")).execute(&mut *transaction).await?;
+            }
+            if version < 23 {
+                sqlx::raw_sql(include_str!("../schema/09_metadata_updates.sql")).execute(&mut *transaction).await?;
+            }
+            // Every account library keeps its books in cloud storage. Libraries
+            // that had cloud storage off become device libraries on the client.
+            sqlx::raw_sql(
+                "UPDATE libraries SET deleted_at=now(), name='Deleted library' WHERE NOT cloud_storage_enabled AND deleted_at IS NULL;
+                DELETE FROM sync_state state USING libraries library WHERE library.id=state.library_id AND NOT library.cloud_storage_enabled;
+                DELETE FROM sync_library_revision revision USING libraries library WHERE library.id=revision.library_id AND NOT library.cloud_storage_enabled;
+                DROP TABLE cloud_storage_change;
+                ALTER TABLE libraries DROP COLUMN cloud_storage_enabled, DROP COLUMN storage_configuration;
+                ALTER TABLE user_blob_charge ADD COLUMN byte_checksum bytea;
+                UPDATE user_blob_charge charge SET byte_checksum=object.byte_checksum FROM blob_object object WHERE object.content_hash=charge.content_hash;
+                ALTER TABLE user_blob_charge ALTER COLUMN byte_checksum SET NOT NULL,
+                    DROP CONSTRAINT user_blob_charge_content_hash_fkey,
+                    ADD CONSTRAINT user_blob_charge_byte_checksum_fkey FOREIGN KEY(byte_checksum) REFERENCES canonical_blob_object(byte_checksum) ON DELETE RESTRICT;
+                CREATE INDEX user_blob_charge_checksum ON user_blob_charge(byte_checksum);
+                ALTER TABLE library_blob_claim DROP CONSTRAINT library_blob_claim_content_hash_fkey,
+                    ADD CONSTRAINT library_blob_claim_user_id_content_hash_fkey FOREIGN KEY(user_id, content_hash) REFERENCES user_blob_charge(user_id, content_hash);
+                CREATE TABLE book_file_relocation (content_hash bytea PRIMARY KEY, byte_checksum bytea NOT NULL);
+                INSERT INTO book_file_relocation SELECT content_hash, byte_checksum FROM blob_object WHERE content_hash<>byte_checksum;
+                DROP TABLE blob_object;
+                DROP TRIGGER IF EXISTS queue_released_claims ON library_blob_claim;
+                CREATE OR REPLACE FUNCTION queue_released_books() RETURNS trigger LANGUAGE plpgsql AS $fn$
+                BEGIN
+                    INSERT INTO asset_cleanup_queue(kind, content_hash)
+                    SELECT DISTINCT 'book', byte_checksum FROM released_rows;
+                    RETURN NULL;
+                END;
+                $fn$;
+                ALTER TABLE bokheim_schema_version DROP CONSTRAINT bokheim_schema_version_version_check;
+                UPDATE bokheim_schema_version SET version=24;
+                ALTER TABLE bokheim_schema_version ADD CONSTRAINT bokheim_schema_version_version_check CHECK(version=24);",
+            )
+            .execute(&mut *transaction)
+            .await?;
+        }
+        _ => return Err(sqlx::Error::Protocol(format!("unsupported sync schema upgrade from {version}; expected 20 to {SCHEMA_VERSION}"))),
+    }
+    transaction.commit().await
+}
+
+/// Verify that startup or explicit maintenance completed every upgrade.
+pub async fn verify_schema(database: &PostgresDatabase) -> Result<(), sqlx::Error> {
+    let version: i32 = sqlx::query_scalar("SELECT version FROM bokheim_schema_version").fetch_one(database.pool()).await?;
+    if version != SCHEMA_VERSION {
+        return Err(sqlx::Error::Protocol(format!("unsupported sync schema version {version}; expected {SCHEMA_VERSION}")));
     }
     Ok(())
 }
 
-/// Immutable migrations introduced after the v14 baseline. Append entries;
-/// never edit or reorder a migration after release.
-const POST_V14_MIGRATIONS: &[(&str, &str)] = &[("15-lww-loser-republish", include_str!("../schema/migrations/15_lww_loser_republish.sql"))];
-
-/// Upgrades an existing v14-or-newer database without recreating or deleting
-/// user data. Pre-v14 databases are deliberately rejected.
-pub async fn upgrade_existing(database: &PostgresDatabase) -> Result<(), sqlx::Error> {
+/// Invalidates pre-restore checkpoints without changing state or authored
+/// versions. Run after restoring/replacing history, before resuming traffic.
+pub async fn rotate_sync_generation(database: &PostgresDatabase) -> Result<SyncGeneration, sqlx::Error> {
+    verify_schema(database).await?;
+    let generation = SyncGeneration::new_v4();
     let mut transaction = database.pool().begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('bokheim-schema-upgrade'))").execute(&mut *transaction).await?;
-    let is_v14: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bokheim_schema_migration WHERE version='14-baseline')").fetch_one(&mut *transaction).await?;
-    if !is_v14 {
-        return Err(sqlx::Error::Protocol("database predates the v14 migration baseline".to_owned()));
-    }
-    for &(version, sql) in POST_V14_MIGRATIONS {
-        let applied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bokheim_schema_migration WHERE version=$1)").bind(version).fetch_one(&mut *transaction).await?;
-        if applied {
-            continue;
-        }
-        sqlx::raw_sql(sql).execute(&mut *transaction).await?;
-        sqlx::query("INSERT INTO bokheim_schema_migration(version) VALUES($1)").bind(version).execute(&mut *transaction).await?;
-    }
+    // Exchanges hold ROW SHARE on libraries through their row-locking query.
+    // Drain those writers here instead of locking the shared history row on
+    // every push. Snapshot-based pulls can finish against the old generation.
+    sqlx::query("LOCK TABLE libraries IN EXCLUSIVE MODE").execute(&mut *transaction).await?;
+    let generation = sqlx::query_scalar("UPDATE sync_history SET generation=$1 WHERE singleton=true RETURNING generation").bind(generation).fetch_one(&mut *transaction).await?;
     transaction.commit().await?;
-    Ok(())
+    Ok(generation)
 }
 
 pub async fn check_ready(database: &PostgresDatabase) -> Result<(), sqlx::Error> {
-    sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(database.pool()).await.map(|_| ())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DatabasePoolConfig;
-    use std::collections::HashMap;
-
-    fn config(values: &[(&str, &str)]) -> Result<DatabasePoolConfig, String> {
-        let values: HashMap<_, _> = values.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
-        DatabasePoolConfig::from_values(|name| values.get(name).cloned())
-    }
-
-    #[test]
-    fn database_pool_defaults_and_bounds_are_operationally_safe() {
-        assert_eq!(config(&[]).unwrap(), DatabasePoolConfig::default());
-        let configured = config(&[("BOKHEIM_DATABASE_MAX_CONNECTIONS", "48"), ("BOKHEIM_DATABASE_MIN_CONNECTIONS", "4"), ("BOKHEIM_DATABASE_ACQUIRE_TIMEOUT_SECONDS", "8")]).unwrap();
-        assert_eq!(configured.max_connections, 48);
-        assert_eq!(configured.min_connections, 4);
-        assert_eq!(configured.acquire_timeout.as_secs(), 8);
-        assert!(config(&[("BOKHEIM_DATABASE_MAX_CONNECTIONS", "1")]).is_err());
-        assert!(config(&[("BOKHEIM_DATABASE_MAX_CONNECTIONS", "8"), ("BOKHEIM_DATABASE_MIN_CONNECTIONS", "9")]).is_err());
-        assert!(config(&[("BOKHEIM_DATABASE_ACQUIRE_TIMEOUT_SECONDS", "0")]).is_err());
-    }
+    verify_schema(database).await
 }

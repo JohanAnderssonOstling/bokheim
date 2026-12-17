@@ -1,31 +1,41 @@
 [package]
 name = "desktop-gpui"
-version = "0.1.6"
+version = "0.1.19"
 edition = "2024"
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+path = "src/lib.rs"
 
 [features]
 default = ["desktop"]
-audiobooks = ["dep:audiobook-player", "browser-ui/audiobooks"]
+# Publishing enables this ceiling; diagnostic release builds can omit it.
+release-logging = ["log/release_max_level_info"]
 desktop = [
-    "audiobooks",
+    "browser-ui/graph",
+    "reader-ui/image-zoom",
+    "reader-ui/native-audio",
+    "reader-ui/native-tts",
     "dep:gpui_platform",
     "dep:image",
-    "dep:reqwest",
-    "dep:semver",
-    "dep:sha2",
-    "epub_svelte_lib/desktop",
-    "browser-ui/desktop-backend",
-    "reader-ui/desktop-backend",
-    "reader-ui/native-audio",
-    "reader-ui/pdf",
+    "dep:tokio",
+    "dep:update-client",
+    "dep:native-update-host",
+    "browser-ui/filesystem-libraries",
 ]
 # Flatpak installs PDFium as /app/lib/libpdfium.so. Keep this separate from the
-# normal desktop feature so standalone binaries remain self-contained.
-flatpak = ["desktop", "reader-ui/packaged-pdfium"]
-kobo = ["dep:gpui_kobo", "dep:kobo-device", "epub_svelte_lib/scanner", "browser-ui/kobo", "reader-ui/kobo"]
+# normal desktop feature, which loads the executable-relative PDFium package.
+flatpak = ["desktop", "reader-ui/packaged-pdfium", "application-shell/packaged-pdfium"]
+# Kobo is a touch device, so it takes the mobile surface too: swipe handling
+# is gated on `mobile`, and without it the hardware buttons were the only way
+# to turn a page on a touchscreen reader.
+kobo = ["mobile", "dep:gpui_kobo", "dep:kobo-device", "dep:kobo-update", "browser-ui/kobo", "reader-ui/kobo", "application-shell/kobo", "http-response/bundled-roots"]
+mobile = ["browser-ui/mobile", "reader-ui/mobile", "application-shell/mobile", "ui-components/mobile"]
+android = ["mobile", "browser-ui/graph", "reader-ui/image-zoom", "browser-ui/filesystem-libraries", "reader-ui/native-tts", "dep:reader-speech", "dep:audiobook-player", "dep:gpui_android", "dep:gpui_platform", "dep:update-client", "dep:native-update-host"]
 
 [[bin]]
-name = "desktop-gpui"
+name = "bokheim"
 path = "src/main.rs"
 required-features = ["desktop"]
 
@@ -35,23 +45,50 @@ path = "src/bin/desktop-gpui-kobo.rs"
 required-features = ["kobo"]
 
 [dependencies]
+operation-failure = { path = "../../shared/operation-failure" }
+app-preferences = { path = "../../client/preferences", features = ["store"] }
+ui-text = { path = "../ui-text" }
 async-channel = "2"
-audiobook-player = { path = "../ui/gpui/audiobook-player", optional = true }
-ui-runtime = { path = "../ui/gpui/runtime" }
-ui-components = { path = "../ui/gpui/components" }
-browser-ui = { path = "../ui/gpui/browser", default-features = false }
-epub_svelte_lib = { package = "epub-svelte", path = "../../client/backend", default-features = false }
+application-shell = { path = "../application-shell", default-features = false }
+ui-components = { path = "../components", default-features = false }
+browser-ui = { path = "../browser", default-features = false }
+app = { path = "../../client/app", default-features = false }
+client-platform-runtime = { path = "../../client/platforms/runtime" }
 gpui.workspace = true
+gpui_android = { workspace = true, optional = true }
 gpui-component.workspace = true
 gpui_platform = { workspace = true, optional = true }
-gpui_kobo = { path = "../../../GPUI-Fork/crates/gpui_kobo", optional = true }
-image = { version = "0.25.1", default-features = false, features = ["png"], optional = true }
+gpui_kobo = { workspace = true, optional = true }
+fs2 = "0.4"
+image = { workspace = true, features = ["png"], optional = true }
 kobo-device = { path = "../kobo-device", optional = true }
+kobo-update = { path = "../../client/updates/kobo", optional = true }
 log = "0.4"
-reqwest = { version = "0.11", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
-reader-ui = { path = "../ui/gpui/reader", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
-semver = { version = "1", optional = true }
+reader-ui = { path = "../reader", default-features = false }
+library-model = { path = "../../client/library-model" }
+http-response = { workspace = true }
+update-client = { path = "../../client/updates/core", features = ["blocking"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+tempfile = "3"
+url = "2"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+embedded-browser = { path = "../../client/embedded-browser" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+embedded-browser-ui = { path = "../browser/crates/embedded-browser-ui", default-features = false }
+subject-projection = { path = "../../shared/subject-projection" }
+rustls-platform-verifier = "0.7.1"
+reader-speech = { path = "../reader/crates/speech", optional = true }
+audiobook-player = { path = "../audiobook-player", default-features = false, optional = true }
+anyhow = "1"
+jni = "0.22.4"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))'.dependencies]
+native-update-host = { path = "../../client/updates/native-host", optional = true }

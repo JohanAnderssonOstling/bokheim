@@ -12,78 +12,85 @@
 	}
 }
 
+# Shared by the API host and browser proxy. The wire media type is outside
+# Caddy's default compression matcher; images and audiobook ranges stay separate.
+(bokheim_protobuf_compression) {
+	encode zstd gzip {
+		match {
+			header Content-Type application/vnd.bokheim+protobuf*
+		}
+	}
+}
+
 {$BOKHEIM_DOMAIN} {
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		-Server
 	}
 
+	import bokheim_protobuf_compression
 	reverse_proxy unix//run/bokheim/sync.sock
 }
 
 {$BOKHEIM_APP_DOMAIN:app.bokheim.se} {
 	header {
 		Strict-Transport-Security "max-age=31536000"
-		Cross-Origin-Opener-Policy "same-origin"
-		Cross-Origin-Embedder-Policy "require-corp"
 		X-Content-Type-Options "nosniff"
 		-Server
 	}
+	header {
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Embedder-Policy "require-corp"
+	}
 
-	# Covers the proxied API and any static file the build left without a
-	# sibling. Static assets are answered from their precompressed sidecars
-	# below, which is both smaller and free of per-request work.
+	# Compress the GPUI JavaScript and WebAssembly bundle in transit.
 	encode zstd gzip
 
-	# Everything under this prefix carries a content hash, so the name changes
-	# whenever the bytes do and the response never needs revalidating.
-	@immutable path /_app/immutable/*
+	# The HTML shell always revalidates, while each build's versioned bundle is
+	# immutable. A new deployment changes the bundle URL, so cached JavaScript
+	# can never be paired with WebAssembly from another build.
+	@immutable path /pkg/*
 	header @immutable Cache-Control "public, max-age=31536000, immutable"
 
-	# The shell names those hashed files, and the assets outside the prefix are
-	# unhashed, so neither may outlive a deploy: revalidate every time and let
-	# the 304 keep it cheap. Without this the browser invents its own freshness
-	# and can serve an index that points at assets the release replaced.
 	@revalidate not {
-		path /_app/immutable/* /api/* /admin/*
+		path /api/* /pkg/* /dictionaries/*
 	}
 	header @revalidate Cache-Control "no-cache"
 
+	# Credential associations must be JSON, never the SPA fallback or a redirect.
+	handle /.well-known/assetlinks.json {
+		root * /usr/local/share/bokheim-web/current
+		header Content-Type application/json
+		file_server {
+			precompressed br gzip
+		}
+	}
+
 	handle /api/* {
+		import bokheim_protobuf_compression
 		reverse_proxy unix//run/bokheim/sync.sock
 	}
 
-	redir /admin /admin/
-
-	handle_path /admin/* {
-		header {
-			Cache-Control "no-store"
-			Content-Security-Policy "default-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+	# Curated archives are verified at publication and named by SHA-256. Keep
+	# them outside versioned web bundles so old clients retain their downloads.
+	handle /dictionaries/* {
+		root * /srv/bokheim-updates/public
+		header Cache-Control "public, max-age=31536000, immutable" {
+			match status 200 206 304
 		}
-		root * /usr/local/share/bokheim-web/current/admin
-		try_files {path} /index.html
-		file_server
+		header Access-Control-Allow-Origin "*"
+		file_server {
+			hide *.pending
+		}
 	}
 
 	handle {
 		root * /usr/local/share/bokheim-web/current
 		try_files {path} /index.html
-		# `npm run build:web` writes a .br next to each artifact. Caddy serves
-		# it when the client accepts brotli and falls back to the origin file
-		# otherwise, where `encode` compresses on the fly.
 		file_server {
-			precompressed br
+			precompressed br gzip
 		}
 	}
-}
-
-{$BOKHEIM_CATALOG_DOMAIN} {
-	header {
-		Strict-Transport-Security "max-age=31536000"
-		-Server
-	}
-
-	reverse_proxy 127.0.0.1:8090
 }
 
 {$BOKHEIM_METADATA_DOMAIN:meta.bokheim.se} {
@@ -93,8 +100,9 @@
 		-Server
 	}
 
-	@metadata_api path /health /v1/enrichment /v2/enrichment /v2/edition-identities
+	@metadata_api path /health /v4/books /v3/works /v2/audiobooks/audible /v3/covers/*
 	handle @metadata_api {
+		import bokheim_protobuf_compression
 		reverse_proxy 127.0.0.1:8091
 	}
 
@@ -108,5 +116,67 @@
 		-Server
 	}
 
-	reverse_proxy 127.0.0.1:8093
+	# Browsers download the taxonomy snapshot at runtime; SQLite compresses well.
+	encode zstd gzip
+
+	handle /releases/* {
+		root * /srv/bokheim-updates/public/taxonomy
+		header Cache-Control "public, max-age=31536000, immutable"
+		header Access-Control-Allow-Origin "*"
+		file_server
+	}
+
+	respond 404
+}
+
+{$BOKHEIM_CATALOG_DOMAIN:catalogs.bokheim.se} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Access-Control-Allow-Origin "*"
+		-Server
+	}
+
+	# SQLite is excluded by encode's default content-type filter. Match the
+	# snapshot path explicitly and compress successful full downloads.
+	@catalog_snapshot path /releases/*/catalog.sqlite3
+	encode @catalog_snapshot zstd gzip {
+		match {
+			status 200
+		}
+	}
+
+	# Snapshots, books and covers are named by release or content hash, so
+	# every URL is immutable. Downloads need no account.
+	@files path /releases/* /books/* /covers/*
+	handle @files {
+		root * /srv/bokheim-updates/public/catalog
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server {
+			# Publication supplies stronger compression once per release.
+			precompressed zstd gzip
+		}
+	}
+
+	respond 404
+}
+
+{$BOKHEIM_UPDATES_DOMAIN:updates.bokheim.se} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Access-Control-Allow-Origin "*"
+		-Server
+	}
+	root * /srv/bokheim-updates/public/updates
+	handle /v1/* {
+		header Content-Type application/json
+		header Cache-Control "no-cache"
+		file_server
+	}
+	handle /releases/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+	respond 404
 }

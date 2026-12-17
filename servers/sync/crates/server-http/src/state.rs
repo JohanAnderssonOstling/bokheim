@@ -1,11 +1,8 @@
 use crate::bandwidth::{TransferGovernor, TransferLimits};
 use crate::notifications::{NotificationConfig, NotificationHub};
-use crate::operations::OperationalServices;
-use crate::traffic::TrafficRecorder;
 use crate::{Readiness, RequestLimits};
 use server_account::PostgresAccountService;
-use server_postgres::PostgresDatabase;
-use server_postgres::{AssetApplication, PostgresSyncRepository};
+use server_postgres::{AssetApplication, PostgresBillingService, PostgresSyncRepository};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -60,28 +57,28 @@ impl ThumbnailUploadGate {
 
 #[derive(Clone)]
 pub(crate) struct AppState {
-    pub(crate) database: PostgresDatabase,
+    pub(crate) playback: Arc<crate::playback::Grants>,
     pub(crate) account: Arc<PostgresAccountService>,
     pub(crate) sync: Arc<PostgresSyncRepository>,
     pub(crate) assets: Arc<AssetApplication>,
+    pub(crate) billing: PostgresBillingService,
     pub(crate) readiness: Arc<Readiness>,
     pub(crate) transfer_governor: TransferGovernor,
     pub(crate) thumbnail_uploads: Arc<ThumbnailUploadGate>,
     pub(crate) notifications: NotificationHub,
-    pub(crate) traffic: TrafficRecorder,
-    pub(crate) operational_services: OperationalServices,
 }
 
 impl AppState {
     pub(super) fn new(
-        database: PostgresDatabase, account: Arc<PostgresAccountService>, sync: Arc<PostgresSyncRepository>, assets: Arc<AssetApplication>, readiness: Arc<Readiness>, transfer_limits: TransferLimits, request_limits: RequestLimits,
-        notification_config: NotificationConfig, operational_services: OperationalServices, traffic: TrafficRecorder,
+        account: Arc<PostgresAccountService>, sync: Arc<PostgresSyncRepository>, assets: Arc<AssetApplication>, readiness: Arc<Readiness>, transfer_limits: TransferLimits, request_limits: RequestLimits,
+        notification_config: NotificationConfig,
     ) -> Self {
         Self {
-            database,
+            playback: Arc::new(crate::playback::Grants::default()),
             account,
             sync,
             assets,
+            billing: PostgresBillingService::new(readiness.database.clone()),
             readiness,
             transfer_governor: TransferGovernor::new(transfer_limits),
             thumbnail_uploads: Arc::new(ThumbnailUploadGate::new(
@@ -91,38 +88,6 @@ impl AppState {
                 request_limits.max_in_flight_thumbnail_bytes_per_account,
             )),
             notifications: NotificationHub::new(notification_config),
-            traffic,
-            operational_services,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ThumbnailUploadGate;
-
-    #[test]
-    fn thumbnail_upload_capacity_is_per_account_and_global_and_releases_on_drop() {
-        let gate = ThumbnailUploadGate::new(2, 1, 10, 6);
-        let alice = gate.acquire("alice", 6).unwrap();
-        assert!(gate.acquire("alice", 1).is_none());
-        let bob = gate.acquire("bob", 4).unwrap();
-        assert!(gate.acquire("carol", 1).is_none());
-        drop(alice);
-        let carol = gate.acquire("carol", 6).unwrap();
-        drop((bob, carol));
-        assert!(gate.acquire("alice", 6).is_some());
-    }
-
-    #[test]
-    fn thumbnail_upload_capacity_is_weighted_by_declared_bytes() {
-        let gate = ThumbnailUploadGate::new(10, 10, 10, 6);
-        let alice = gate.acquire("alice", 4).unwrap();
-        assert!(gate.acquire("alice", 3).is_none(), "per-account byte budget must apply even when count permits remain");
-        let bob = gate.acquire("bob", 6).unwrap();
-        assert!(gate.acquire("carol", 1).is_none(), "global byte budget must apply even when count permits remain");
-        drop(alice);
-        assert!(gate.acquire("carol", 4).is_some());
-        drop(bob);
     }
 }

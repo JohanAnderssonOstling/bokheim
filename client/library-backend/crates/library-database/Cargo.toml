@@ -1,0 +1,44 @@
+[package]
+name = "library-database"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# SQL fixture tests run as crate modules so their raw SQL stays private.
+autotests = false
+
+[features]
+scanner = []
+
+[dependencies]
+book-storage = { path = "../../../../shared/book-storage" }
+account-contract = { path = "../../../../shared/account-contract" }
+description-storage = { path = "../../../../shared/description-storage" }
+blake3 = "1"
+content-address = { path = "../../../../shared/content-address", features = ["sqlite"] }
+book-model = { path = "../../../../shared/book-model" }
+client-platform-runtime = { path = "../../../platforms/runtime" }
+device-sqlite = { path = "../../../platforms/sqlite" }
+library-model = { path = "../../../library-model", default-features = false }
+library-replica = { path = "../library-replica" }
+sync-common = { path = "../../../../shared/sync-common", default-features = false, features = ["sqlite"] }
+subject-projection = { path = "../../../../shared/subject-projection" }
+metadata-contract = { path = "../../../../shared/metadata-contract" }
+book-inspection-contract = { path = "../../../book-inspection-contract" }
+rusqlite = { version = "0.40.0", features = ["backup", "bundled", "functions", "limits"] }
+include-sqlite-sql = { version = "0.2.2", path = "../../../../vendor/include-sqlite-sql" }
+log = "0.4"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+web-time = "1"
+url = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+client-platform-web = { path = "../../../platforms/web" }
+
+[dev-dependencies]
+rusqlite = { version = "0.40.0", features = ["hooks"] }
+
+[[test]]
+name = "catalog_pagination"
+path = "tests/catalog_pagination.rs"

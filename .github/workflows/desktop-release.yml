@@ -1,10 +1,24 @@
-name: GPUI desktop release
+name: Windows release
+run-name: Release Windows — ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Upload the desktop builds to the shared draft release for this version
+        description: Upload the Windows builds to the shared draft release for this version
+        required: true
+        type: boolean
+        default: false
+      source_commit:
+        description: Optional application source commit for build-only packaging
+        type: string
+        required: false
+      repackage_run:
+        description: Completed workflow run whose retained binaries should be repackaged without compilation
+        type: string
+        required: false
+      build_only:
+        description: Compatibility input; release builds do not run tests
         required: true
         type: boolean
         default: false
@@ -13,213 +27,69 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
+  actions: read
   contents: read
+  statuses: read
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  group: windows-release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: "1"
-  RUST_VERSION: 1.95.0
-  GPUI_FORK_REF: 68b0a5ba82860ac222c18acd9036b3838a43a08b
-  HTML_ENGINE_REF: 30b27e095b038a1a690b3e80c1e1501f3145281e
-  HTML_VIEW_CORE_REF: 61a4667f6d47bc1de47e5437ec40f55f70d41fdc
   LINUXDEPLOY_VERSION: 1-alpha-20251107-1
   APPIMAGETOOL_VERSION: 1.9.1
-  PDFIUM_LINUX_X64_URL: https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7961/pdfium-linux-x64.tgz
-  PDFIUM_LINUX_X64_SHA256: 019665c8877d46fe65f625f80fd714ab07aac68554b0636acf2a2adf9288adb2
-  PDFIUM_WINDOWS_X64_URL: https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7961/pdfium-win-x64.tgz
-  PDFIUM_WINDOWS_X64_SHA256: 88276459349b291c41f10422dad0210f007c04d919c8fa56472b6b7c6406adf4
 
 jobs:
-  build-appimage:
-    name: x86-64 AppImage
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
-
-    steps:
-      - name: Check out Bokheim
-        uses: actions/checkout@v6
-        with:
-          path: bokheim
-
-      - name: Check out GPUI-Fork
-        uses: actions/checkout@v6
-        with:
-          repository: JohanAnderssonOstling/GPUI-Fork
-          ref: ${{ env.GPUI_FORK_REF }}
-          path: GPUI-Fork
-
-      - name: Check out HtmlEngine
-        uses: actions/checkout@v6
-        with:
-          repository: JohanAnderssonOstling/HtmlEngine
-          ref: ${{ env.HTML_ENGINE_REF }}
-          path: HtmlEngine
-
-      - name: Check out HtmlViewCore
-        uses: actions/checkout@v6
-        with:
-          repository: JohanAnderssonOstling/HtmlViewCore
-          ref: ${{ env.HTML_VIEW_CORE_REF }}
-          path: HtmlViewCore
-
-      - name: Install build and packaging dependencies
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y \
-            binutils \
-            build-essential \
-            clang \
-            cmake \
-            curl \
-            file \
-            libasound2-dev \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libfuse2 \
-            libssl-dev \
-            libvulkan-dev \
-            libwayland-dev \
-            libxcb-xkb-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            pkg-config \
-            zsync
-
-      - name: Install Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          rustup default "$RUST_VERSION"
-
-      - name: Restore Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: bokheim-appimage-v3
-          shared-key: desktop-x86-64
-          key: gpui-${{ env.GPUI_FORK_REF }}-engine-${{ env.HTML_ENGINE_REF }}-view-${{ env.HTML_VIEW_CORE_REF }}
-          workspaces: bokheim -> target
-          cache-on-failure: true
-          cache-workspace-crates: true
-
-      - name: Download pinned AppImage packaging tools
-        run: |
-          curl --fail --location --retry 3 \
-            "https://github.com/linuxdeploy/linuxdeploy/releases/download/${LINUXDEPLOY_VERSION}/linuxdeploy-x86_64.AppImage" \
-            --output "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage"
-          curl --fail --location --retry 3 \
-            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage" \
-            --output "$RUNNER_TEMP/appimagetool-x86_64.AppImage"
-          chmod +x \
-            "$RUNNER_TEMP/linuxdeploy-x86_64.AppImage" \
-            "$RUNNER_TEMP/appimagetool-x86_64.AppImage"
-
-      - name: Download pinned PDFium
-        shell: bash
-        run: |
-          PDFIUM_ARCHIVE="$RUNNER_TEMP/pdfium-linux-x64.tgz"
-          curl --fail --location --retry 3 \
-            "$PDFIUM_LINUX_X64_URL" \
-            --output "$PDFIUM_ARCHIVE"
-          printf '%s  %s\n' "$PDFIUM_LINUX_X64_SHA256" "$PDFIUM_ARCHIVE" | sha256sum --check -
-          echo "PDFIUM_ARCHIVE_PATH=$PDFIUM_ARCHIVE" >> "$GITHUB_ENV"
-
-      - name: Check tagged version
-        if: startsWith(github.ref, 'refs/tags/')
-        working-directory: bokheim
-        shell: bash
-        run: |
-          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/desktop-gpui/Cargo.toml | head -n 1)
-          test "v${VERSION}" = "$GITHUB_REF_NAME"
-
-      - name: Verify the desktop dependency graph is GPUI-only
-        working-directory: bokheim
-        shell: bash
-        run: |
-          cargo tree --locked -p desktop-gpui --no-default-features --features desktop > "$RUNNER_TEMP/desktop-dependency-tree.txt"
-          if grep -E -i '(^|[[:space:]])(tauri|wry|webkit2gtk|mobileapp)([[:space:]]|$)' "$RUNNER_TEMP/desktop-dependency-tree.txt"; then
-            echo "The GPUI AppImage must not depend on Tauri or the mobile application." >&2
-            exit 1
-          fi
-
-      - name: Build GPUI desktop release
-        working-directory: bokheim
-        run: cargo build --locked --release -p desktop-gpui --bin desktop-gpui --no-default-features --features desktop
-
-      - name: Build updateable AppImage
-        working-directory: bokheim
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-          APPIMAGETOOL: ${{ runner.temp }}/appimagetool-x86_64.AppImage
-          LINUXDEPLOY: ${{ runner.temp }}/linuxdeploy-x86_64.AppImage
-        run: apps/desktop-gpui/linux/appimage/build-appimage.sh
-
-      - name: Verify AppImage runtime and payload
-        working-directory: bokheim
-        shell: bash
-        run: |
-          release/Bokheim-x86_64.AppImage --appimage-version
-          release/Bokheim-x86_64.AppImage --appimage-updateinformation
-          release/Bokheim-x86_64.AppImage --appimage-extract >/dev/null
-          test -x squashfs-root/usr/bin/desktop-gpui
-          test -f squashfs-root/se.bokheim.Bokheim.desktop
-          test -e squashfs-root/se.bokheim.Bokheim.svg -o -e squashfs-root/se.bokheim.Bokheim.png
-          test -s release/Bokheim-x86_64.AppImage.zsync
-          sha256sum --check release/Bokheim-x86_64.AppImage.sha256
-          ldd squashfs-root/usr/bin/desktop-gpui > "$RUNNER_TEMP/appimage-ldd.txt"
-          cat "$RUNNER_TEMP/appimage-ldd.txt"
-          if grep -F 'not found' "$RUNNER_TEMP/appimage-ldd.txt"; then
-            echo "The packaged desktop executable has unresolved shared libraries." >&2
-            exit 1
-          fi
-          apps/desktop-gpui/linux/appimage/verify-glibc-compatibility.sh release/Bokheim-x86_64.AppImage 2.35
-          apps/desktop-gpui/linux/appimage/verify-glibc-compatibility.sh squashfs-root 2.35
-
-      - name: Retain workflow artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: bokheim-desktop-appimage-x86-64
-          path: bokheim/release/*
-          if-no-files-found: error
-
-      - name: Create or update draft GitHub release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.publish == true
-        working-directory: bokheim
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPOSITORY_TOKEN }}
-        run: |
-          # A manual run is not on a tag, so GITHUB_REF_NAME is the branch:
-          # take the tag from the version that was actually built. The tagged
-          # runs already checked that the two agree.
-          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/desktop-gpui/Cargo.toml | head -n 1)
-          RELEASE_TAG="v${VERSION}"
-          if ! gh release view "$RELEASE_TAG" --repo JohanAnderssonOstling/bokheim-release >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" \
-              --repo JohanAnderssonOstling/bokheim-release \
-              --target main \
-              --draft \
-              --generate-notes \
-              --title "Bokheim ${VERSION}" || \
-              gh release view "$RELEASE_TAG" --repo JohanAnderssonOstling/bokheim-release >/dev/null
-          fi
-          gh release upload "$RELEASE_TAG" release/* \
-            --repo JohanAnderssonOstling/bokheim-release \
-            --clobber
-
   build-windows:
-    name: x86-64 Windows installer
+    name: x86-64 Windows installer and portable app
     runs-on: windows-2025
     timeout-minutes: 120
 
     steps:
+      - name: Validate application source selection
+        shell: pwsh
+        env:
+          PINNED_SOURCE: ${{ inputs.source_commit }}
+          BUILD_ONLY: ${{ inputs.build_only || false }}
+        run: |
+          if ($env:PINNED_SOURCE -and $env:BUILD_ONLY -ne "true") {
+            throw "A separately pinned application source requires build_only=true."
+          }
+
+      - name: Set up PDFium preparation tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Check out Bokheim
         uses: actions/checkout@v6
         with:
-          path: bokheim
+          path: Html-Prototype
+          ref: ${{ inputs.source_commit || github.sha }}
 
+      - name: Check out release configuration
+        uses: actions/checkout@v6
+        with:
+          path: release-tools
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            apps/desktop-gpui/windows/Bokheim.iss
+            scripts/ci/build-native.py
+            scripts/ci/recover-native.py
+            scripts/ci/release_config.py
+            scripts/ci/release-config.json
+      - name: Load release configuration
+        shell: python {0}
+        env:
+          BOKHEIM_UPDATE_PUBLIC_KEY_HEX: ${{ vars.BOKHEIM_UPDATE_PUBLIC_KEY_HEX }}
+          BOKHEIM_UPDATE_KEY_ID: ${{ vars.BOKHEIM_UPDATE_KEY_ID }}
+          BOKHEIM_UPDATE_ENDPOINT: ${{ vars.BOKHEIM_UPDATE_ENDPOINT }}
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          source = Path(os.environ['GITHUB_WORKSPACE']) / 'Html-Prototype'
+          subprocess.run([sys.executable, str(source / 'scripts/ci/release_config.py'), '--github-env'], check=True)
       - name: Check out GPUI-Fork
         uses: actions/checkout@v6
         with:
@@ -247,29 +117,49 @@ jobs:
           rustup toolchain install $env:RUST_VERSION --profile minimal
           rustup default $env:RUST_VERSION
 
+      - name: Fetch locked release dependencies
+        working-directory: Html-Prototype
+        shell: pwsh
+        run: cargo fetch --locked
+
       - name: Restore Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: bokheim-windows-v1
           shared-key: desktop-windows-x86-64
-          key: gpui-${{ env.GPUI_FORK_REF }}-engine-${{ env.HTML_ENGINE_REF }}-view-${{ env.HTML_VIEW_CORE_REF }}
-          workspaces: bokheim -> target
+          workspaces: Html-Prototype -> target
           cache-on-failure: true
           cache-workspace-crates: true
 
-      - name: Download pinned PDFium
-        shell: pwsh
+      - name: Prepare native speech libraries
+        working-directory: Html-Prototype
+        shell: python {0}
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP "pdfium-win-x64.tgz"
-          Invoke-WebRequest -Uri $env:PDFIUM_WINDOWS_X64_URL -OutFile $archive
-          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          if ($actual -ne $env:PDFIUM_WINDOWS_X64_SHA256) {
-            throw "PDFium checksum mismatch: expected $env:PDFIUM_WINDOWS_X64_SHA256, received $actual"
-          }
-          "PDFIUM_ARCHIVE_PATH=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          import os, platform, tarfile, tomllib, urllib.request
+          from pathlib import Path
+          version = tomllib.loads(Path('vendor/sherpa-onnx-sys/Cargo.toml').read_text())['package']['version']
+          if platform.system() == 'Windows':
+              suffix, library = 'win-x64-static-MT-Release-lib', 'sherpa-onnx-c-api.lib'
+          else:
+              arch = 'arm64' if platform.machine() == 'arm64' else 'x64'
+              suffix, library = f'osx-{arch}-static-lib', 'libsherpa-onnx-c-api.a'
+          stem = f'sherpa-onnx-v{version}-{suffix}'
+          destination = Path(os.environ['RUNNER_TEMP']) / 'bokheim-native-speech'
+          destination.mkdir(exist_ok=True)
+          archive = destination / (stem + '.tar.bz2')
+          url = f'https://github.com/k2-fsa/sherpa-onnx/releases/download/v{version}/{archive.name}'
+          urllib.request.urlretrieve(url, archive)
+          with tarfile.open(archive, 'r:bz2') as source:
+              source.extractall(destination, filter='data')
+          lib = destination / stem / 'lib'
+          assert (lib / library).is_file(), f'Missing speech library: {lib / library}'
+          assert (lib / library).stat().st_size > 0
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'SHERPA_ONNX_LIB_DIR={lib}\n')
+          print(f'Prepared native speech libraries: {lib}')
 
       - name: Read and check desktop version
-        working-directory: bokheim
+        working-directory: Html-Prototype
         shell: pwsh
         run: |
           $line = Select-String -Path "apps/desktop-gpui/Cargo.toml" -Pattern '^version = "([^"]+)"' | Select-Object -First 1
@@ -280,27 +170,54 @@ jobs:
           }
 
       - name: Verify the desktop dependency graph is GPUI-only
-        working-directory: bokheim
+        working-directory: Html-Prototype
         shell: pwsh
         run: |
-          $tree = cargo tree --locked -p desktop-gpui --no-default-features --features desktop
+          $tree = cargo tree -p desktop-gpui --no-default-features --features desktop
           $tree | Out-File -FilePath (Join-Path $env:RUNNER_TEMP "desktop-dependency-tree.txt") -Encoding utf8
           if ($tree | Select-String -Pattern '(^|\s)(tauri|wry|webkit2gtk|mobileapp)(\s|$)' -CaseSensitive:$false) {
             throw "The GPUI Windows build must not depend on Tauri or the mobile application."
           }
 
-      - name: Build GPUI desktop release
-        working-directory: bokheim
+      - name: Prepare PDFium inputs
+        working-directory: Html-Prototype
         shell: pwsh
-        run: cargo build --locked --release -p desktop-gpui --bin desktop-gpui --no-default-features --features desktop
+        run: python shared/pdfium/prepare.py --target x86_64-pc-windows-msvc
+
+      - name: Build GPUI desktop release
+        working-directory: Html-Prototype
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPACKAGE_RUN: ${{ inputs.repackage_run }}
+        run: |
+          if ($env:REPACKAGE_RUN) {
+            python ../release-tools/scripts/ci/recover-native.py $env:REPACKAGE_RUN windows
+          } else {
+            python ../release-tools/scripts/ci/build-native.py cargo desktop --release --timings
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Native build or recovery failed" }
+
+      - name: Retain Cargo build timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bokheim-windows-build-timings
+          path: Html-Prototype/target/cargo-timings/*.html
+          if-no-files-found: ignore
+
+      - name: Stage speech runtime assets
+        working-directory: Html-Prototype
+        shell: pwsh
+        run: python apps/reader/crates/speech/prepare.py --voice all --dest target/release/tts
 
       - name: Build Windows installer
-        working-directory: bokheim
+        working-directory: Html-Prototype
         shell: pwsh
         run: |
           $installer = "Bokheim-Windows-x86_64-Setup.exe"
-          $sourceExe = (Resolve-Path "target/release/desktop-gpui.exe").Path
-          $iconFile = (Resolve-Path "apps/mobile/src-tauri/icons/icon.ico").Path
+          $sourceExe = (Resolve-Path "target/release/bokheim.exe").Path
+          $iconFile = (Resolve-Path "apps/ui/design-tokens/assets/icon/favicon.ico").Path
           $outputDir = Join-Path $PWD "release"
           New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
           $isccCommand = Get-Command iscc.exe -ErrorAction SilentlyContinue
@@ -308,15 +225,52 @@ jobs:
           if (!(Test-Path $iscc)) {
             throw "Inno Setup compiler was not found"
           }
-          & $iscc "/DMyAppVersion=$env:BOKHEIM_VERSION" "/DSourceExe=$sourceExe" "/DOutputDir=$outputDir" "/DIconFile=$iconFile" "apps/desktop-gpui/windows/Bokheim.iss"
+          & $iscc "/DMyAppVersion=$env:BOKHEIM_VERSION" "/DSourceExe=$sourceExe" "/DOutputDir=$outputDir" "/DIconFile=$iconFile" "../release-tools/apps/desktop-gpui/windows/Bokheim.iss"
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup failed with exit code $LASTEXITCODE"
           }
           $hash = (Get-FileHash -Algorithm SHA256 "release/$installer").Hash.ToLowerInvariant()
           "$hash  $installer" | Out-File -FilePath "release/$installer.sha256" -Encoding ascii
 
+      - name: Package complete Windows update and portable app
+        working-directory: Html-Prototype
+        shell: pwsh
+        run: |
+          python apps/desktop-gpui/windows/package-update.py --binary target/release/bokheim.exe --icon apps/ui/design-tokens/assets/icon/favicon.ico --output release/Bokheim-Windows-x86_64-Update.zip --portable-output release/Bokheim-Windows-x86_64-Portable.zip
+          if ($LASTEXITCODE -ne 0) { throw "Windows update packaging failed" }
+
+      - name: Build single-file Windows app
+        working-directory: Html-Prototype
+        shell: pwsh
+        run: |
+          python apps/desktop-gpui/windows/package-standalone.py --archive release/Bokheim-Windows-x86_64-Portable.zip --output release/Bokheim-Windows-x86_64-Standalone.exe
+          if ($LASTEXITCODE -ne 0) { throw "Standalone executable packaging failed" }
+
+      - name: Verify portable Windows runtime and update metadata
+        working-directory: Html-Prototype
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP "windows-update-probe"
+          $updateHash = (Get-FileHash -Algorithm SHA256 "release/Bokheim-Windows-x86_64-Update.zip").Hash
+          $portableHash = (Get-FileHash -Algorithm SHA256 "release/Bokheim-Windows-x86_64-Portable.zip").Hash
+          if ($updateHash -ne $portableHash) { throw "Portable and update runtime packages differ" }
+          Expand-Archive -Path "release/Bokheim-Windows-x86_64-Portable.zip" -DestinationPath $probe -Force
+          $stdout = Join-Path $env:RUNNER_TEMP "windows-update-info.stdout"
+          $stderr = Join-Path $env:RUNNER_TEMP "windows-update-info.stderr"
+          $process = Start-Process -FilePath (Join-Path $probe "Bokheim.exe") -ArgumentList "--bokheim-update-info" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          if ($process.ExitCode -ne 0) {
+            Get-Content $stderr
+            throw "Packaged update metadata probe failed with exit code $($process.ExitCode)"
+          }
+          $info = Get-Content -Raw $stdout
+          $metadata = $info | ConvertFrom-Json
+          if ($metadata.target -ne "windows-x86_64-zip" -or $metadata.application -ne $env:BOKHEIM_VERSION -or $metadata.schema -le 0) {
+            throw "Packaged Windows update has invalid compatibility metadata"
+          }
+          $info | Set-Content -Encoding utf8 "release/update-info-windows-x86_64-zip.json"
+
       - name: Verify Windows installer
-        working-directory: bokheim
+        working-directory: Html-Prototype
         shell: pwsh
         run: |
           $installer = "release/Bokheim-Windows-x86_64-Setup.exe"
@@ -328,43 +282,53 @@ jobs:
             throw "The Windows installer is not a PE executable"
           }
 
+      - name: Record verified Windows artifacts
+        working-directory: Html-Prototype
+        shell: pwsh
+        run: python scripts/ci/release_artifacts.py record windows --directory release --repository "${{ github.repository }}"
+
       - name: Retain workflow artifact
         uses: actions/upload-artifact@v7
         with:
           name: bokheim-desktop-windows-x86-64
-          path: bokheim/release/*
+          path: Html-Prototype/release/*
           if-no-files-found: error
 
-      - name: Create or update draft GitHub release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.publish == true
-        working-directory: bokheim
-        shell: bash
+      - name: Retain compiled Windows inputs after a packaging failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bokheim-windows-compiled-inputs
+          path: |
+            Html-Prototype/target/release/bokheim.exe
+            Html-Prototype/target/release/bokheim-browser.exe
+            Html-Prototype/target/release/taxonomy.sqlite3
+            Html-Prototype/target/release/taxonomy.digest
+            Html-Prototype/target/release/build/subject-projection*/**
+            Html-Prototype/target/release/fonts/**
+          if-no-files-found: ignore
+
+
+
+  publish-draft:
+    permissions:
+      contents: write
+      statuses: read
+    name: Publish verified draft artifacts
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bokheim-desktop-*
+          path: release
+          merge-multiple: true
+      - name: Upload verified Windows artifacts to draft
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_REPOSITORY_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # A manual run is not on a tag, so GITHUB_REF_NAME is the branch:
-          # take the tag from the version that was actually built. The tagged
-          # runs already checked that the two agree.
-          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/desktop-gpui/Cargo.toml | head -n 1)
-          RELEASE_TAG="v${VERSION}"
-          if ! gh release view "$RELEASE_TAG" --repo JohanAnderssonOstling/bokheim-release >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" \
-              --repo JohanAnderssonOstling/bokheim-release \
-              --target main \
-              --draft \
-              --generate-notes \
-              --title "Bokheim ${VERSION}" || \
-              gh release view "$RELEASE_TAG" --repo JohanAnderssonOstling/bokheim-release >/dev/null
-          fi
-          for obsolete in \
-            Bokheim-Windows-x86_64.zip \
-            Bokheim-Windows-x86_64.zip.sha256 \
-            Bokheim-Windows-x86_64.exe \
-            Bokheim-Windows-x86_64.exe.sha256; do
-            gh release delete-asset "$RELEASE_TAG" "$obsolete" \
-              --repo JohanAnderssonOstling/bokheim-release \
-              --yes >/dev/null 2>&1 || true
-          done
-          gh release upload "$RELEASE_TAG" release/* \
-            --repo JohanAnderssonOstling/bokheim-release \
-            --clobber
+          VERSION=$(sed -n 's/^version = "\([^\"]*\)"/\1/p' apps/desktop-gpui/Cargo.toml | head -n 1)
+          python3 scripts/ci/release_artifacts.py upload windows --directory release --repository "${{ github.repository }}" --tag "v$VERSION"

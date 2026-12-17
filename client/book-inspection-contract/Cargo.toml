@@ -1,0 +1,11 @@
+[package]
+name = "book-inspection-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+book-model = { path = "../../shared/book-model" }
+content-address = { path = "../../shared/content-address" }
+metadata-contract = { path = "../../shared/metadata-contract" }
+serde = { version = "1", features = ["derive"] }

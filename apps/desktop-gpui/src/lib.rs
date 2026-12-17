@@ -1,45 +1,59 @@
+use std::path::PathBuf;
+#[cfg(all(target_os = "android", feature = "android"))]
+mod android;
+#[cfg(all(target_os = "android", feature = "android"))]
+mod android_updates;
+#[cfg(feature = "kobo")]
+mod kobo_fonts;
+mod reader_links;
+pub use reader_links::ReaderActivation;
+pub(crate) use reader_links::forward_reader_links;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+pub mod linux_updates;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub mod macos_updates;
 mod session;
-#[cfg(not(feature = "kobo"))]
-mod update_notice;
-#[cfg(all(not(feature = "kobo"), target_os = "linux"))]
-mod updater;
-#[cfg(all(not(feature = "kobo"), target_os = "windows"))]
-mod windows_updater;
-
+#[cfg(feature = "desktop")]
+mod single_instance;
+#[cfg(any(all(feature = "desktop", any(target_os = "linux", target_os = "windows", target_os = "macos")), all(feature = "android", target_os = "android")))]
+mod update_binding;
+#[cfg(all(feature = "desktop", any(target_os = "linux", target_os = "windows")))]
+pub mod update_entry;
+#[cfg(any(all(feature = "desktop", any(target_os = "linux", target_os = "windows")), all(feature = "android", target_os = "android")))]
+mod update_metadata;
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+pub mod windows_updates;
+#[cfg(feature = "kobo")]
 use std::borrow::Cow;
-#[cfg(feature = "audiobooks")]
-use std::cell::Cell;
-use std::cell::RefCell;
 use std::rc::Rc;
-#[cfg(not(feature = "kobo"))]
+#[cfg(feature = "desktop")]
 use std::sync::{Arc, LazyLock};
-#[cfg(feature = "audiobooks")]
-use std::time::Duration;
 
+use app::{AppClient, host::BackendLaunch};
+use application_shell::ApplicationRoot;
 #[cfg(feature = "kobo")]
 use browser_ui::SaveKoboAutoRotate;
-use browser_ui::{AppServices, BrowserRoot, OpenReader};
-use epub_svelte_lib::app::preferences::ReaderPreferencePatch;
-use epub_svelte_lib::app::{AppBackend, BackendContext};
-#[cfg(feature = "audiobooks")]
-use gpui::WeakEntity;
-use gpui::{App, AppContext, Bounds, Entity, SharedString, WindowBounds, WindowOptions, px, size};
+use browser_ui::{AppServices, WindowSession};
+#[cfg(all(feature = "android", target_os = "android"))]
+use gpui::AnyView;
+use gpui::{App, AppContext, Bounds, Entity, SharedString, WeakEntity, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 #[cfg(feature = "kobo")]
 use gpui_kobo::KoboKeyboardRoot;
-use reader_ui::{ReaderPreferences, ReaderWindowGeometry, SaveReaderSettings};
-use ui_runtime::BlockingWorker;
+use reader_ui::{ReaderPreferences, SaveReaderSettings};
 
-use session::{SessionSaveScheduler, UiSession, session_path};
+use session::{SessionPersistence, UiSession, WindowGeometry, session_path};
+#[cfg(feature = "desktop")]
+pub use single_instance::DesktopInstance;
 
-#[cfg(not(feature = "kobo"))]
+#[cfg(feature = "desktop")]
 const DESKTOP_APP_ID: &str = "se.bokheim.Bokheim";
 
-#[cfg(not(feature = "kobo"))]
+#[cfg(feature = "desktop")]
 static DESKTOP_ICON: LazyLock<Option<Arc<image::RgbaImage>>> =
     LazyLock::new(|| image::load_from_memory_with_format(include_bytes!("../../ui/design-tokens/assets/icon/bokheim-180.png"), image::ImageFormat::Png).ok().map(|image| Arc::new(image.into_rgba8())));
 
-#[cfg(not(feature = "kobo"))]
+#[cfg(feature = "desktop")]
 fn desktop_window_identity() -> (Option<String>, Option<Arc<image::RgbaImage>>) {
     (Some(DESKTOP_APP_ID.to_owned()), DESKTOP_ICON.clone())
 }
@@ -56,58 +70,95 @@ pub struct UiLaunchOptions {
 impl UiLaunchOptions {
     pub const DESKTOP: Self = Self { persist_window_geometry: true, kobo_auto_rotate: None };
     pub const KOBO: Self = Self { persist_window_geometry: false, kobo_auto_rotate: None };
+    pub const MOBILE: Self = Self { persist_window_geometry: false, kobo_auto_rotate: None };
 }
 
 #[cfg(feature = "kobo")]
 fn platform_content<V: gpui::Render + 'static>(content: Entity<V>, cx: &mut App) -> Entity<KoboKeyboardRoot<V>> {
-    cx.new(|_| KoboKeyboardRoot::new(content))
+    // The keyboard sits outside gpui-component's Root, so it reads the same UI font Root applies.
+    cx.new(|_| KoboKeyboardRoot::new(content, |cx| gpui_component::Theme::global(cx).font_family.clone()).overlay_keyboard_when(ui_components::kobo::has_open_panel))
 }
 
-#[cfg(not(feature = "kobo"))]
+#[cfg(all(any(feature = "desktop", feature = "mobile"), not(feature = "kobo")))]
 fn platform_content<V: gpui::Render + 'static>(content: Entity<V>, _: &mut App) -> Entity<V> {
     content
 }
 
 /// Install and open the existing Bokheim browser/reader UI in the selected GPUI platform.
-pub fn open_ui(backend_context: BackendContext, options: UiLaunchOptions, cx: &mut App) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    if let Err(error) = cx.text_system().add_fonts(vec![
-        Cow::Borrowed(include_bytes!("../assets/fonts/NotoSans-Regular.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/NotoSans-Bold.ttf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/LibertinusSerif-Regular.otf")),
-        Cow::Borrowed(include_bytes!("../assets/fonts/LibertinusSerif-Bold.otf")),
-        #[cfg(feature = "kobo")]
-        Cow::Borrowed(include_bytes!("../../../reference/plato/fonts/TerminusTTF-Regular.ttf")),
-        #[cfg(feature = "kobo")]
-        Cow::Borrowed(include_bytes!("../../../reference/plato/fonts/TerminusTTF-Bold.ttf")),
-    ]) {
-        log::warn!("failed to install application fonts: {error}");
+pub struct IncomingBook {
+    pub name: String,
+    pub path: PathBuf,
+}
+pub type IncomingBookResult = Result<IncomingBook, std::io::Error>;
+
+#[cfg(any(target_os = "android", test))]
+fn stage_incoming_book(mut source: impl std::io::Read, path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write as _};
+    const RESERVED_BYTES: u64 = 128 * 1024 * 1024;
+    let mut destination = std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;
+    let directory = path.parent().ok_or_else(|| Error::other("incoming file has no parent directory"))?;
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut bytes_until_check = 0_u64;
+    loop {
+        if bytes_until_check == 0 {
+            if fs2::available_space(directory)? <= RESERVED_BYTES {
+                return Err(Error::new(ErrorKind::StorageFull, "not enough free storage to stage book"));
+            }
+            bytes_until_check = 8 * 1024 * 1024;
+        }
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        destination.write_all(&buffer[..read])?;
+        bytes_until_check = bytes_until_check.saturating_sub(read as u64);
     }
+    destination.flush()?;
+    destination.sync_all()
+}
+
+pub fn open_ui(
+    backend_context: BackendLaunch, options: UiLaunchOptions, incoming_files: Option<async_channel::Receiver<IncomingBookResult>>, #[cfg(feature = "desktop")] instance_activations: Option<async_channel::Receiver<ReaderActivation>>,
+    cx: &mut App,
+) -> Option<(WeakEntity<ApplicationRoot>, AppClient)> {
+    http_response::initialize_tls();
+    #[cfg(feature = "kobo")]
+    kobo_fonts::register(cx);
+    #[cfg(feature = "kobo")]
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(vec![Cow::Borrowed(include_bytes!("../../ui/design-tokens/assets/fonts/terminus/TerminusTTF-Regular.ttf")), Cow::Borrowed(include_bytes!("../../ui/design-tokens/assets/fonts/terminus/TerminusTTF-Bold.ttf"))])
+    {
+        log::warn!("failed to install device fonts: {error}");
+    }
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    let update_controls = linux_updates::bind(cx);
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    let update_controls = windows_updates::bind(cx);
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    let update_controls = macos_updates::bind(cx);
+    #[cfg(all(feature = "android", target_os = "android"))]
+    let update_controls = android_updates::bind(cx);
+    reader_ui::configure_font_cache(backend_context.app_data_dir().join("cache/fonts/v1"));
     let session_path = session_path(backend_context.app_data_dir());
-    let saved_session = Rc::new(RefCell::new(UiSession::load(&session_path)));
+    let playback_restore_path = Some(backend_context.app_data_dir().join("active-audiobook.json"));
+    let saved_session = UiSession::load(&session_path);
 
     gpui_component::init(cx);
-    ui_components::init_page_scrolling(cx);
     browser_ui::bind_keys(cx);
+    #[cfg(all(feature = "mobile", not(target_os = "android")))]
+    cx.bind_keys([gpui::KeyBinding::new("back", browser_ui::DismissSettings, Some("Application"))]);
     reader_ui::bind_keys(cx);
-    let blocking_worker = BlockingWorker::new(cx.background_executor(), 2);
-    let persistence_worker = BlockingWorker::new(cx.background_executor(), 1);
-    #[cfg(all(not(feature = "kobo"), target_os = "linux"))]
-    let desktop_updater = updater::direct_appimage_updater(blocking_worker.clone());
-    #[cfg(all(not(feature = "kobo"), target_os = "windows"))]
-    let desktop_updater = windows_updater::windows_installer_updater(blocking_worker.clone());
-    #[cfg(all(not(feature = "kobo"), not(any(target_os = "linux", target_os = "windows"))))]
-    let desktop_updater: Option<browser_ui::DesktopUpdater> = None;
-    #[cfg(not(feature = "kobo"))]
-    let desktop_updater_for_check = desktop_updater.clone();
-    let session_saves = SessionSaveScheduler::new(saved_session.clone(), session_path, persistence_worker.clone());
+    let session_saves = cx.new(|_| SessionPersistence::new(saved_session, session_path));
     #[cfg(feature = "kobo")]
     let kobo_auto_rotate = {
-        let fallback = saved_session.borrow().kobo_auto_rotate;
+        let fallback = session_saves.read(cx).session.kobo_auto_rotate;
         let value = options.kobo_auto_rotate.unwrap_or(fallback);
         if options.kobo_auto_rotate.is_some_and(|override_value| override_value != fallback) {
-            saved_session.borrow_mut().kobo_auto_rotate = value;
-            session_saves.schedule(cx);
+            session_saves.update(cx, |owner, cx| {
+                owner.session.kobo_auto_rotate = value;
+                owner.schedule(cx);
+            });
         }
         if let Err(error) = gpui_kobo::request_auto_rotation(value) {
             log::warn!("failed to apply Kobo auto-rotation setting: {error}");
@@ -115,259 +166,252 @@ pub fn open_ui(backend_context: BackendContext, options: UiLaunchOptions, cx: &m
         value
     };
 
-    let backend = AppBackend::new_deferred_scanning(backend_context.clone()).expect("failed to initialize shared application backend");
-    backend.ensure_default_library().expect("failed to initialize a default library");
-    let library_entries = backend.libraries().expect("failed to load library entries");
-    let book_removals = backend.book_removals();
-
-    match backend.reader_preferences() {
-        Ok(preferences) => {
-            let mut session = saved_session.borrow_mut();
-            session.reader_preferences.font_size = preferences.font_size_px();
-            session.reader_preferences.column_width = preferences.max_line_width_px();
-            session.reader_preferences.scale = preferences.zoom();
-            session.reader_preferences.line_height = preferences.line_height();
-            session.reader_preferences.font_family = preferences.font_family();
-            session.reader_preferences.text_alignment = preferences.text_alignment();
-            session.reader_preferences.max_column_count = preferences.max_column_count();
-            session.reader_preferences.pdf_zoom_mode = preferences.pdf_zoom_mode();
-            session.reader_preferences.pdf_page_count = preferences.pdf_page_count();
-            session.reader_preferences.pdf_zoom = preferences.pdf_zoom();
-            session.reader_preferences.pdf_trim_margins = preferences.pdf_trim_margins();
+    let (backend_worker, startup) = match AppClient::start_native(backend_context) {
+        Ok(started) => started,
+        Err(error) => {
+            log::error!("failed to initialize application backend: {error}");
+            cx.quit();
+            return None;
         }
-        Err(error) => log::warn!("failed to load shared reader preferences: {error}"),
-    }
+    };
+    session_saves.update(cx, |owner, _| owner.session.reader_preferences.apply_synchronized(&startup.reader_preferences));
 
-    let reader_settings = saved_session.clone();
     let reader_session_saves = session_saves.clone();
-    let reader_preferences_core = backend.clone();
-    let reader_preferences_worker = persistence_worker.clone();
-    let save_reader_settings: SaveReaderSettings = Rc::new(move |preferences: ReaderPreferences, geometry: Option<ReaderWindowGeometry>, cx: &mut App| {
-        let mut session = reader_settings.borrow_mut();
-        let previous = session.reader_preferences.clone();
-        let mut patches = Vec::new();
-        if previous.font_size != preferences.font_size {
-            patches.push(ReaderPreferencePatch::FontSizePx(preferences.font_size));
-        }
-        if previous.column_width != preferences.column_width {
-            patches.push(ReaderPreferencePatch::MaxLineWidthPx(preferences.column_width));
-        }
-        if previous.scale != preferences.scale {
-            patches.push(ReaderPreferencePatch::Zoom(preferences.scale));
-        }
-        if previous.line_height != preferences.line_height {
-            patches.push(ReaderPreferencePatch::LineHeight(preferences.line_height));
-        }
-        if previous.font_family != preferences.font_family {
-            patches.push(ReaderPreferencePatch::FontFamily(preferences.font_family));
-        }
-        if previous.text_alignment != preferences.text_alignment {
-            patches.push(ReaderPreferencePatch::TextAlignment(preferences.text_alignment));
-        }
-        if previous.max_column_count != preferences.max_column_count {
-            patches.push(ReaderPreferencePatch::MaxColumnCount(preferences.max_column_count));
-        }
-        if previous.pdf_zoom_mode != preferences.pdf_zoom_mode {
-            patches.push(ReaderPreferencePatch::PdfZoomMode(preferences.pdf_zoom_mode));
-        }
-        if previous.pdf_page_count != preferences.pdf_page_count {
-            patches.push(ReaderPreferencePatch::PdfPageCount(preferences.pdf_page_count));
-        }
-        if previous.pdf_zoom != preferences.pdf_zoom {
-            patches.push(ReaderPreferencePatch::PdfZoom(preferences.pdf_zoom));
-        }
-        if previous.pdf_trim_margins != preferences.pdf_trim_margins {
-            patches.push(ReaderPreferencePatch::PdfTrimMargins(preferences.pdf_trim_margins));
-        }
-        session.reader_preferences = preferences;
-        if options.persist_window_geometry && geometry.is_some() {
-            session.reader_window = geometry;
-        }
-        drop(session);
-        reader_session_saves.schedule(cx);
+    let reader_preferences_store = backend_worker.preferences.clone();
+    let save_reader_settings: SaveReaderSettings = Rc::new(move |preferences: ReaderPreferences, patches, cx: &mut App| {
+        reader_session_saves.update(cx, |owner, cx| {
+            owner.session.reader_preferences = preferences;
+            owner.schedule(cx);
+        });
         if !patches.is_empty() {
-            let core = reader_preferences_core.clone();
-            reader_preferences_worker.dispatch(move || {
-                for patch in patches {
-                    if let Err(error) = core.update_reader_preference(patch) {
-                        log::warn!("failed to persist reader preference: {error}");
-                    }
+            let preferences_store = reader_preferences_store.clone();
+            cx.spawn(async move |_| {
+                if let Err(error) = preferences_store.update_reader(patches).await {
+                    log::warn!("failed to persist reader preference: {error}");
                 }
-            });
+            })
+            .detach();
         }
     });
 
     #[cfg(feature = "kobo")]
     let save_kobo_auto_rotate: SaveKoboAutoRotate = {
-        let session = saved_session.clone();
         let session_saves = session_saves.clone();
         Rc::new(move |enabled: bool, cx: &mut App| {
-            let mut session = session.borrow_mut();
-            if session.kobo_auto_rotate == enabled {
+            let changed = session_saves.update(cx, |owner, cx| {
+                if owner.session.kobo_auto_rotate == enabled {
+                    return false;
+                }
+                owner.session.kobo_auto_rotate = enabled;
+                owner.schedule(cx);
+                true
+            });
+            if !changed {
                 return;
             }
-            session.kobo_auto_rotate = enabled;
-            drop(session);
-            session_saves.schedule(cx);
             if let Err(error) = gpui_kobo::request_auto_rotation(enabled) {
                 log::warn!("failed to apply Kobo auto-rotation setting: {error}");
             }
         })
     };
-    let configured_geometry = options.persist_window_geometry.then(|| saved_session.borrow().reader_window).flatten();
-    reader_ui::configure(saved_session.borrow().reader_preferences.clone(), configured_geometry, save_reader_settings, blocking_worker.clone(), persistence_worker, cx);
+    reader_ui::configure(session_saves.read(cx).session.reader_preferences.clone(), save_reader_settings, cx);
 
-    let reader_backend = backend.clone();
-    #[cfg(feature = "audiobooks")]
-    let audiobook_worker = blocking_worker.clone();
-    #[cfg(feature = "audiobooks")]
-    let audiobook_browser: Rc<RefCell<Option<WeakEntity<BrowserRoot>>>> = Rc::new(RefCell::new(None));
-    #[cfg(feature = "audiobooks")]
-    let audiobook_browser_for_open = audiobook_browser.clone();
-    #[cfg(feature = "audiobooks")]
-    let audiobook_request_generation = Rc::new(Cell::new(0_u64));
-    let open_reader: OpenReader = Rc::new(move |locator, title, initial_target, cx| {
-        let library = match reader_backend.library(locator.library_id()) {
-            Ok(library) => library,
-            Err(error) => {
-                log::error!("cannot open book {}: library {} is unavailable: {error}", locator.content_hash(), locator.library_id());
-                return;
-            }
-        };
-        #[cfg(not(feature = "audiobooks"))]
-        if library.is_audiobook(locator.content_hash()).unwrap_or(false) {
-            log::error!("cannot open audiobook {}: audiobook support is disabled in this build", locator.content_hash());
-            return;
-        }
-        #[cfg(feature = "audiobooks")]
-        if library.is_audiobook(locator.content_hash()).unwrap_or(false) {
-            let requested_position = initial_target.as_deref().and_then(epub_svelte_lib::library::audiobook_toc_position).map(Duration::from_millis);
-            let request_generation = audiobook_request_generation.get().wrapping_add(1);
-            audiobook_request_generation.set(request_generation);
-            let active_request_generation = audiobook_request_generation.clone();
-            let content_hash = locator.content_hash();
-            let prepare_library = library.clone();
-            let persistence_library = library;
-            let persistence_worker = audiobook_worker.clone();
-            let audiobook_browser = audiobook_browser_for_open.clone();
-            let prepare_content_hash = content_hash.clone();
-            let prepare = audiobook_worker.dispatch(move || {
-                let source = prepare_library.resolve_book_for_reader(prepare_content_hash.clone()).map_err(|error| error.to_string())?;
-                let saved_position = prepare_library.audiobook_reading_position(prepare_content_hash).map_err(|error| error.to_string())?.unwrap_or(0);
-                let source = audiobook_player::AudiobookSource::new(source.reader, source.path);
-                Ok::<_, String>((source, requested_position.unwrap_or_else(|| Duration::from_millis(saved_position))))
-            });
-            cx.spawn(async move |cx| {
-                let Ok(result) = prepare.recv().await else { return };
-                cx.update(|cx| match result {
-                    Ok((source, initial_position)) => {
-                        if active_request_generation.get() != request_generation {
-                            return;
-                        }
-                        let persistence_content_hash = content_hash.clone();
-                        let save_content_hash = content_hash.clone();
-                        let (position_tx, position_rx) = async_channel::unbounded::<(Duration, f32)>();
-                        let debounce_timer = cx.background_executor().clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                while let Ok((mut position, mut progress)) = position_rx.recv().await {
-                                    debounce_timer.timer(Duration::from_millis(250)).await;
-                                    while let Ok((newer_position, newer_progress)) = position_rx.try_recv() {
-                                        position = newer_position;
-                                        progress = newer_progress;
-                                    }
-                                    let library = persistence_library.clone();
-                                    let update_content_hash = persistence_content_hash.clone();
-                                    let result = persistence_worker.dispatch(move || library.update_audiobook_reading_position(update_content_hash, position.as_millis() as u64, progress).map_err(|error| error.to_string())).recv().await;
-                                    match result {
-                                        Ok(Ok(())) => {}
-                                        Ok(Err(error)) => log::warn!("failed to persist audiobook position for book {persistence_content_hash}: {error}"),
-                                        Err(_) => break,
-                                    }
-                                }
-                            })
-                            .detach();
-                        let save_position: audiobook_player::SavePlaybackPosition = Rc::new(move |position, progress| {
-                            if position_tx.try_send((position, progress)).is_err() {
-                                log::warn!("audiobook position worker stopped for book {save_content_hash}");
-                            }
-                        });
-                        let Some(browser) = audiobook_browser.borrow().clone() else {
-                            log::error!("cannot show audiobook: browser window is unavailable");
-                            return;
-                        };
-                        if browser.update(cx, |browser, cx| browser.show_audiobook(source, initial_position, save_position, cx)).is_err() {
-                            log::error!("cannot show audiobook: browser window was closed");
-                        }
-                    }
-                    Err(error) => log::error!("cannot prepare audiobook {content_hash}: {error}"),
-                });
-            })
-            .detach();
-            return;
-        }
-        reader_ui::open_reader_window(locator, title, initial_target, library, cx);
+    let mut application_root = None;
+    let root_slot = &mut application_root;
+    let startup_backend = backend_worker.clone();
+    let application_backend = backend_worker.clone();
+    let playback_restore_path_for_root = playback_restore_path.clone();
+    let navigation_session = session_saves.read(cx).session.navigation.clone();
+    let navigation_saves = session_saves.clone();
+    let save_navigation: browser_ui::SaveNavigationSession = Rc::new(move |navigation, cx| {
+        navigation_saves.update(cx, |owner, cx| {
+            owner.session.navigation = navigation;
+            owner.save_now(cx).detach();
+        });
     });
 
     let browser_bounds = if options.persist_window_geometry {
-        WindowBounds::Windowed(Bounds::centered(None, size(px(1240.0), px(820.0)), cx))
+        let bounds = session_saves.read(cx).session.window.map(WindowGeometry::bounds).unwrap_or_else(|| Bounds::centered(None, size(px(1240.0), px(820.0)), cx));
+        WindowBounds::Windowed(bounds)
     } else {
         WindowBounds::Windowed(Bounds { origin: gpui::point(px(0.0), px(0.0)), size: size(px(300.0), px(400.0)) })
     };
-    #[cfg(not(feature = "kobo"))]
+    #[cfg(feature = "desktop")]
     let (app_id, icon) = desktop_window_identity();
-    #[cfg(feature = "kobo")]
+    #[cfg(any(feature = "kobo", feature = "mobile"))]
     let (app_id, icon) = (None, None);
-    let browser_window = cx
+    let window_persistence = options.persist_window_geometry.then(|| session_saves.clone());
+    let _browser_window = cx
         .open_window(
             WindowOptions {
                 window_bounds: Some(browser_bounds),
-                titlebar: options.persist_window_geometry.then(|| gpui::TitlebarOptions { title: Some(SharedString::from(epub_svelte_lib::APP_NAME)), ..Default::default() }),
+                titlebar: options.persist_window_geometry.then(|| gpui::TitlebarOptions { title: Some(SharedString::from(app::APP_NAME)), ..Default::default() }),
                 focus: true,
                 app_id,
                 icon,
+                window_decorations: cfg!(all(target_os = "linux", feature = "desktop", not(feature = "mobile"))).then_some(gpui::WindowDecorations::Server),
                 ..Default::default()
             },
             move |window, cx| {
                 #[cfg(feature = "kobo")]
-                let services = AppServices::new(backend, open_reader, None, save_kobo_auto_rotate.clone());
-                #[cfg(not(feature = "kobo"))]
-                let services = AppServices::new(backend, open_reader, desktop_updater);
-                #[cfg(feature = "kobo")]
-                let browser = cx.new(|cx| BrowserRoot::new(library_entries, services, kobo_auto_rotate, window, cx));
-                #[cfg(not(feature = "kobo"))]
-                let browser = cx.new(|cx| BrowserRoot::new(library_entries, services, window, cx));
-                #[cfg(feature = "audiobooks")]
+                let services = AppServices::new(backend_worker, startup, save_kobo_auto_rotate.clone());
+                #[cfg(all(any(feature = "desktop", feature = "mobile"), not(feature = "kobo")))]
+                let services = AppServices::new(backend_worker, startup);
+                #[cfg(any(all(feature = "desktop", any(target_os = "linux", target_os = "windows", target_os = "macos")), all(feature = "android", target_os = "android")))]
+                let services = match update_controls {
+                    Some(updates) => services.with_updates(updates),
+                    None => services,
+                };
+                #[cfg(all(feature = "desktop", not(feature = "mobile")))]
                 {
-                    *audiobook_browser.borrow_mut() = Some(browser.downgrade());
+                    let services = services.clone();
+                    let backend = application_backend.clone();
+                    let playback_restore_path_for_windows = playback_restore_path_for_root.clone();
+                    let reopen_services = services.clone();
+                    let reopen_backend = backend.clone();
+                    let reopen_playback_restore_path = playback_restore_path_for_windows.clone();
+                    cx.set_global(reader_links::ReaderWindowFactory(Rc::new(move |cx| {
+                        let services = reopen_services.clone();
+                        let backend = reopen_backend.clone();
+                        let playback_restore_path = reopen_playback_restore_path.clone();
+                        cx.spawn(async move |cx| {
+                            let services = services.for_new_window().await.map_err(|error| error.to_string())?;
+                            cx.update(|cx| {
+                                // Another action can open a window while services are loading.
+                                if reader_links::has_reader_window(cx) {
+                                    Ok(())
+                                } else {
+                                    open_extra_window(services, backend, playback_restore_path, None, cx)
+                                }
+                            })
+                        })
+                    })));
+                    cx.on_action(move |request: &browser_ui::OpenInNewWindow, cx| {
+                        let services = services.clone();
+                        let backend = backend.clone();
+                        let playback_restore_path = playback_restore_path_for_windows.clone();
+                        let target = request.0.clone();
+                        cx.spawn(async move |cx| match services.for_new_window().await {
+                            Ok(services) => {
+                                if let Err(error) = cx.update(|cx| open_extra_window(services, backend, playback_restore_path, Some(target), cx)) {
+                                    log::error!("could not open a new library window: {error}");
+                                }
+                            }
+                            Err(error) => log::error!("could not prepare a new library window: {error}"),
+                        })
+                        .detach();
+                    });
                 }
-                let content = platform_content(browser, cx);
+                let application = cx.new(|cx| {
+                    if let Some(saves) = window_persistence {
+                        cx.observe_window_bounds(window, move |_, window, cx| {
+                            let geometry = WindowGeometry::from_bounds(window.bounds());
+                            saves.update(cx, |owner, cx| {
+                                if owner.session.window != Some(geometry) {
+                                    owner.session.window = Some(geometry);
+                                    owner.schedule(cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    #[cfg(feature = "kobo")]
+                    return ApplicationRoot::new(services, WindowSession { initial: navigation_session, save: save_navigation }, application_backend, app::APP_NAME, playback_restore_path_for_root, kobo_auto_rotate, window, cx);
+                    #[cfg(not(feature = "kobo"))]
+                    ApplicationRoot::new(services, WindowSession { initial: navigation_session, save: save_navigation }, application_backend, app::APP_NAME, playback_restore_path_for_root, window, cx)
+                });
+                *root_slot = Some(application.downgrade());
+                let content = platform_content(application.clone(), cx);
+                #[cfg(all(feature = "android", target_os = "android"))]
+                let content = {
+                    match embedded_browser_ui::android::wrap(content.clone(), window, cx) {
+                        Ok(content) => {
+                            let host = content.downgrade();
+                            application.update(cx, |application, _| application.set_native_back_overlay(move |window, cx| host.update(cx, |host, cx| host.native_back(window, cx)).unwrap_or(false)));
+                            AnyView::from(content)
+                        }
+                        Err(error) => {
+                            log::error!("could not attach Android browser: {error}");
+                            AnyView::from(content)
+                        }
+                    }
+                };
                 cx.new(|cx| Root::new(content, window, cx))
             },
         )
-        .expect("failed to open browsing window");
+        .inspect_err(|error| {
+            log::error!("failed to open browsing window: {error}");
+            cx.quit();
+        })
+        .ok()?;
 
-    #[cfg(not(feature = "kobo"))]
-    update_notice::check_for_update(desktop_updater_for_check, browser_window.into(), cx);
-    #[cfg(feature = "kobo")]
-    let _ = browser_window;
-    forward_book_removals(book_removals, cx);
+    #[cfg(feature = "desktop")]
+    if let (Some(activations), Some(root)) = (instance_activations, application_root.clone()) {
+        forward_reader_links(activations, root, cx);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "kobo", feature = "mobile"))]
+    let _ = _browser_window;
+    if let (Some(incoming_files), Some(root)) = (incoming_files, application_root.clone()) {
+        forward_incoming_files(incoming_files, root, cx);
+    }
 
     let quit_session_saves = session_saves.clone();
-    cx.on_app_quit(move |_| {
-        quit_session_saves.flush();
+    cx.on_app_quit(move |cx| {
+        quit_session_saves.update(cx, |owner, _| owner.flush());
         async {}
     })
     .detach();
     cx.activate(true);
+    application_root.map(|root| (root, startup_backend))
 }
 
-fn forward_book_removals(removals: async_channel::Receiver<(epub_svelte_lib::LibraryId, epub_svelte_lib::ContentHash)>, cx: &mut App) {
+#[cfg(all(feature = "desktop", not(feature = "mobile")))]
+fn open_extra_window(services: AppServices, backend: AppClient, playback_restore_path: Option<PathBuf>, target: Option<browser_ui::NewWindowTarget>, cx: &mut App) -> Result<(), String> {
+    let (app_id, icon) = desktop_window_identity();
+    let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
+    let result = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions { title: Some(app::APP_NAME.into()), ..Default::default() }),
+            focus: true,
+            app_id,
+            icon,
+            window_decorations: cfg!(all(target_os = "linux", feature = "desktop", not(feature = "mobile"))).then_some(gpui::WindowDecorations::Server),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let application = cx.new(|cx| ApplicationRoot::new(services, WindowSession::default(), backend, app::APP_NAME, playback_restore_path, window, cx));
+            if let Some(target) = target {
+                let target_application = application.downgrade();
+                window.defer(cx, move |window, cx| {
+                    if let Err(error) = target_application.update(cx, |application, cx| application.open_window_target(target, window, cx)) {
+                        log::warn!("could not navigate the new library window: {error}");
+                    }
+                });
+            }
+            let content = platform_content(application, cx);
+            cx.new(|cx| Root::new(content, window, cx))
+        },
+    );
+    result.map(|_| ()).map_err(|error| error.to_string())
+}
+
+fn forward_incoming_files(files: async_channel::Receiver<IncomingBookResult>, root: WeakEntity<ApplicationRoot>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        while let Ok((library_id, content_hash)) = removals.recv().await {
-            cx.update(|cx| {
-                reader_ui::handle_book_removed(&library_id, content_hash, cx);
-            });
+        while let Ok(result) = files.recv().await {
+            let file = match result {
+                Ok(file) => file,
+                Err(error) => {
+                    let _ = root.update_in(cx, |root, window, cx| root.incoming_import_failed(error, window, cx));
+                    continue;
+                }
+            };
+            let fallback_path = file.path.clone();
+            if root.update_in(cx, |root, window, cx| root.import_and_open_path(file.name, file.path, window, cx)).is_err() {
+                let _ = std::fs::remove_file(fallback_path);
+            }
         }
     })
     .detach();

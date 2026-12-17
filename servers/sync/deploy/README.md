@@ -1,5 +1,94 @@
 # Public Internet deployment
 
+## Curated dictionary files
+
+Web dictionary downloads are public static files served by Caddy at
+`https://app.bokheim.se/dictionaries/<sha256>.zip`; they do not use the sync API.
+Before deploying a web release that adds dictionary editions, publish the
+catalog's archives on the deployment host from the matching source checkout:
+
+```sh
+python3 scripts/dictionaries/publish.py \
+  --output /srv/bokheim-updates/public/dictionaries
+python3 scripts/dictionaries/publish.py \
+  --output /srv/bokheim-updates/public/dictionaries --verify-only
+```
+
+Run as an account with write access to that persistent directory. Give Caddy
+read access to the files and traversal access to their parent directories. Keep
+this directory outside the rotating web release bundles. No API cache directory
+or dictionary environment variable is needed.
+
+The publisher reads `client/dictionaries/core/data/curated.json`, checks exact
+size and SHA-256 before publishing each file atomically, and preserves the
+original archive and its license/attribution notices. Repeated runs reverify and
+skip existing files. Corrupt existing files cause an error; investigate and
+remove that file before retrying. Interrupted downloads are not published.
+Older archives are retained so released clients can still download their pinned
+editions. `--id ID` can limit a diagnostic run; publish and verify the full
+catalog before a web release.
+
+Install the updated Caddyfile with the existing helper:
+
+```sh
+sudo servers/sync/deploy/install-caddy-config.sh
+```
+
+The `/dictionaries/*` handler precedes the SPA fallback, so absent files return
+404 rather than HTML. Archive URLs are immutable and allow cross-origin Fetch
+for development clients; production downloads use the web app's own origin.
+The client still verifies every download before installing it into browser
+storage. Dictionary downloads always require an explicit action in Settings.
+
+## Reuse hosted catalog books
+
+After deploying a server with catalog reuse support, opt in with:
+
+```sh
+sudo bash servers/sync/deploy/provision-catalog-storage.sh
+sudo systemctl restart bokheim-sync.service
+```
+
+The setup uses `/srv/bokheim-updates/public/catalog/books` as the trusted public
+source and `/srv/bokheim-updates/catalog-sync-pins` as a private retention
+directory. The existing sync assets can stay on their separate large-disk
+mount: hard links are made entirely on the catalog filesystem, so no book bytes
+are duplicated or moved. The pin directory is outside Caddy's public root and
+has mode 0700. Never expose it, or the private sync blob directory, through a
+public file-server route.
+
+The script grants the sync service the source-inode access Linux requires for
+protected hard links, while keeping catalog directory access read-only. Its
+default ACL covers normally created future catalog files. A publisher that
+resets file permissions/ACLs must preserve the `bokheim` ACL or run the setup
+again after publication. The service never modifies catalog book contents.
+
+The setup writes `/srv/bokheim-updates/sync-catalog.env`, which the production
+unit reads optionally. This file survives ordinary server deployments. The unit
+makes the common catalog ancestor one writable mount in its otherwise read-only
+namespace. Do not replace it with separate bind mounts for the book and pin
+directories: `link` rejects links across mount boundaries, even when both mounts
+have the same backing device. Startup probes a hosted file's hard-link
+permissions and fails clearly if the storage or sandbox setup prevents reuse.
+
+No client or database schema upgrade is needed for catalog reuse. The server
+returns the existing manifest `owned` result after atomically claiming and
+charging the verified public file. Existing uploaded duplicates are consolidated
+by the background asset collector. Per-account quotas and private-book access
+checks remain in force.
+
+Sync pull pages use a decoded-byte budget of 63.5 MiB, with 512 KiB reserved
+below the 64 MiB response ceiling. There is no independent pull change-count
+cap. Native and web clients share this budget and cursor validation.
+
+The Caddy configuration enables Zstandard/gzip for protobuf responses on the
+API host, browser API proxy, and metadata API. Its explicit media-type matcher
+includes `application/vnd.bokheim+protobuf`, which is outside the
+[default compression matcher](https://caddyserver.com/docs/caddyfile/directives/encode).
+The transferred size depends on the negotiated encoding; 4 MiB is not a strict
+compressed-page limit. Install the updated Caddy configuration as well as the
+coordinated client/server release to enable compression in production.
+
 ## Remote code deployment
 
 After the host has been prepared once with `install-server.sh`, deploy a new
@@ -24,34 +113,42 @@ sudo /tmp/bokheim-deploy.ABC123/deploy-sudo.sh
 ```
 
 `deploy-sudo.sh` takes no arguments. It validates the staged artifacts and
-credentials before stopping services or replacing the database.
+credentials and the installed schema before stopping services.
 
-The script builds `sync-server`, `catalog-server`, and `metadata-server`,
-transfers the release artifacts and service units over SSH, and invokes a fixed
-root-owned activation helper. A complete Open Library snapshot must already be
-available at `/home/johan/data/openlibrary/current.sqlite`; see
-`../../metadata/README.md`. The
-helper deliberately drops and recreates only the local `bokheim` PostgreSQL
-database before migrating and restarting; book and thumbnail files remain on
-disk. It refuses the destructive step unless the database credential matches
-the expected local database exactly. The script defaults to `192.168.1.68`;
+The script builds `sync-server`, transfers its artifact and the systemd unit
+over SSH, and invokes the fixed root-owned sync activation helper. A read-only
+preflight verifies that the installed relational schema is supported before
+stopping the service. Activation takes a full PostgreSQL backup, upgrades
+relational schemas 20–22 to 23, and starts the candidate behind a private socket.
+The previous database and release remain available for rollback until the
+candidate passes readiness and protocol checks. Cloud payload and book-identity
+conversion are not part of deployment.
+
+During activation Caddy cannot reach the candidate socket until private
+readiness and protocol checks pass. Failure before publication restores the
+previous database and executables. Backups remain under
+`/var/backups/bokheim-sync/`. Once public traffic is admitted, deployment never
+automatically restores an older database over newly acknowledged writes.
+Provision a
+fresh database with `sync-server migrate` before the first release. Catalogue
+and metadata services are deployed independently. The
+script defaults to `192.168.1.68`;
 override the SSH account when needed:
 
 ```sh
 BOKHEIM_DEPLOY_USER=johan servers/sync/deploy/deploy-remote.sh
 ```
 
-Provision the fixed activation helper once on the host:
+Provision the non-destructive sync activation helper once on the host:
 
 ```sh
 sudo servers/sync/deploy/provision-server-deploy.sh johan
 ```
 
 Reconnect SSH afterward. The provisioner grants passwordless sudo only for
-`/usr/local/sbin/bokheim-deploy-servers`; staged shell scripts are never run as
+`/usr/local/sbin/bokheim-deploy-sync`; staged shell scripts are never run as
 root. Routine deployments then need only the SSH key. The script does not
-modify Caddy, replace credentials, or delete asset files; it does replace the
-`bokheim` database as described above.
+modify Caddy, replace credentials, delete asset files, or reset the database.
 
 ### Debian-compatible release binaries
 
@@ -60,22 +157,14 @@ development machine. Do not copy host-native release binaries when the build
 machine reports a newer glibc requirement; a binary requiring `GLIBC_2.43`, for
 example, will not start on the host.
 
-The host has the musl toolchain installed. Build portable server artifacts with
-the musl target:
+PDFium dynamically and must use a compatible GNU build environment:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl -p sync-server
-cargo build --release --target x86_64-unknown-linux-musl -p catalog-server
+python3 shared/pdfium/prepare.py --target x86_64-unknown-linux-gnu \
+  --dest target/x86_64-unknown-linux-gnu/release/pdfium --offline
 cargo build --release --target x86_64-unknown-linux-musl -p metadata-server
-```
-
-Artifacts are written below `target/x86_64-unknown-linux-musl/release/`.
-Verify linkage before staging:
-
-```sh
-file target/x86_64-unknown-linux-musl/release/catalog-server
-ldd target/x86_64-unknown-linux-musl/release/catalog-server || true
 ```
 
 The release helper currently builds host-native artifacts itself. When
@@ -147,9 +236,6 @@ sudo chmod 0600 /etc/bokheim/database-url
 sudo chown root:root /etc/bokheim/database-url
 ```
 
-The database credential does not create a built-in administrator account or
-contain an administrator password.
-
 Create a separate persistent 32-byte key for account PIN, password-reset, and
 mail-outbox protection. Do not replace this key while pending registrations,
 password resets, or mail rows exist:
@@ -163,13 +249,8 @@ sudo chown root:root /etc/bokheim/account-token-key
 The service receives it through the read-only `account_token_key` systemd
 credential; it is not stored in PostgreSQL.
 
-After the non-destructive sync deployer has been provisioned, configure the
-administrator password and activate a staged sync release without putting the
-password in shell history:
-
-```sh
-servers/sync/deploy/configure-admin-and-deploy-sync.sh
-```
+After the non-destructive sync deployer has been provisioned, activate a
+staged sync release with `sudo /usr/local/sbin/bokheim-deploy-sync`.
 
 The built-in defaults use 32 maximum and 2 warm PostgreSQL connections,
 16 staged books/4 GiB globally, 4 staged books/2 GiB per account, and at most
@@ -219,34 +300,6 @@ Changing the credential rotates the password at the next
 restart and revokes that account's existing sessions; an unchanged password
 preserves sessions.
 
-## Administrator dashboard
-
-The checked-in service configures a separate `admin@bokheim.se` account for
-the read-only dashboard at `https://app.bokheim.se/admin/`. Its static source
-lives in `apps/admin-web` and is not compiled into the mobile/reader app. Install a strong,
-unique password in its own credential before deployment:
-
-```sh
-sudo install -o root -g root -m 0600 admin-password /etc/bokheim/admin-password
-```
-
-Change `BOKHEIM_ADMIN_EMAIL` in the unit if another address is required. The
-administrator password must satisfy the public account password policy. On
-startup, an unchanged password preserves sessions; changing the credential
-rotates the password and revokes existing administrator sessions. Do not reuse
-the test-account, database, Resend, or account-token credentials.
-
-Dashboard traffic history is aggregated by minute and retained for 90 days.
-A separate incident-response log retains exact trusted client IP addresses and
-bounded request metadata for seven days. It contains no raw paths, account
-identifiers, query strings, request headers, or bodies. The first read of each dashboard
-resource by an administrator in an hour is append-audited, and the audit table
-rejects updates and deletion.
-
-Unique-account figures count successful authenticated token use and are shown
-for 24-hour, 7-day, 30-day, and all-time windows. Activity updates are batched
-and stored as one row per account rather than one row per request.
-
 ## Install service configuration
 
 ```sh
@@ -269,13 +322,10 @@ Validate and start the deployment:
 sudo systemctl daemon-reload
 sudo caddy validate --envfile /etc/bokheim/caddy.env --config /etc/caddy/Caddyfile
 sudo systemctl enable --now bokheim-sync.service
-sudo systemctl enable --now bokheim-catalogs.service
 sudo systemctl enable caddy.service
 sudo systemctl restart caddy.service
 curl --fail https://api.bokheim.se/api/health
-curl --fail https://catalogs.bokheim.se/health
 curl --fail https://meta.bokheim.se/health
-curl --fail --header 'Accept: application/vnd.bokheim+protobuf; version=14' --output /dev/null https://catalogs.bokheim.se/api/opds/catalogs
 ```
 
 The expected health response is `ok`. Bokheim clients use the fixed production
@@ -291,10 +341,10 @@ cannot amplify into repeated durable writes on the asset volume.
 Run the complete deployment gate after DNS and certificate issuance settle:
 
 ```sh
-sudo servers/sync/deploy/verify-public.sh api.bokheim.se catalogs.bokheim.se meta.bokheim.se
+sudo servers/sync/deploy/verify-public.sh api.bokheim.se meta.bokheim.se
 ```
 
-## Deploy the web reader
+## Deploy the GPUI web application
 
 Point `app.bokheim.se` at the same host as `api.bokheim.se`, then provision the
 deployment account once on the host:
@@ -304,7 +354,7 @@ sudo servers/sync/deploy/provision-web-deploy.sh johan
 ```
 
 Reconnect SSH so the new group membership applies. Future static application
-deployments need no root access and do not restart either Rust service,
+deployments build the GPUI WebAssembly target, need no root access, and do not restart either Rust service,
 PostgreSQL, or Caddy:
 
 ```sh
@@ -360,10 +410,49 @@ The installer retains the previous `/etc/caddy/Caddyfile` as a timestamped
 backup and restores it automatically if the reload or metadata health check
 fails. It reloads only Caddy and does not restart the Bokheim services.
 
-## No backups: the database is disposable
+## Database recovery and synchronization history
 
-This is a development deployment target, not a production one. `install-server.sh`
-drops and recreates the `bokheim` database on every deploy, so there is no
-schema migration history and nothing to back up -- redeploying is the recovery
-procedure. Do not point this at a deployment expected to hold data that must
-survive a redeploy without a design change to persist it first.
+The sync activation helper preserves PostgreSQL state. Normal restarts,
+and deployments preserve the `sync_history`
+generation UUID. Do not rotate it during an ordinary release.
+
+After restoring a PostgreSQL backup or replacing database history:
+
+1. Stop `bokheim-sync.service` and any other synchronization-server process
+   that uses the same database. Keep traffic stopped throughout restoration.
+2. Restore a backup with the current schema, then run `sync-server verify-schema`
+   with its database credentials before continuing.
+3. Explicitly rotate the history generation using the installed database
+   credential, then restart synchronization:
+
+```sh
+sudo systemd-run --wait --pipe --collect --service-type=exec --uid=bokheim \
+  --setenv=RUST_LOG=info \
+  --property=LoadCredential=database_url:/etc/bokheim/database-url \
+  /usr/local/bin/sync-server rotate-sync-generation
+sudo systemctl start bokheim-sync.service
+```
+
+Only restart the service if the rotation command succeeds. It updates one
+singleton UUID without changing state values, authored versions, or sequence
+numbers. New databases receive a fresh UUID during `migrate`; a database
+recreated from scratch therefore already has a new history.
+
+Rotation is required after every backup restore: the backup contains the old
+UUID, and its numeric head can later pass a client's checkpoint without
+restoring the missing cells. Clients with the old generation receive HTTP 410
+and reconcile from zero. They retain local state and queued edits, then
+republish canonical cells with their original authored versions. Client-retained
+state can repair missing server state; data absent from both the backup and
+all clients cannot be recovered by this protocol.
+
+### Database initialization
+
+Run `sync-server migrate` only against an empty database. Relational schemas
+20, 21 and 22 upgrade automatically to schema 23 on startup, before accepting
+requests. A current database only reads its schema version.
+`sync-server upgrade` performs the same relational steps explicitly while the
+service is stopped; `check-upgrade` checks support without changing the database.
+Deployment retains its backup and private readiness checks around activation.
+Historical cloud payload conversion and its migration marker are no longer used.
+See [`../BILLING.md`](../BILLING.md) for the provider-neutral billing boundary.

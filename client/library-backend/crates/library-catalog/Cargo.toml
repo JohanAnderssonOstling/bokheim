@@ -1,0 +1,33 @@
+[package]
+name = "library-catalog"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+http-response = { workspace = true }
+client-platform-runtime = { path = "../../../platforms/runtime" }
+operation-failure = { path = "../../../../shared/operation-failure", features = ["http"] }
+audiobook-archive = { path = "../../../../shared/audiobook-archive" }
+content-address = { path = "../../../../shared/content-address" }
+library-database = { path = "../library-database" }
+library-model = { path = "../../../library-model" }
+update-client = { path = "../../../updates/core" }
+reqwest = { workspace = true, features = ["stream"] }
+futures-util = "0.3"
+log = "0.4"
+web-time = "1"
+blake3.workspace = true
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util"] }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+client-platform-web = { path = "../../../platforms/web" }
+
+[dev-dependencies]
+rusqlite = { version = "0.40.0", features = ["bundled"] }
+tokio = { version = "1", features = ["macros", "rt"] }

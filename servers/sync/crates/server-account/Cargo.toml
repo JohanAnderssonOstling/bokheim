@@ -13,7 +13,6 @@ argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
 account-contract = { path = "../../../../shared/account-contract" }
-wire = { path = "../../../../shared/wire" }
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 ring = "0.17"
@@ -27,4 +26,5 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

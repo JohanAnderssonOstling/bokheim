@@ -1,178 +1,265 @@
 //! Transport-independent validation for synchronization pages.
 
-use crate::{mutation_kind, LibraryRevision, MutationId, MutationRejectionReason, PullStateResponse, PushMutationsResponse, SyncCursor};
-use std::collections::HashSet;
+use crate::BookId;
+use crate::http::{
+    Contract, MAX_DECODED_REQUEST_BYTES,
+    encoding::{delimited_len, varint_len},
+    version,
+};
+use crate::{LibraryId, LibraryRevision, MutationRejection, OpaquePublication, PullStateResponse, PushMutationsResponse, ReplicaId, SyncCursor, SyncExchangeRequest, SyncGeneration};
+use crate::{MAX_PUSH_BATCH_BYTES, MAX_PUSH_MUTATIONS, ReplicaSeq};
+use std::collections::{HashSet, VecDeque};
+use std::fmt::Display;
+use std::io;
+use std::sync::OnceLock;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum PushResponseError {
-    InvalidAcknowledgments(String),
-    PermanentRejection { mutation_id: MutationId, reason: MutationRejectionReason },
+/// Request IDs have fixed widths. Reserve the largest legal cursor so batches
+/// remain valid as the exchange loop advances its checkpoint.
+fn push_request_len(mutation_bytes: usize) -> usize {
+    static BASE_BODY: OnceLock<usize> = OnceLock::new();
+    let base = *BASE_BODY.get_or_init(|| {
+        let revision = Some(LibraryRevision::new(i64::MAX as u64).expect("maximum valid revision"));
+        SyncExchangeRequest { library_id: LibraryId::nil(), replica_id: ReplicaId::nil(), mutations: Vec::new(), cursor: SyncCursor { generation: Some(SyncGeneration::nil()), lifecycle_revision: revision, field_revision: revision } }
+            .body_len()
+            .expect("fixed push request fields are encodable")
+    });
+    varint_len(1, version().into()) + delimited_len(2, base.saturating_add(mutation_bytes))
 }
 
-impl std::fmt::Display for PushResponseError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidAcknowledgments(reason) => write!(formatter, "invalid mutation acknowledgement response: {reason}"),
-            Self::PermanentRejection { mutation_id, reason } => write!(formatter, "server permanently rejected mutation {mutation_id}: {reason:?}"),
+#[derive(Debug)]
+struct EncodedMutation {
+    publication: OpaquePublication,
+    bytes: usize,
+}
+
+/// Wire mutations prepared for bounded, order-preserving push requests.
+///
+/// A mutation larger than a complete HTTP request is retained separately so it does
+/// not block later mutations. The caller remains responsible for deciding how
+/// to surface or quarantine those untransmittable mutations.
+#[derive(Debug, Default)]
+pub struct PushBatcher {
+    ready: VecDeque<EncodedMutation>,
+    deferred: HashSet<BookId>,
+    untransmittable: Vec<ReplicaSeq>,
+    ready_bytes: usize,
+}
+
+impl PushBatcher {
+    /// Append one publication unless its book was deferred for this exchange.
+    pub fn push(&mut self, publication: OpaquePublication) -> Result<(), crate::transport::WireError> {
+        if publication.state.value.book.is_some_and(|book| self.deferred.contains(&book)) {
+            return Ok(());
         }
+        let bytes = delimited_len(3, publication.body_len()?);
+        if push_request_len(bytes) > MAX_DECODED_REQUEST_BYTES {
+            self.untransmittable.push(publication.publisher_seq);
+        } else {
+            self.ready_bytes += bytes;
+            self.ready.push_back(EncodedMutation { publication, bytes });
+        }
+        Ok(())
+    }
+
+    pub fn has_batch(&self) -> bool {
+        self.ready.len() >= MAX_PUSH_MUTATIONS || push_request_len(self.ready_bytes) >= MAX_PUSH_BATCH_BYTES
+    }
+
+    pub fn take_untransmittable(&mut self) -> Vec<ReplicaSeq> {
+        std::mem::take(&mut self.untransmittable)
+    }
+
+    /// Leave fields of failed creations in the durable outbox for a later
+    /// exchange. Sending them in a later page would look like standalone
+    /// absent-book edits, which the server correctly acknowledges as no-ops.
+    /// Applies to buffered publications and later pushes in this exchange.
+    pub fn defer_book_fields(&mut self, books: &[BookId]) {
+        if books.is_empty() {
+            return;
+        }
+        self.deferred.extend(books.iter().copied());
+        self.ready.retain(|row| !row.publication.state.value.book.is_some_and(|book| self.deferred.contains(&book)));
+        self.ready_bytes = self.ready.iter().map(|row| row.bytes).sum();
+    }
+
+    pub fn next_batch(&mut self) -> Vec<OpaquePublication> {
+        let mut batch = Vec::with_capacity(MAX_PUSH_MUTATIONS.min(self.ready.len()));
+        let mut bytes = 0_usize;
+        while batch.len() < MAX_PUSH_MUTATIONS {
+            let Some(next) = self.ready.front() else { break };
+            if !batch.is_empty() && push_request_len(bytes.saturating_add(next.bytes)) > MAX_PUSH_BATCH_BYTES {
+                break;
+            }
+            let Some(mutation) = self.ready.pop_front() else { break };
+            bytes = bytes.saturating_add(mutation.bytes);
+            batch.push(mutation.publication);
+        }
+        self.ready_bytes -= bytes;
+        batch
     }
 }
 
-impl std::error::Error for PushResponseError {}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct PullBatchError(String);
-
-impl std::fmt::Display for PullBatchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "invalid pull batch: {}", self.0)
-    }
+fn invalid_push_response(reason: impl Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("invalid mutation acknowledgement response: {reason}"))
 }
 
-impl std::error::Error for PullBatchError {}
+fn invalid_pull_batch(reason: impl Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("invalid pull batch: {reason}"))
+}
 
 fn revision(value: Option<LibraryRevision>) -> u64 {
     value.map(LibraryRevision::get).unwrap_or(0)
 }
 
-pub fn validate_pull_batch(response: &PullStateResponse, cursor: SyncCursor) -> Result<(), PullBatchError> {
-    let starting_state = revision(cursor.state_revision);
-    let starting_reading = revision(cursor.reading_revision);
-    let mut observed_state = starting_state;
-    let mut observed_reading = starting_reading;
-    let mut previous_revision = 0;
+pub fn validate_pull_batch(response: &PullStateResponse, cursor: SyncCursor) -> io::Result<()> {
+    let bytes = response.mutations.iter().fold(0usize, |sum, row| sum.saturating_add(row.state.value.delivery_byte_budget()));
+    if response.mutations.len() > 1 && bytes > crate::MAX_PULL_BATCH_BYTES {
+        return Err(invalid_pull_batch("a pull page exceeds its byte budget"));
+    }
+    let generation = response.next_cursor.generation.ok_or_else(|| invalid_pull_batch("a pull page must name its server history"))?;
+    if !cursor.belongs_to(generation) {
+        return Err(invalid_pull_batch("a pull page belongs to a different server history"));
+    }
+    let next_lifecycle = revision(response.next_cursor.lifecycle_revision);
+    let next_field = revision(response.next_cursor.field_revision);
+    let mut observed_lifecycle = revision(cursor.lifecycle_revision);
+    let mut observed_field = revision(cursor.field_revision);
+    let mut fields_started = false;
     for mutation in &response.mutations {
         let revision = mutation.revision.get();
-        let channel_cursor = if mutation.mutation.kind == mutation_kind::READING_POSITION { &mut observed_reading } else { &mut observed_state };
-        if revision <= *channel_cursor || revision <= previous_revision {
-            return Err(PullBatchError(format!("library revision {revision} does not advance its channel or response order")));
+        let lifecycle = mutation.state.value.address.kind == "book_lifecycle";
+        if lifecycle && fields_started {
+            return Err(invalid_pull_batch("a book lifecycle follows a field in the page"));
         }
-        *channel_cursor = revision;
-        previous_revision = revision;
+        fields_started |= !lifecycle;
+        let channel = if lifecycle { &mut observed_lifecycle } else { &mut observed_field };
+        if revision <= *channel {
+            return Err(invalid_pull_batch(format!("library revision {revision} does not advance its channel")));
+        }
+        if !lifecycle && revision > next_lifecycle {
+            return Err(invalid_pull_batch(format!("field revision {revision} precedes the lifecycles it may depend on")));
+        }
+        *channel = revision;
     }
-    let next_state = revision(response.next_cursor.state_revision);
-    let next_reading = revision(response.next_cursor.reading_revision);
-    if next_state < observed_state || next_reading < observed_reading {
-        return Err(PullBatchError("next cursor precedes an observed channel revision".into()));
+    if next_lifecycle < observed_lifecycle || next_field < observed_field || next_field > next_lifecycle {
+        return Err(invalid_pull_batch("next cursor precedes an observed revision or passes the lifecycle cursor"));
     }
     if response.has_more && response.mutations.is_empty() {
-        return Err(PullBatchError("a non-final page cannot be empty".into()));
+        return Err(invalid_pull_batch("a non-final page cannot be empty"));
     }
-    if response.has_more && (next_state != observed_state || next_reading != observed_reading) {
-        return Err(PullBatchError("a non-final page cursor must equal the observed per-channel revisions".into()));
+    let ends_in_lifecycles = !fields_started;
+    if response.has_more && (next_field != observed_field || (ends_in_lifecycles && next_lifecycle != observed_lifecycle)) {
+        return Err(invalid_pull_batch("a non-final page cursor must end at its last delivered revision"));
     }
     Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValidatedPushResponse {
-    pub accepted: Vec<MutationId>,
-    pub transient_rejections: Vec<(MutationId, MutationRejectionReason)>,
-    pub permanent_rejections: Vec<(MutationId, MutationRejectionReason)>,
+    /// Accepted and permanently rejected mutations can leave the durable outbox.
+    pub completed: Vec<ReplicaSeq>,
+    pub issues: Vec<MutationIssue>,
 }
 
-pub fn validate_push_response(requested: &[MutationId], response: &PushMutationsResponse) -> Result<ValidatedPushResponse, PushResponseError> {
+/// A local mutation that still needs attention after an otherwise successful
+/// synchronization exchange. Keeping these cases in one collection prevents
+/// callers from having to keep parallel vectors aligned.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MutationIssue {
+    /// The server explicitly asked the client to submit this mutation later.
+    Retryable(MutationRejection),
+    /// The server conclusively rejected this mutation; it has left the outbox.
+    Rejected(MutationRejection),
+    /// The mutation cannot fit in a legal request and remains in the outbox.
+    Untransmittable(ReplicaSeq),
+}
+
+pub fn validate_push_response(requested: &[ReplicaSeq], response: &PushMutationsResponse) -> io::Result<ValidatedPushResponse> {
     let requested_ids: HashSet<_> = requested.iter().copied().collect();
     if requested_ids.len() != requested.len() {
-        return Err(PushResponseError::InvalidAcknowledgments("submitted mutation identities are not unique".into()));
+        return Err(invalid_push_response("submitted mutation identities are not unique"));
     }
     let mut accounted = HashSet::new();
-    for mutation_id in &response.accepted {
-        if !requested_ids.contains(mutation_id) {
-            return Err(PushResponseError::InvalidAcknowledgments(format!("server accepted unsubmitted mutation {mutation_id}")));
-        }
-        if !accounted.insert(*mutation_id) {
-            return Err(PushResponseError::InvalidAcknowledgments(format!("server accounted for mutation {mutation_id} more than once")));
-        }
-    }
-    let mut transient_rejections = Vec::new();
-    let mut permanent_rejections = Vec::new();
+    let mut issues = Vec::new();
     for rejection in &response.rejected {
-        if !requested_ids.contains(&rejection.mutation_id) {
-            return Err(PushResponseError::InvalidAcknowledgments(format!("server rejected unsubmitted mutation {}", rejection.mutation_id)));
+        if !requested_ids.contains(&rejection.publisher_seq) {
+            return Err(invalid_push_response(format!("server rejected unsubmitted mutation {}", rejection.publisher_seq)));
         }
-        if !accounted.insert(rejection.mutation_id) {
-            return Err(PushResponseError::InvalidAcknowledgments(format!("server accounted for mutation {} more than once", rejection.mutation_id)));
+        if !accounted.insert(rejection.publisher_seq) {
+            return Err(invalid_push_response(format!("server accounted for mutation {} more than once", rejection.publisher_seq)));
         }
         if rejection.reason.is_transient() {
-            transient_rejections.push((rejection.mutation_id, rejection.reason));
+            issues.push(MutationIssue::Retryable(rejection.clone()));
         } else {
-            permanent_rejections.push((rejection.mutation_id, rejection.reason));
+            issues.push(MutationIssue::Rejected(rejection.clone()));
         }
     }
-    if accounted != requested_ids {
-        return Err(PushResponseError::InvalidAcknowledgments("server omitted one or more submitted mutations".into()));
-    }
-    Ok(ValidatedPushResponse { accepted: response.accepted.clone(), transient_rejections, permanent_rejections })
+    let completed = requested.iter().copied().filter(|seq| !accounted.contains(seq)).chain(response.rejected.iter().filter(|rejection| !rejection.reason.is_transient()).map(|rejection| rejection.publisher_seq)).collect();
+    Ok(ValidatedPushResponse { completed, issues })
 }
 
 #[cfg(test)]
-mod tests {
+mod history_tests {
     use super::*;
+    use crate::SyncGeneration;
 
-    fn server_mutation(kind: &str, revision: u64) -> crate::ServerMutation {
-        crate::ServerMutation {
-            mutation: crate::WireMutation {
-                mutation_id: MutationId::new(),
-                kind: kind.to_owned(),
-                entity_key: "key".to_owned(),
-                entity_subkey: String::new(),
-                value: Vec::new(),
-                conflict_rank: 0,
-                blob_reference: None,
-                changed_at: 1,
-                replica_seq: crate::ReplicaSeq::new(1).unwrap(),
-            },
-            replica_id: crate::ReplicaId::nil(),
-            revision: LibraryRevision::new(revision).unwrap(),
+    fn cursor(generation: Option<SyncGeneration>, revision: u64) -> SyncCursor {
+        let revision = LibraryRevision::new(revision).unwrap();
+        SyncCursor { generation, lifecycle_revision: Some(revision), field_revision: Some(revision) }
+    }
+
+    #[test]
+    fn history_is_required_for_nonzero_checkpoints_and_stable_between_pages() {
+        let history = SyncGeneration::from_u128(1);
+        let old = cursor(Some(history), 1_000);
+        let next = cursor(Some(history), 1_100);
+        let mut page = PullStateResponse { mutations: Vec::new(), next_cursor: next, has_more: false };
+        assert!(validate_pull_batch(&page, old).is_ok());
+        assert!(validate_pull_batch(&page, SyncCursor::default()).is_ok());
+        assert!(validate_pull_batch(&page, cursor(None, 1_000)).is_err());
+        page.next_cursor.generation = Some(SyncGeneration::from_u128(2));
+        assert!(validate_pull_batch(&page, old).is_err(), "a higher head cannot make another history valid");
+        page.next_cursor.generation = None;
+        assert!(validate_pull_batch(&page, SyncCursor::default()).is_err());
+    }
+
+    #[test]
+    fn persisted_legacy_checkpoints_require_recovery() {
+        let history = SyncGeneration::from_u128(1);
+        assert!(SyncCursor::default().belongs_to(history));
+        let bound = cursor(Some(history), 1_000);
+        let decoded: SyncCursor = crate::transport::decode(&crate::transport::encode(&bound).unwrap(), 1024).unwrap();
+        assert_eq!(decoded, bound);
+    }
+
+    fn page(count: usize) -> PullStateResponse {
+        use crate::{ConflictRank, OpaqueStateEntry, ReplicaId, StateAddress, VersionKey, Versioned};
+        PullStateResponse {
+            mutations: (1..=count as u64)
+                .map(|revision| crate::Delivery {
+                    state: Versioned {
+                        value: OpaqueStateEntry { address: StateAddress { kind: "directory_name".into(), entity_key: "a".into(), entity_subkey: String::new() }, book: None, bytes: vec![] },
+                        version: VersionKey::new(1, ConflictRank::Update, ReplicaId::from_u128(1), ReplicaSeq::new(revision).unwrap()),
+                    },
+                    revision: LibraryRevision::new(revision).unwrap(),
+                })
+                .collect(),
+            next_cursor: cursor(Some(SyncGeneration::from_u128(1)), count as u64),
+            has_more: false,
         }
     }
 
     #[test]
-    fn identity_acknowledgements_do_not_depend_on_sequence_prefixes() {
-        let first = MutationId::new();
-        let second = MutationId::new();
-        let response = PushMutationsResponse { accepted: vec![second, first], rejected: Vec::new() };
-        let validated = validate_push_response(&[first, second], &response).unwrap();
-        assert_eq!(validated.accepted, vec![second, first]);
-    }
-
-    #[test]
-    fn every_requested_identity_is_partitioned_by_rejection_lifetime() {
-        let accepted = MutationId::new();
-        let transient = MutationId::new();
-        let first_permanent = MutationId::new();
-        let second_permanent = MutationId::new();
-        let response = PushMutationsResponse {
-            accepted: vec![accepted],
-            rejected: vec![
-                crate::MutationRejection { mutation_id: transient, reason: MutationRejectionReason::MissingDependency },
-                crate::MutationRejection { mutation_id: first_permanent, reason: MutationRejectionReason::InvalidPayload },
-                crate::MutationRejection { mutation_id: second_permanent, reason: MutationRejectionReason::InvalidPayload },
-            ],
-        };
-
-        let validated = validate_push_response(&[accepted, transient, first_permanent, second_permanent], &response).unwrap();
-        assert_eq!(validated.accepted, vec![accepted]);
-        assert_eq!(validated.transient_rejections, vec![(transient, MutationRejectionReason::MissingDependency)]);
-        assert_eq!(validated.permanent_rejections, vec![(first_permanent, MutationRejectionReason::InvalidPayload), (second_permanent, MutationRejectionReason::InvalidPayload),]);
-    }
-
-    #[test]
-    fn final_cursor_may_advance_past_the_last_returned_state() {
-        let response = PullStateResponse { mutations: Vec::new(), next_cursor: SyncCursor { state_revision: LibraryRevision::new(10).ok(), reading_revision: LibraryRevision::new(7).ok() }, has_more: false };
-        validate_pull_batch(&response, SyncCursor { state_revision: LibraryRevision::new(5).ok(), reading_revision: None }).unwrap();
-        let _ = "replica".to_owned();
-    }
-
-    #[test]
-    fn reading_progress_does_not_consume_the_state_channel() {
-        let response = PullStateResponse {
-            mutations: vec![server_mutation(mutation_kind::READING_POSITION, 22)],
-            next_cursor: SyncCursor { state_revision: LibraryRevision::new(10).ok(), reading_revision: LibraryRevision::new(22).ok() },
-            has_more: true,
-        };
-        validate_pull_batch(&response, SyncCursor { state_revision: LibraryRevision::new(10).ok(), reading_revision: LibraryRevision::new(20).ok() }).unwrap();
-        assert_eq!(response.next_cursor.state_revision.unwrap().get(), 10);
+    fn pull_pages_use_bytes_without_a_thousand_change_limit() {
+        assert!(validate_pull_batch(&page(2_000), SyncCursor::default()).is_ok());
+        let mut page = page(2);
+        let overhead: usize = page.mutations.iter().map(|row| row.state.value.delivery_byte_budget()).sum();
+        page.mutations[0].state.value.bytes.resize(crate::MAX_PULL_BATCH_BYTES - overhead, 0);
+        assert!(validate_pull_batch(&page, SyncCursor::default()).is_ok());
+        page.mutations[0].state.value.bytes.push(0);
+        assert!(validate_pull_batch(&page, SyncCursor::default()).is_err());
+        page.mutations.remove(1);
+        page.mutations[0].state.value.bytes.resize(crate::MAX_PULL_BATCH_BYTES, 0);
+        assert!(validate_pull_batch(&page, SyncCursor::default()).is_ok(), "a value larger than the page target travels alone");
     }
 }

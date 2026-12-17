@@ -12,19 +12,16 @@ if [[ ! ${source_root} = /* ]]; then
 fi
 
 sync_binary=${source_root}/deploy-target/release/sync-server
-catalog_binary=${source_root}/deploy-target/release/catalog-server
-catalog_file=${source_root}/servers/opds-cache/opds.json
-for required in "${sync_binary}" "${catalog_binary}" "${catalog_file}" "${source_root}/servers/sync/deploy/bokheim-sync.service" "${source_root}/servers/opds-cache/deploy/bokheim-catalogs.service" "${source_root}/servers/sync/deploy/Caddyfile"; do
+for required in "${sync_binary}" "${source_root}/servers/sync/deploy/bokheim-sync.service" "${source_root}/servers/sync/deploy/Caddyfile"; do
     if [[ ! -f ${required} ]]; then
         echo "missing staged deployment file: ${required}" >&2
         exit 1
     fi
 done
-if [[ ! -x ${sync_binary} || ! -x ${catalog_binary} ]]; then
+if [[ ! -x ${sync_binary} ]]; then
     echo "staged release binaries must be executable" >&2
     exit 1
 fi
-"${catalog_binary}" --check-catalog "${catalog_file}"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
@@ -90,13 +87,6 @@ if [[ ! -s ${account_token_credential} ]]; then
 fi
 chmod 0600 "${account_token_credential}"
 chown root:root "${account_token_credential}"
-admin_credential=/etc/bokheim/admin-password
-if [[ ! -s ${admin_credential} ]]; then
-    echo "create ${admin_credential} with the administrator password before installing" >&2
-    exit 2
-fi
-chmod 0600 "${admin_credential}"
-chown root:root "${admin_credential}"
 test_user_credential=/etc/bokheim/test-user-password
 if [[ ! -s ${test_user_credential} ]]; then
     echo "create ${test_user_credential} with the test account password before installing" >&2
@@ -136,7 +126,7 @@ unset db_password
 
 # This is a development deployment target: every install wipes and recreates
 # the database rather than preserving data across deploys, so there is no
-# migration history to maintain -- `sync-server migrate` applies the current
+# upgrade history to maintain -- `sync-server migrate` applies the current
 # schema fresh each time. WITH (FORCE) drops the database even if the
 # previous deploy's service is still holding connections open.
 runuser -u postgres -- psql --set=ON_ERROR_STOP=1 postgres <<SQL
@@ -147,12 +137,8 @@ DATABASE_URL="${database_url}" "${sync_binary}" migrate
 unset database_url
 
 install -o root -g root -m 0755 "${sync_binary}" /usr/local/bin/sync-server
-install -o root -g root -m 0755 "${catalog_binary}" /usr/local/bin/catalog-server
-install -d -o root -g root -m 0755 /usr/local/share/catalog-providers
-install -o root -g root -m 0644 "${catalog_file}" /usr/local/share/catalog-providers/opds.json
 
 install -o root -g root -m 0644 "${source_root}/servers/sync/deploy/bokheim-sync.service" /etc/systemd/system/bokheim-sync.service
-install -o root -g root -m 0644 "${source_root}/servers/opds-cache/deploy/bokheim-catalogs.service" /etc/systemd/system/bokheim-catalogs.service
 install -d -o root -g root -m 0755 /etc/systemd/system/caddy.service.d
 install -o root -g root -m 0644 "${source_root}/servers/sync/deploy/caddy-bokheim.conf" /etc/systemd/system/caddy.service.d/bokheim.conf
 install -o root -g root -m 0644 "${source_root}/servers/sync/deploy/Caddyfile" /etc/caddy/Caddyfile
@@ -167,9 +153,8 @@ rm -f -- /etc/systemd/system/bokheim-gc.service /etc/systemd/system/bokheim-gc.t
 
 systemctl daemon-reload
 caddy validate --envfile /etc/bokheim/caddy.env --config /etc/caddy/Caddyfile
-systemctl enable bokheim-sync.service bokheim-catalogs.service caddy.service
+systemctl enable bokheim-sync.service caddy.service
 systemctl restart bokheim-sync.service
-systemctl restart bokheim-catalogs.service
 systemctl restart caddy.service
 
 for _ in $(seq 1 20); do
@@ -188,4 +173,4 @@ fi
 curl --fail --silent --show-error http://127.0.0.1:8090/health | grep -Fqx ok
 
 echo "Bokheim services installed and healthy locally."
-echo "Public verification: sudo bokheim-verify-public api.bokheim.se catalogs.bokheim.se"
+echo "Public verification: sudo bokheim-verify-public api.bokheim.se"

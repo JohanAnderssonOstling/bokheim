@@ -1,0 +1,190 @@
+//! Match publication CFIs to the nearest preceding TOC anchor without layout.
+use crate::{BookToc, ReadingBook, resolve_resource_href};
+use book_model::BookTocEntry;
+use crate::xml::{self, Node};
+use epub_cfi::PublicationCfi;
+use scraper::{ElementRef, Html};
+use std::collections::{HashMap, HashSet};
+
+impl BookToc {
+    /// Load source anchors without layout. Stored ordinals count resolved
+    /// entries; flattened ordinals retain unresolved headings for exports.
+    pub fn from_reading(reading: &ReadingBook, toc: &[BookTocEntry]) -> Self {
+        Self::from_documents(reading.document_uris(), reading.publication_cfi_bases(), toc, None, |uri| {
+            let bytes = reading.text.resources.read_bytes(uri).ok()?;
+            let xml = reading.text.resources.media_type(uri).ok().flatten().as_deref() == Some("application/xhtml+xml") || uri.to_ascii_lowercase().ends_with(".xhtml");
+            Some((bytes, xml))
+        })
+    }
+
+    pub(crate) fn from_documents(documents: &[String], bases: Option<Vec<Option<String>>>, toc: &[BookTocEntry], cfis: Option<&[&str]>, mut read: impl FnMut(&str) -> Option<(Vec<u8>, bool)>) -> Self {
+        let cfi = PublicationCfi::new(bases);
+        let needed = cfis.map(|cfis| cfis.iter().filter_map(|value| cfi.document_index(value)).collect::<HashSet<_>>());
+        let resolutions = BookToc::resolve(toc, |href| BookToc::resolve_publication_href(href, documents, |href| resolve_resource_href("", href)));
+        let positions = BookToc::collect_source_positions(&resolutions, documents, needed.as_ref(), |document, uri| {
+            let (bytes, xml) = read(uri)?;
+            let anchors = if xml { xml_anchors(&bytes) } else { html_anchors(&String::from_utf8_lossy(&bytes)) };
+            Some(BookToc::positions_for_anchors(&resolutions, document, |anchor| anchors.get(anchor).cloned()))
+        });
+        let mut index = Self::new(toc.to_vec(), resolutions);
+        index.source_positions = positions;
+        index.document_count = documents.len();
+        index.cfi = cfi;
+        index
+    }
+
+    /// Resolve a publication CFI using the package addresses loaded by
+    /// `from_reading` or `Book::toc_for_cfis`.
+    pub fn ordinal_for_cfi(&self, cfi: &str) -> Option<i64> {
+        self.resolved_ordinal(cfi)?.try_into().ok()
+    }
+
+    pub fn flattened_ordinal_for_cfi(&self, cfi: &str) -> Option<i64> {
+        self.resolutions.get(self.resolved_ordinal(cfi)?)?.entry.try_into().ok()
+    }
+
+    /// Uses the reader's CFI rules, so both resolve the same chapter.
+    fn resolved_ordinal(&self, cfi: &str) -> Option<usize> {
+        let position = self.cfi.parse_source_position(cfi)?;
+        self.ordinal_for_position(position.document, &position.path)
+    }
+}
+
+/// Element steps from the root, so TOC containment compares source paths.
+fn xml_anchors(bytes: &[u8]) -> HashMap<String, Vec<usize>> {
+    fn collect(node: &Node, path: &mut Vec<usize>, anchors: &mut HashMap<String, Vec<usize>>) {
+        for (index, child) in node.children().enumerate() {
+            path.push((index + 1) * 2);
+            if let Some(id) = child.attr("id") {
+                anchors.entry(id.to_owned()).or_insert_with(|| path.clone());
+            }
+            collect(child, path, anchors);
+            path.pop();
+        }
+    }
+    let document = xml::parse_lenient(&crate::epub::decode_package_xml(bytes));
+    let mut anchors = HashMap::new();
+    if let Some(root) = document.children().next() {
+        if let Some(id) = root.attr("id") {
+            anchors.insert(id.to_owned(), Vec::new());
+        }
+        collect(root, &mut Vec::new(), &mut anchors);
+    }
+    anchors
+}
+
+fn html_anchors(source: &str) -> HashMap<String, Vec<usize>> {
+    let document = Html::parse_document(source);
+    let mut anchors = HashMap::new();
+    for element in document.root_element().descendants().filter_map(ElementRef::wrap) {
+        let Some(id) = element.value().attr("id") else { continue };
+        let mut path = Vec::new();
+        let mut current = element;
+        while let Some(parent) = current.parent().and_then(ElementRef::wrap) {
+            let Some(index) = parent.children().filter_map(ElementRef::wrap).position(|child| child.id() == current.id()) else { break };
+            path.push((index + 1) * 2);
+            current = parent;
+        }
+        path.reverse();
+        anchors.entry(id.to_owned()).or_insert(path);
+    }
+    anchors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Book, BookFormat};
+    use futures_lite::future::block_on;
+    use std::io::{Cursor, Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    fn publication_book() -> Book {
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, text) in [
+            ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#),
+            (
+                "OPS/book.opf",
+                r#"<package><metadata/><manifest><item id="unsupported" href="ignored.pdf" media-type="application/pdf"/><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/><item id="two" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><guide/><spine id="sp!ine"><itemref idref="unsupported"/><itemref idref="one" id="one]id"/><itemref idref="missing"/><itemref idref="two"/></spine></package>"#,
+            ),
+            ("OPS/ignored.pdf", "%PDF-ignore"),
+            ("OPS/one.xhtml", r#"<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head/><body><h1 id="first">First</h1><p>Before</p><section id="second"><h2>Second</h2><p>After 😀</p></section></body></html>"#),
+            ("OPS/two.xhtml", r#"<html xmlns="http://www.w3.org/1999/xhtml"><head/><body><p>Next document</p></body></html>"#),
+        ] {
+            archive.start_file(name, SimpleFileOptions::default()).unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+        }
+        Book::open_reader(BookFormat::Epub, archive.finish().unwrap()).unwrap()
+    }
+
+    fn publication() -> ReadingBook {
+        block_on(publication_book().prepare_reading()).unwrap()
+    }
+
+    #[test]
+    fn lazy_toc_lookup_matches_reading_and_reads_only_fragment_documents_once() {
+        let cfis = ["epubcfi(/8/4!/4/4/1:0)", "epubcfi(/8/4!/4/6/4/1:0)", "epubcfi(/8/8!/4/2/1:0)"];
+        let lazy = publication_book().toc_for_cfis(&toc(), &cfis).unwrap();
+        let prepared = BookToc::from_reading(&publication(), &toc());
+        for cfi in cfis {
+            assert_eq!(lazy.ordinal_for_cfi(cfi), prepared.ordinal_for_cfi(cfi));
+        }
+        let mut reads = Vec::new();
+        let mut navigation = toc();
+        navigation.push(BookTocEntry { title: "Unused chapter".into(), target: "/OPS/two.xhtml#third".into(), children: vec![] });
+        BookToc::from_documents(&["OPS/one.xhtml".into(), "OPS/two.xhtml".into()], None, &navigation, Some(&["epubcfi(/6/2!/4/6/4/1:0)"]), |uri| {
+            reads.push(uri.to_owned());
+            Some((b"<html><head/><body><section id=\"second\"/></body></html>".to_vec(), true))
+        });
+        assert_eq!(reads, ["OPS/one.xhtml"]);
+    }
+
+    fn toc() -> Vec<BookTocEntry> {
+        vec![BookTocEntry {
+            title: "Part".into(),
+            target: (String::new()).into(),
+            children: vec![
+                BookTocEntry { title: "Unavailable".into(), target: "/missing.xhtml".into(), children: vec![] },
+                BookTocEntry { title: "Chapter".into(), target: "/OPS/one.xhtml".into(), children: vec![BookTocEntry { title: "Section".into(), target: "/OPS/one.xhtml#second".into(), children: vec![] }] },
+            ],
+        }]
+    }
+
+    #[test]
+    fn full_cfis_match_sections_and_keep_reader_and_export_ordinals_distinct() {
+        let reading = publication();
+        assert_eq!(reading.document_uris(), ["OPS/one.xhtml", "OPS/two.xhtml"]);
+        let index = BookToc::from_reading(&reading, &toc());
+        let before = "epubcfi(/8[sp!ine]/4[one^]id]!/4/4,/1:0,/1:6)";
+        let after = "epubcfi(/8/4!/4/6/4,/1:0,/1:5)";
+        assert_eq!(index.ordinal_for_cfi(before), Some(0));
+        assert_eq!(index.flattened_ordinal_for_cfi(before), Some(2));
+        assert_eq!(index.ordinal_for_cfi(after), Some(1));
+        assert_eq!(index.flattened_ordinal_for_cfi(after), Some(3));
+        // Another document with no TOC entry inherits the preceding section.
+        assert_eq!(index.ordinal_for_cfi("epubcfi(/8/8!/4/2/1:0)"), Some(1));
+        assert_eq!(index.ordinal_for_cfi("epubcfi(/8/4)"), Some(0));
+        for unknown in ["invalid", "epubcfi(/8/2!/4/2/1:0)", "epubcfi(/6/2!/4/2/1:0)"] {
+            assert_eq!(index.ordinal_for_cfi(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn escaped_assertions_do_not_split_ranges_and_offsets_do_not_change_sections() {
+        let reading = publication();
+        let index = BookToc::from_reading(&reading, &toc());
+        assert_eq!(index.ordinal_for_cfi("epubcfi(/8[sp!ine]/4[one^]id]!/4[body^,id]/6[second]/4,/1:2[before^,after],/1:9)"), Some(1));
+        assert_eq!(index.ordinal_for_cfi("epubcfi(/8/4!/4/6[second])"), Some(1));
+    }
+
+    #[test]
+    fn xml_and_html_anchors_use_element_steps_with_empty_elements_and_whitespace() {
+        let source = r#"<html><head/><body> text <h1 id="one">One</h1> <p/> <section id="two"><p>Two</p></section></body></html>"#;
+        let xml = xml_anchors(source.as_bytes());
+        assert_eq!(xml["one"], vec![4, 2]);
+        assert_eq!(xml["two"], vec![4, 6]);
+        let html = html_anchors(source);
+        assert_eq!(html["one"], vec![4, 2]);
+        assert_eq!(html["two"], vec![4, 6]);
+    }
+}

@@ -1,92 +1,74 @@
-# Bokheim taxonomy server
+# Bokheim taxonomy
 
-Read-only, unauthenticated HTTP access to the curated Bokheim unified taxonomy.
-The service never imports raw LCC, DDC, or BISAC data: its only served state is
-the reviewed `unified-taxonomy-v2.sqlite3` snapshot supplied at startup.
+Taxonomy is distributed as signed SQLite snapshots through the update manifest.
+Caddy serves immutable artifacts from `/srv/bokheim-updates/public/taxonomy`
+under `https://taxonomy.bokheim.se/releases/*`. Other paths return 404.
 
-## Run
+The unused taxonomy HTTP server and its resolve, lookup, and snapshot APIs have
+been removed. Snapshot publication uses the update release tooling described in
+[the update server README](../updates/README.md).
 
-```sh
-BOKHEIM_TAXONOMY_DATABASE=client/library-model/data/unified-taxonomy-v2.sqlite3 \
-  cargo run -p taxonomy-server
-```
+The [curation tools](curation/Cargo.toml), reviewed taxonomy database, and
+[viewer](curation/VIEWER.md) remain available for preparing and reviewing snapshots.
 
-The default listener is `127.0.0.1:8093`. Set `BOKHEIM_TAXONOMY_BIND` to change
-it. A non-loopback plain-HTTP listener additionally requires
-`BOKHEIM_TAXONOMY_ALLOW_PUBLIC_HTTP=true`; production should normally keep the
-listener on loopback and terminate HTTPS in a reverse proxy.
+## Runtime publication
 
-No route accepts or requires credentials. Browser clients may access the public
-API through permissive CORS.
-
-## Deploy
-
-Provision the dedicated, root-owned deployer once on the server:
+The editable database remains authoring format 1. All clients consume the same
+immutable runtime format 2, compiled on the publication host:
 
 ```sh
-sudo servers/taxonomy/deploy/provision-taxonomy-deploy.sh johan
+cargo run --release -p subject-projection --features compiler --bin compile-taxonomy -- \
+  SOURCE.sqlite3 OUTPUT.sqlite3 RELEASE PREVIOUS_RUNTIME.sqlite3
 ```
 
-Routine releases are then built, staged, atomically activated, health checked,
-and rolled back on failure with:
+For the first release (ID 1), omit `PREVIOUS_RUNTIME.sqlite3`. Subsequent releases
+require the previous snapshot. Compilation rejects retired concept IDs without
+redirects, including IDs already retired in previous releases. Concept IDs must
+never be reused for different meanings. The previous input must also use runtime
+format 2; authoring databases are not accepted as previous runtime snapshots.
+
+The compiler builds navigation, selectors, range intervals and ancestry, embeds
+reviewed aliases and heading rules, and removes authoring tables and indexes.
+These reviewed rules contribute to the runtime content revision, so changing
+them refreshes automatic assignments even when concept definitions are unchanged.
+Projection policy revisions remain independent of the runtime storage format.
+
+Publish the final output bytes, release ID, format 2, and minimum compatible
+application/schema versions through the existing signed manifest. Do not edit
+the output after hashing. Release builds can set `BOKHEIM_BUILD_RUNTIME_TAXONOMY=/path/to/OUTPUT.sqlite3`
+to package the exact published bytes on every platform. Development builds without
+that input compile the authoring snapshot through the same runtime contract;
+the browser copies the prepared artifact unchanged rather than recompiling it.
+The shared client selection record stores download provenance outside the image
+and retains the previous reference for recovery. Clients accept only runtime
+format 2 with matcher storage version 151. Legacy caches and selection records
+are not migrated; startup recovers to a valid current-format snapshot or the
+bundled runtime. The manifest continues to contain one taxonomy offer.
+
+Native and browser storage adapt the same coordinator, validation and selection transitions.
+Compatible taxonomy-only offers stage in the background; application packages retain
+their explicit approval and host installation flow.
+Kobo uses the shared native data-only host; its firmware launcher still installs
+application packages. Taxonomy selection takes effect at the next app start or
+browser reload, and every inspection worker uses that selected release.
+
+Clients accept only catalog format 13, which records its minimum taxonomy release inside the snapshot,
+without changing the manifest protocol. Catalogs requiring a newer selected
+taxonomy remain pending. When the taxonomy activates, the shared catalog loader
+installs the compatible pending source and browse projection in one SQLite
+transaction. Previous catalog and taxonomy images are retained for recovery;
+an invalid or incompatible pending image leaves the current catalog usable.
+Rebuild catalog assignments from server curation when external-code mappings
+change. Label and parent changes use existing concept identities directly.
+
+Publish the catalog against the exact compiled runtime, so its dependency uses
+that artifact's final release ID rather than the build bundle's release:
 
 ```sh
-servers/taxonomy/deploy/deploy-remote.sh
+catalog CATALOG_DIR publish OUTPUT_DIR CATALOG_RELEASE --taxonomy OUTPUT.sqlite3
 ```
 
-The deployment installs the authoritative snapshot read-only, runs the service
-on `127.0.0.1:8093`, and exposes it through Caddy at
-`https://taxonomy.bokheim.se`.
-
-## API
-
-- `GET /health`
-- `GET` or `HEAD /v1/taxonomy` — release identifier and snapshot counts; supports `If-None-Match`
-- `GET /v1/roots` — initial visible roots
-- `POST /v1/resolve` — batch resolution for all locally unsupported codes
-- `GET /v1/resolve?system=lcc&code=DC256` — single-code diagnostic lookup
-- `GET /v1/concepts/{concept_id}` — one concept and its ancestor closure
-- `GET /v1/concepts/{concept_id}/children` — immediate children and required ancestors
-- `GET /v1/snapshot` — complete immutable curated SQLite snapshot
-
-Slices are ordered with parents before descendants so a client can transactionally
-merge them into its local taxonomy. `ETag` identifies the exact taxonomy release;
-the snapshot endpoint supports `If-None-Match` and long-lived immutable caching.
-
-The production request is one bounded JSON batch for normal assignment operations:
-
-```json
-{"codes":[{"system":"lcc","code":"HF5601"},{"system":"ddc","code":"515"}]}
-```
-
-The response contains one result mapping per unique code and a single
-deduplicated ancestor-closed concept union. Codes already supported by the
-client must be filtered locally and are not sent.
-Operations containing more than 512 unique missing codes, or whose encoded JSON
-would exceed 64 KiB, are split into consecutive bounded requests. The client
-combines them only when every response has the same taxonomy release ID.
-
-The native client records classifications in `book_subject_code` before it
-attempts unified assignment. Local-file imports, catalog imports, and
-multi-book subject enrichment then collect the codes absent from the installed
-taxonomy and make one request for the operation. Returned concepts are merged
-transactionally into the device-local SQLite taxonomy, the in-process matcher
-is replaced, and every open library recalculates its assignments. A network
-failure never rolls back book metadata; the recorded codes remain available
-for a later hydration attempt.
-
-The browser client follows the same policy in its worker: exact local coverage
-is checked in WASM, misses are batched, and returned concepts plus positive or
-negative resolutions are persisted in browser SQLite. The overlay is restored
-into WASM on demand. Rich metadata and remotely synchronized metadata both
-trigger hydration, while taxonomy downtime never blocks metadata storage or
-core library synchronization. A new server release invalidates old resolution
-rows so previously negative codes can be checked again.
-
-Native and browser clients bundle only an ancestor-closed structural seed: all
-roots, their direct children, and second-level children. They retain the
-server's content-derived release ID and check `/v1/taxonomy` at startup/use,
-then at most once every six hours. The bodyless conditional request normally
-returns `304 Not Modified`. A changed ETag discards the rehydratable sparse
-overlay and negative-resolution ledger, restores the bundled seed, and lets
-normal code hydration refill only the concepts that device uses.
+Metadata services can select the same published image with
+`BOKHEIM_RUNTIME_TAXONOMY=/path/to/runtime.sqlite3` before startup. Restart the
+service after changing the selected file; open references remain immutable.
+macOS also uses the shared native data-only host for taxonomy updates.

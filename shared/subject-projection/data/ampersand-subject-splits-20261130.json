@@ -1,0 +1,486 @@
+{
+  "description": "Five approved ampersand-title splits at the original hierarchy level, with short replacement titles. Existing replacement subjects and subtrees retain their IDs. Every classification row keeps exactly one owner: Genealogy receives CS rows, while combined Genealogy/Heraldry and Museums/Collecting rows move once to Reference. Retired combined IDs resolve to their unchanged broader parent.",
+  "database_sha256": "e89f2baad9a03ab6847ed6b59f7207486abf2aa504d62d77386c89b5684e03a5",
+  "aliases_sha256": "d192968158a1e05642f7c391644f32b74548eea6f8a3517adbf24982ff12d2ba",
+  "alias_description": " Five additional ampersand-title splits, single-owner mapping transfers and broader-parent redirects are recorded in ampersand-subject-splits-20261130.json.",
+  "splits": [
+    {
+      "old_id": 4708,
+      "old_label": "Genealogy & Heraldry",
+      "parents": [
+        [
+          4671,
+          0
+        ]
+      ],
+      "fallback_id": 4671,
+      "owned_mappings_before": {
+        "lcc_selector": [
+          [
+            4708,
+            "CS"
+          ]
+        ],
+        "lcc_range": [
+          [
+            4708,
+            "CS",
+            1.0,
+            "[]",
+            "CS",
+            3090.0,
+            "[]"
+          ]
+        ],
+        "bisac_selector": [
+          [
+            4708,
+            "REF013000"
+          ]
+        ],
+        "ddc_selector": [
+          [
+            "929",
+            4708
+          ]
+        ]
+      },
+      "replacements": [
+        {
+          "id": 60278,
+          "label": "Genealogy",
+          "children": [
+            4709,
+            4710,
+            4711,
+            4712
+          ],
+          "children_before": {
+            "4709": [
+              [
+                4708,
+                1
+              ]
+            ],
+            "4710": [
+              [
+                4708,
+                1
+              ]
+            ],
+            "4711": [
+              [
+                4708,
+                1
+              ]
+            ],
+            "4712": [
+              [
+                4708,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "id": 4721,
+          "label": "Heraldry",
+          "children": [
+            4721
+          ],
+          "children_before": {
+            "4721": [
+              [
+                4708,
+                0
+              ]
+            ]
+          },
+          "reuse_id": 4721,
+          "before_label": "Heraldry"
+        }
+      ],
+      "mapping_transfers": [
+        {
+          "table": "lcc_selector",
+          "destination_id": 60278,
+          "rows": [
+            [
+              4708,
+              "CS"
+            ]
+          ]
+        },
+        {
+          "table": "lcc_range",
+          "destination_id": 60278,
+          "rows": [
+            [
+              4708,
+              "CS",
+              1.0,
+              "[]",
+              "CS",
+              3090.0,
+              "[]"
+            ]
+          ]
+        },
+        {
+          "table": "bisac_selector",
+          "destination_id": 4671,
+          "rows": [
+            [
+              4708,
+              "REF013000"
+            ]
+          ]
+        },
+        {
+          "table": "ddc_selector",
+          "destination_id": 4671,
+          "rows": [
+            [
+              "929",
+              4708
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "old_id": 4752,
+      "old_label": "Museums & Collecting",
+      "parents": [
+        [
+          4671,
+          0
+        ]
+      ],
+      "fallback_id": 4671,
+      "owned_mappings_before": {
+        "lcc_selector": [
+          [
+            4752,
+            "AM"
+          ]
+        ],
+        "lcc_range": [
+          [
+            4752,
+            "AM",
+            1.0,
+            "[]",
+            "AM",
+            501.0,
+            "[]"
+          ]
+        ],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "id": 60279,
+          "label": "Museums",
+          "children": [
+            4753,
+            4755
+          ],
+          "children_before": {
+            "4753": [
+              [
+                4752,
+                0
+              ]
+            ],
+            "4755": [
+              [
+                4752,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "id": 4754,
+          "label": "Collecting",
+          "children": [
+            4754
+          ],
+          "children_before": {
+            "4754": [
+              [
+                4752,
+                0
+              ]
+            ]
+          },
+          "reuse_id": 4754,
+          "before_label": "Private Collecting"
+        }
+      ],
+      "mapping_transfers": [
+        {
+          "table": "lcc_selector",
+          "destination_id": 4671,
+          "rows": [
+            [
+              4752,
+              "AM"
+            ]
+          ]
+        },
+        {
+          "table": "lcc_range",
+          "destination_id": 4671,
+          "rows": [
+            [
+              4752,
+              "AM",
+              1.0,
+              "[]",
+              "AM",
+              501.0,
+              "[]"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "old_id": 54978,
+      "old_label": "Care & Professions",
+      "parents": [
+        [
+          2535,
+          0
+        ]
+      ],
+      "fallback_id": 2535,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "id": 60280,
+          "label": "Care",
+          "children": [
+            2558,
+            2691,
+            2831,
+            2885,
+            2886,
+            2905
+          ],
+          "children_before": {
+            "2558": [
+              [
+                54978,
+                1
+              ]
+            ],
+            "2691": [
+              [
+                54978,
+                1
+              ]
+            ],
+            "2831": [
+              [
+                54978,
+                1
+              ]
+            ],
+            "2885": [
+              [
+                54978,
+                1
+              ]
+            ],
+            "2886": [
+              [
+                54978,
+                1
+              ]
+            ],
+            "2905": [
+              [
+                54978,
+                1
+              ]
+            ]
+          }
+        },
+        {
+          "id": 60281,
+          "label": "Professions",
+          "children": [
+            2539,
+            2832
+          ],
+          "children_before": {
+            "2539": [
+              [
+                54978,
+                1
+              ]
+            ],
+            "2832": [
+              [
+                54978,
+                1
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 5694,
+      "old_label": "Security & Conflict",
+      "parents": [
+        [
+          5326,
+          0
+        ]
+      ],
+      "fallback_id": 5326,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "id": 5376,
+          "label": "Security",
+          "children": [
+            5342,
+            5358,
+            5376,
+            5377
+          ],
+          "children_before": {
+            "5342": [
+              [
+                5694,
+                0
+              ]
+            ],
+            "5358": [
+              [
+                5694,
+                0
+              ]
+            ],
+            "5376": [
+              [
+                5694,
+                0
+              ]
+            ],
+            "5377": [
+              [
+                5694,
+                0
+              ]
+            ]
+          },
+          "reuse_id": 5376,
+          "before_label": "Security"
+        },
+        {
+          "id": 60282,
+          "label": "Conflict",
+          "children": [
+            5337,
+            5361,
+            54936
+          ],
+          "children_before": {
+            "5337": [
+              [
+                5694,
+                0
+              ]
+            ],
+            "5361": [
+              [
+                5694,
+                0
+              ]
+            ],
+            "54936": [
+              [
+                5694,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "old_id": 5839,
+      "old_label": "Relationships & Identity",
+      "parents": [
+        [
+          11442,
+          1
+        ]
+      ],
+      "fallback_id": 11442,
+      "owned_mappings_before": {
+        "lcc_selector": [],
+        "lcc_range": [],
+        "bisac_selector": [],
+        "ddc_selector": []
+      },
+      "replacements": [
+        {
+          "id": 60283,
+          "label": "Relationships",
+          "children": [
+            3167,
+            3204
+          ],
+          "children_before": {
+            "3167": [
+              [
+                5839,
+                0
+              ]
+            ],
+            "3204": [
+              [
+                5839,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "id": 60284,
+          "label": "Identity",
+          "children": [
+            3180
+          ],
+          "children_before": {
+            "3180": [
+              [
+                5839,
+                0
+              ]
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "baseline_sequence": 60277
+}

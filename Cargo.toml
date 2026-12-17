@@ -1,86 +1,182 @@
 [workspace]
 resolver = "3"
 members = [
-    "client/backend",
-    "client/library-replica",
-    "client/sync-client",
-    "client/library-registry",
-    "client/remote-reader",
-    "client/book-metadata",
-    "client/thumbnail",
-    "client/audiobook-library",
-    "client/app-contract",
+    "client/annotation-editor",
+    "client/audio-playback",
+    "client/reader-types",
+    "apps/ui-text",
+    "shared/description-storage",
+    "apps/ui/html-components",
+    "apps/ui/paginator",
+    "apps/ui/graph-layout",
+    "client/dictionaries/core",
+    "client/app",
+    "client/embedded-browser",
+    "apps/reader/crates/lookups",
+    "apps/reader/crates/html",
+    "shared/http-response",
+    "client/library-backend",
+    "client/library-mutations",
+    "client/library-management",
+    "client/library-backend/crates/library-database",
+    "client/library-backend/crates/library-annotation-export",
+    "client/library-backend/crates/library-replica",
+    "client/library-management/crates/registry",
+    "client/library-backend/crates/thumbnail",
+    "client/preferences",
     "client/library-model",
-    "client/test-support",
+    "client/annotation-format",
+    "client/cpu-contract",
+    "client/reader-interop",
+    "shared/operation-failure",
     "shared/content-address",
-    "shared/catalog-contract",
-    "shared/catalog-model",
-    "shared/litteraturbanken",
-    "shared/opds",
+    "client/pdf-view-common",
+    "client/pdf-range-reader",
+    "apps/reader/crates/fixed-page",
+    "client/pdf-reader-core",
+    "apps/reader/crates/speech",
+    "shared/book-model",
+    "shared/book-storage",
+    "client/book-inspection-contract",
+    "client/book-normalization",
+    "shared/thumbnail-contract",
+    "shared/audiobook-archive",
+    "client/library-backend/crates/audiobook-folder",
+    "client/book-content",
+    "client/library-backend/crates/book-inspection",
+    "shared/subject-projection",
+    "shared/subject-taxonomy",
     "shared/account-contract",
-    "shared/catalog-core",
-    "client/catalog-client",
-    "client/metadata-client",
-    "client/taxonomy-client",
-    "shared/protocol-test-support",
+    "client/library-backend/crates/cpu-host",
     "shared/wire",
+    "client/platforms/web/crates/wasm-callback",
     "shared/protobuf-wire",
     "shared/metadata-contract",
-    "shared/taxonomy-contract",
-    "apps/mobile/src-tauri",
+    "shared/update-protocol",
+    "shared/update-files",
+    "client/updates/kobo-package",
+    "client/platforms/kobo/crates/profile",
+    "client/updates/core",
+    "client/updates/native-host",
+    "client/updates/kobo",
     "shared/sync-common",
-    "apps/renderers/html",
-    "apps/renderers/html/crates/html-publication",
-    "apps/renderers/html/crates/html-view-gpui",
-    "apps/renderers/html/floem-smoke",
-    "apps/renderers/shared/reader-style",
-    "apps/renderers/pdf/view-common",
-    "apps/renderers/pdf/core",
     "apps/desktop-gpui",
-    "apps/ui/gpui/audiobook-player",
+    "apps/browser/crates/embedded-browser-ui",
+    "apps/web-gpui",
+    "apps/web-backend-worker",
     "apps/kobo-device",
-    "apps/ui/gpui/browser",
-    "apps/ui/gpui/reader",
-    "apps/ui/gpui/pdf-view",
-    "apps/ui/gpui/components",
-    "apps/ui/gpui/runtime",
-    "servers/opds-cache",
+    "servers/catalog",
     "servers/metadata",
-    "servers/taxonomy"
+    "servers/updates",
+    "servers/taxonomy/curation"
 ]
-exclude = ["servers/sync"]
+exclude = ["servers/sync", "vendor/segment-parser"]
+
+[workspace.package]
+license = "GPL-3.0-or-later"
 
 [workspace.lints]
 
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+incremental = false
+# Background workers rely on catch_unwind to recover from panics.
+panic = "unwind"
+
+# Optimize application UI/control code for size. The rendering engine, font
+# shaping, image decoding and native inference libraries retain opt-level 3.
+[profile.release.package.browser-ui]
+opt-level = "s"
+
+[profile.release.package.ui-paginator]
+opt-level = "s"
+
+# Optimized local desktop builds, without the publishing profile's full LTO.
+[profile.release-dev]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+[profile.web-release]
+inherits = "release"
+lto = true
+opt-level = "s"
+panic = "unwind"
+strip = true
+
 [workspace.dependencies]
-html = { package = "html-engine", git = "https://github.com/JohanAnderssonOstling/HtmlEngine" }
-html-view-core = { git = "https://github.com/JohanAnderssonOstling/HtmlViewCore" }
+http-response = { path = "shared/http-response" }
+blake3 = "1"
+# Text rendering, SVG text and MathML share one Fontations shaping stack.
+skrifa = { version = "=0.46.2", default-features = false }
+harfrust = { version = "=0.13.3", default-features = false }
+# The renderer and reader share the current sibling engine/view workspaces.
+html = { package = "skrift", path = "../HtmlEngine/crates/html" }
+skrift-column-paginator = { path = "../HtmlViewCore/crates/skrift-column-paginator" }
+epub-cfi = { path = "../HtmlViewCore/crates/epub-cfi" }
+html-gpui = { path = "../HtmlEngine/adapters/html-gpui" }
 kurbo = "0.11.3"
 peniko = "0.2.0"
-lightningcss = { version = "1.0.0-alpha.72", features = ["substitute_variables"] }
+lightningcss = { version = "1.0.0-alpha.72", default-features = false, features = ["substitute_variables"] }
 parcel_selectors = "0.28.2"
-scraper = "0.27"
+scraper = { version = "0.27", default-features = false, features = ["errors"] }
 unicode-normalization = "0.1"
-gpui = { path = "../GPUI-Fork/crates/gpui" }
-gpui_platform = { path = "../GPUI-Fork/crates/gpui_platform", features = ["wayland", "x11"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "88f102d13654fe25aa2fede076274b6b751a3704" }
+gpui = { path = "../GPUI-Fork/crates/gpui", version = "=0.2.2", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
+gpui_platform = { path = "../GPUI-Fork/crates/gpui_platform", default-features = false, features = ["wayland", "x11"] }
+gpui_android = { path = "../GPUI-Fork/crates/gpui_android" }
+gpui_kobo = { path = "../GPUI-Fork/crates/gpui_kobo" }
+gpui_wgpu = { path = "../GPUI-Fork/crates/gpui_wgpu" }
+gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "88f102d13654fe25aa2fede076274b6b751a3704", default-features = false }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "88f102d13654fe25aa2fede076274b6b751a3704" }
 pdfium-render = { version = "0.9.3", default-features = false }
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 mobi = "0.8.0"
 encoding_rs = "0.8"
+# Keep HTTP/2, response charset decoding, and system proxy support when opting
+# out of default TLS features. Native clients share the Ring Rustls provider.
+# Form/query encoding is shared with account and cloud requests.
+reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "system-proxy", "form", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+image = { version = "0.25", default-features = false }
 
 [patch.crates-io]
-gpui = { path = "../GPUI-Fork/crates/gpui" }
+harfrust = { path = "vendor/harfrust" }
+cosmic-text = { path = "vendor/cosmic-text" }
+swash = { path = "vendor/swash" }
+usvg = { path = "vendor/usvg" }
+sqlite-wasm-vfs = { path = "vendor/sqlite-wasm-vfs" }
+# Callback boundaries retain abort behavior while Rust operations can unwind.
+wgpu = { path = "vendor/wgpu" }
+indexed_db_futures = { path = "vendor/indexed_db_futures" }
+wasm-streams = { path = "vendor/wasm-streams" }
+wasm-streams-05 = { package = "wasm-streams", path = "vendor/wasm-streams-0.5" }
+mobi = { path = "vendor/mobi" }
+async_zip = { path = "vendor/async_zip" }
+zip = { path = "vendor/zip" }
+gpui = { path = "../GPUI-Fork/crates/gpui", version = "=0.2.2" }
+pdfium-render = { path = "vendor/pdfium-render" }
+sherpa-onnx-sys = { path = "vendor/sherpa-onnx-sys" }
 
 [patch."https://github.com/zed-industries/zed"]
-gpui = { path = "../GPUI-Fork/crates/gpui" }
+gpui = { path = "../GPUI-Fork/crates/gpui", version = "=0.2.2" }
 gpui_macros = { path = "../GPUI-Fork/crates/gpui_macros" }
 gpui_platform = { path = "../GPUI-Fork/crates/gpui_platform" }
 
-# Temporary: note rendering needs unpushed HtmlViewCore work.
-[patch."https://github.com/JohanAnderssonOstling/HtmlEngine"]
-html-engine = { path = "../HtmlEngine/crates/html" }
+[patch."https://github.com/zed-industries/wasm_thread"]
+wasm_thread = { path = "vendor/wasm_thread" }
 
-[patch."https://github.com/JohanAnderssonOstling/HtmlViewCore"]
-html-view-core = { path = "../HtmlViewCore/crates/html-view-core" }
+# Keep vendored components on the same GPUI source as the application.
+[patch."https://github.com/JohanAnderssonOstling/GPUI-Fork"]
+gpui = { path = "../GPUI-Fork/crates/gpui", version = "=0.2.2" }
+gpui_macros = { path = "../GPUI-Fork/crates/gpui_macros" }
+gpui_platform = { path = "../GPUI-Fork/crates/gpui_platform" }
+
+# See vendor/gpui-component/LOCAL-PATCHES.md.
+[patch."https://github.com/longbridge/gpui-component"]
+gpui-component = { path = "vendor/gpui-component/crates/ui" }
+gpui-component-assets = { path = "vendor/gpui-component/crates/assets" }

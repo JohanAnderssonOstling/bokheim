@@ -24,19 +24,35 @@ cleanup() {
 trap cleanup EXIT
 
 stage_only=false
-if [[ ${1:-} == --stage-only && $# -eq 1 ]]; then
-    stage_only=true
-elif [[ $# -ne 0 ]]; then
-    echo "usage: $0 [--stage-only]" >&2
-    exit 2
+dist=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --stage-only) stage_only=true; shift ;;
+        --dist) dist=${2:?--dist requires a verified build directory}; shift 2 ;;
+        *) echo "usage: $0 [--stage-only] [--dist VERIFIED_DIRECTORY]" >&2; exit 2 ;;
+    esac
+done
+if [[ -n "$dist" ]]; then
+    # Deploy the exact bundle checked locally, without rebuilding it.
+    dist=$(cd "$dist" && pwd)
+    python3 - "$repository_root" "$dist" <<'PY_VERIFY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/ci'))
+import release_artifacts as artifacts
+directory = Path(sys.argv[2])
+receipt = json.loads((directory / artifacts.receipt_name('web')).read_text())
+artifacts.validate(receipt, 'web', receipt['source_commit'], receipt['source_repository'], directory)
+artifacts.command('python3', 'scripts/ci/check-server-protocol.py', receipt['source_commit'])
+PY_VERIFY
+else
+    "${repository_root}/apps/web-gpui/scripts/build.sh"
+    dist="${repository_root}/apps/web-gpui/dist"
 fi
-
-npm --prefix "${repository_root}/apps/mobile" run build
-tar -czf "${stage}/web-dist.tar.gz" -C "${repository_root}/apps/mobile/dist" .
-tar -czf "${stage}/admin-dist.tar.gz" -C "${repository_root}/apps/admin-web" .
+tar -czf "${stage}/web-dist.tar.gz" -C "$dist" .
 install -m 0755 "${script_directory}/install-web-staged.sh" "${stage}/install-web-staged.sh"
 
-remote_stage=$(ssh "${ssh_options[@]}" "${remote}" "mktemp -d '/tmp/bokheim-web-deploy.XXXXXX'")
+remote_stage=$(ssh "${ssh_options[@]}" "${remote}" "mktemp -d '/usr/local/share/bokheim-web/.upload.XXXXXX'")
 scp "${ssh_options[@]}" "${stage}"/* "${remote}:${remote_stage}/"
 keep_remote_stage=true
 if [[ ${stage_only} == true ]]; then

@@ -1,0 +1,36 @@
+{
+  "database_sha256": "94ac95a237642df5c484f9d28397ed1c21a1e7a820b492d18a0ba4ae16cecf9c",
+  "aliases_sha256": "1edf88cf2d7711708bea53d5e552c1da0b46e53175622100e188bc7efb7aff2c",
+  "migration_sha256": "9c48bbda8b57d8d3c90266a425a5a4784e91b55827c58d104307043f513fc4f8",
+  "changes": [
+    {
+      "merge": {
+        "retired_id": 54992,
+        "retained_id": 2170
+      },
+      "reason": "Uncoded Administration grouping duplicates the coded subject scope; combine their children under the retained subject."
+    },
+    {
+      "rename": {
+        "id": 4408,
+        "from": "Communication",
+        "to": "Mass Communication"
+      },
+      "transfer_lcc_ranges": {
+        "from_id": 4408,
+        "to_id": 55000,
+        "ranges": [
+          "P87–P96",
+          "P87.25–P87.4",
+          "P93–P96"
+        ]
+      },
+      "move": {
+        "id": 53391,
+        "from_parent": 4408,
+        "to_parent": 3830
+      },
+      "reason": "Broad Communication ranges include oral communication; retain them on Communication and move the existing oral communication subtree under Speech."
+    }
+  ]
+}

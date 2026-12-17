@@ -1,0 +1,18 @@
+[package]
+name = "client-platform-runtime"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+host = ["dep:dirs", "dep:client-platform-kobo", "dep:client-platform-web", "client-platform-web/host"]
+kobo = ["host", "client-platform-kobo/device"]
+
+[dependencies]
+client-platform-runtime-core = { path = "crates/core" }
+dirs = { version = "6", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+client-platform-kobo = { path = "../kobo", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+client-platform-web = { path = "../web", optional = true }

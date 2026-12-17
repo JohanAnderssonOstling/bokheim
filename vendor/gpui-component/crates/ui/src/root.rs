@@ -1,0 +1,728 @@
+use crate::{
+    ActiveTheme, Placement, StyledExt,
+    dialog::{ANIMATION_DURATION, Dialog},
+    focus_trap::FocusTrapManager,
+    input::{Copy, InputState},
+    native_menu::FallbackMenuOverlay,
+    menu::PopupMenu,
+    popover::PopoverState,
+    notification::{Notification, NotificationList},
+    sheet::Sheet,
+    text::{SelectionScope, TextSelectionController, TextViewState, WindowTextSelection},
+    tooltip::TooltipOverlay,
+    window_border,
+};
+use gpui::{
+    Anchor, AnyView, App, AppContext, Bounds, ClipboardItem, Context, DefiniteLength, ElementId,
+    Entity, EntityId, FocusHandle, Hitbox, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement as _, Pixels, Render, StyleRefinement, Styled, WeakEntity, WeakFocusHandle,
+    Window, actions, div, prelude::FluentBuilder as _,
+};
+use std::{any::TypeId, collections::HashMap, rc::Rc};
+
+actions!(root, [Tab, TabPrev]);
+
+const CONTEXT: &str = "Root";
+// Leave room for nested menus between a dialog and the next modal backdrop.
+const DIALOG_LAYER_STRIDE: usize = 16;
+pub(crate) fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", Tab, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", TabPrev, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", Copy, Some(CONTEXT)),
+    ]);
+}
+
+/// Root is a view for the App window for as the top level view (Must be the first view in the window).
+///
+/// It is used to manage the Sheet, Dialog, and Notification.
+pub struct Root {
+    active_menus: Vec<(WeakEntity<PopupMenu>, usize, bool)>,
+    active_popovers: Vec<(WeakEntity<PopoverState>, usize, bool)>,
+    style: StyleRefinement,
+    view: AnyView,
+    pub(crate) active_sheet: Option<ActiveSheet>,
+    /// Sheets covered by a newer one; closing the top sheet restores the last.
+    sheet_stack: Vec<ActiveSheet>,
+    pub(crate) active_dialogs: Vec<ActiveDialog>,
+    pub(super) focused_input: Option<Entity<InputState>>,
+    pub notification: Entity<NotificationList>,
+    pub(crate) tooltip_overlay: Entity<TooltipOverlay>,
+    pub(crate) native_menu_overlay: Entity<FallbackMenuOverlay>,
+    pub(crate) sheet_size: Option<DefiniteLength>,
+    window_shadow_size: Pixels,
+    /// Render the Linux CSD `window_border` wrapper.
+    bordered: bool,
+    /// The focus handle that will be restored after a dialog is closed with animation.
+    /// Used to handle rapid dialog opening/closing to maintain correct focus chain.
+    pending_focus_restore: Option<WeakFocusHandle>,
+    /// Window-level text selection state. See `text::window_selection`.
+    pub(crate) text_selection: WindowTextSelection,
+    /// Selectable TextViews registered this frame, keyed by entity id.
+    pub(crate) selectable_text_views:
+        HashMap<EntityId, (WeakEntity<TextViewState>, Hitbox, SelectionScope)>,
+    /// Inline text bounds for selectable TextViews, keyed by parent TextView id.
+    pub(crate) selectable_text_inlines: HashMap<EntityId, Vec<Bounds<Pixels>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveSheet {
+    focus_handle: FocusHandle,
+    /// The previous focused handle before opening the Sheet.
+    previous_focused_handle: Option<WeakFocusHandle>,
+    placement: Placement,
+    builder: Rc<dyn Fn(Sheet, &mut Window, &mut App) -> Sheet + 'static>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveDialog {
+    focus_handle: FocusHandle,
+    /// The previous focused handle before opening the Dialog.
+    previous_focused_handle: Option<WeakFocusHandle>,
+    builder: Rc<dyn Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static>,
+}
+
+impl ActiveDialog {
+    pub(crate) fn new(
+        focus_handle: FocusHandle,
+        previous_focused_handle: Option<WeakFocusHandle>,
+        builder: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
+    ) -> Self {
+        Self {
+            focus_handle,
+            previous_focused_handle,
+            builder: Rc::new(builder),
+        }
+    }
+}
+
+impl Root {
+    /// Create a new Root view.
+    pub fn new(view: impl Into<AnyView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(all(target_os = "macos", not(test)))]
+        crate::macos_accessibility::install_window_hit_test_forwarder(window);
+
+        Self {
+            style: StyleRefinement::default(),
+            active_menus: Vec::new(),
+            active_popovers: Vec::new(),
+            view: view.into(),
+            active_sheet: None,
+            sheet_stack: Vec::new(),
+            active_dialogs: Vec::new(),
+            focused_input: None,
+            notification: cx.new(|cx| NotificationList::new(window, cx)),
+            tooltip_overlay: cx.new(|_| TooltipOverlay::new()),
+            native_menu_overlay: cx.new(|_| FallbackMenuOverlay::new()),
+            sheet_size: None,
+            window_shadow_size: window_border::SHADOW_SIZE,
+            bordered: true,
+            pending_focus_restore: None,
+            text_selection: WindowTextSelection::default(),
+            selectable_text_views: HashMap::new(),
+            selectable_text_inlines: HashMap::new(),
+        }
+    }
+
+    /// Enable or disable the Linux client-side window border wrapper.
+    ///
+    /// Defaults to `true`. Use `bordered(false)` for layer-shell fullscreen windows
+    /// or other surfaces that should not render GPUI Component's window border.
+    pub fn bordered(mut self, bordered: bool) -> Self {
+        self.bordered = bordered;
+        self
+    }
+
+    /// Set the window border shadow size for Linux client-side decorations.
+    ///
+    /// Default: [`window_border::SHADOW_SIZE`]
+    pub fn window_shadow_size(mut self, size: impl Into<Pixels>) -> Self {
+        self.window_shadow_size = size.into();
+        self
+    }
+
+    pub fn update<F, R>(window: &mut Window, cx: &mut App, f: F) -> R
+    where
+        F: FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R,
+    {
+        let root = window
+            .root::<Root>()
+            .flatten()
+            .expect("BUG: window first layer should be a gpui_component::Root.");
+
+        root.update(cx, |root, cx| f(root, window, cx))
+    }
+
+    pub fn read<'a>(window: &'a Window, cx: &'a App) -> &'a Self {
+        &window
+            .root::<Root>()
+            .expect("The window root view should be of type `ui::Root`.")
+            .unwrap()
+            .read(cx)
+    }
+
+    /// Visible modal state owns native Back even when focus is absent or
+    /// belongs to a page underneath it. Cancellation keeps its normal veto
+    /// and close callbacks, and runs after any current entity lease is released.
+    pub fn dismiss_active_overlay(window: &mut Window, cx: &mut App) -> bool {
+        let Some(root) = window.root::<Self>().flatten() else { return false };
+        let (depth, sheet_open) = {
+            let root = root.read(cx);
+            (root.active_dialogs.len(), root.active_sheet.is_some())
+        };
+        let menu = root.read(cx).active_menus.iter().rev().filter(|(_, layer, sheet)| *layer == depth && *sheet == sheet_open)
+            .filter_map(|(menu, _, _)| menu.upgrade()).find(|menu| menu.read(cx).is_open());
+        if let Some(mut menu) = menu {
+            while let Some(child) = menu.read(cx).active_submenu() { menu = child; }
+            window.defer(cx, move |window, cx| {
+                menu.update(cx, |menu, cx| { if menu.is_open() { menu.cancel(window, cx); } });
+            });
+            return true;
+        }
+        let popover = root.read(cx).active_popovers.iter().rev().filter(|(_, layer, sheet)| *layer == depth && *sheet == sheet_open)
+            .filter_map(|(popover, _, _)| popover.upgrade()).find(|popover| popover.read(cx).is_open());
+        if let Some(popover) = popover {
+            window.defer(cx, move |window, cx| popover.update(cx, |popover, cx| popover.cancel(window, cx)));
+            return true;
+        }
+        let dialog = root.read(cx).active_dialogs.last().cloned();
+        if let Some(active) = dialog {
+            window.defer(cx, move |window, cx| {
+                let same_root = window.root::<Self>().flatten().is_some_and(|current| current == root);
+                if same_root && root.read(cx).active_dialogs.last().is_some_and(|current| current.focus_handle == active.focus_handle) {
+                    let dialog = (active.builder)(Dialog::new(cx), window, cx);
+                    dialog.cancel_from_back(window, cx);
+                }
+            });
+            return true;
+        }
+        let sheet = root.read(cx).active_sheet.clone();
+        if let Some(active) = sheet {
+            window.defer(cx, move |window, cx| {
+                let same_root = window.root::<Self>().flatten().is_some_and(|current| current == root);
+                let still_active = same_root && {
+                    let root = root.read(cx);
+                    root.active_dialogs.is_empty() && root.active_sheet.as_ref().is_some_and(|current| current.focus_handle == active.focus_handle)
+                };
+                if still_active {
+                    let sheet = (active.builder)(Sheet::new(window, cx), window, cx);
+                    sheet.cancel_from_back(window, cx);
+                }
+            });
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn register_menu(menu: WeakEntity<PopupMenu>, window: &Window, cx: &mut App) {
+        if let Some(root) = window.root::<Self>().flatten() {
+            root.update(cx, |root, _| {
+                root.active_menus.retain(|(entry, _, _)| entry.upgrade().is_some());
+                if !root.active_menus.iter().any(|(entry, _, _)| entry == &menu) {
+                    root.active_menus.push((menu, root.active_dialogs.len(), root.active_sheet.is_some()));
+                }
+            });
+        }
+    }
+
+    pub(crate) fn register_popover(popover: WeakEntity<PopoverState>, window: &Window, cx: &mut App) {
+        if let Some(root) = window.root::<Self>().flatten() {
+            root.update(cx, |root, _| {
+                root.active_popovers.retain(|(entry, _, _)| entry.upgrade().is_some());
+                if !root.active_popovers.iter().any(|(entry, _, _)| entry == &popover) {
+                    root.active_popovers.push((popover, root.active_dialogs.len(), root.active_sheet.is_some()));
+                }
+            });
+        }
+    }
+
+    // Render Notification layer.
+    pub fn render_notification_layer(
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<impl IntoElement + use<>> {
+        let root = window.root::<Root>()??;
+
+        let active_sheet_placement = root.read(cx).active_sheet.clone().map(|d| d.placement);
+
+        let sheet_size = root.read(cx).sheet_size;
+        let (mt, mr, mb, ml) = match active_sheet_placement {
+            Some(Placement::Top) => (sheet_size, None, None, None),
+            Some(Placement::Right) => (None, sheet_size, None, None),
+            Some(Placement::Bottom) => (None, None, sheet_size, None),
+            Some(Placement::Left) => (None, None, None, sheet_size),
+            _ => (None, None, None, None),
+        };
+
+        let placement = cx.theme().notification.placement;
+
+        Some(
+            div()
+                .absolute()
+                .when(matches!(placement, Anchor::TopRight), |this| {
+                    this.top_0().right_0()
+                })
+                .when(matches!(placement, Anchor::TopLeft), |this| {
+                    this.top_0().left_0()
+                })
+                .when(matches!(placement, Anchor::TopCenter), |this| {
+                    this.top_0().mx_auto()
+                })
+                .when(matches!(placement, Anchor::BottomRight), |this| {
+                    this.bottom_0().right_0()
+                })
+                .when(matches!(placement, Anchor::BottomLeft), |this| {
+                    this.bottom_0().left_0()
+                })
+                .when(matches!(placement, Anchor::BottomCenter), |this| {
+                    this.bottom_0().mx_auto()
+                })
+                .when_some(mt, |this, offset| this.mt(offset))
+                .when_some(mr, |this, offset| this.mr(offset))
+                .when_some(mb, |this, offset| this.mb(offset))
+                .when_some(ml, |this, offset| this.ml(offset))
+                .child(root.read(cx).notification.clone()),
+        )
+    }
+
+    /// Render the Sheet layer.
+    pub fn render_sheet_layer(
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<impl IntoElement + use<>> {
+        let root = window.root::<Root>()??;
+
+        if let Some(active_sheet) = root.read(cx).active_sheet.clone() {
+            let mut sheet = Sheet::new(window, cx);
+            sheet = (active_sheet.builder)(sheet, window, cx);
+            sheet.focus_handle = active_sheet.focus_handle.clone();
+            sheet.placement = active_sheet.placement;
+
+            return Some(div().relative().child(sheet));
+        }
+
+        None
+    }
+
+    /// Capture the active modal's menu layer when a menu or popover opens.
+    pub(crate) fn menu_layer_priority(window: &Window, cx: &App) -> usize {
+        let depth = window.root::<Root>().flatten().map_or(0, |root| root.read(cx).active_dialogs.len());
+        depth * DIALOG_LAYER_STRIDE + 1
+    }
+
+    /// Render the Dialog layer.
+    pub fn render_dialog_layer(
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<impl IntoElement + use<>> {
+        let root = window.root::<Root>()??;
+
+        let active_dialogs = root.read(cx).active_dialogs.clone();
+
+        if active_dialogs.is_empty() {
+            return None;
+        }
+
+        let mut show_overlay_ix = None;
+
+        let mut dialogs = active_dialogs
+            .iter()
+            .enumerate()
+            .map(|(i, active_dialog)| {
+                let mut dialog = Dialog::new(cx);
+
+                dialog = (active_dialog.builder)(dialog, window, cx);
+
+                // Give the dialog the focus handle, because `dialog` is a temporary value, is not possible to
+                // keep the focus handle in the dialog.
+                //
+                // So we keep the focus handle in the `active_dialog`, this is owned by the `Root`.
+                dialog.focus_handle = active_dialog.focus_handle.clone();
+
+                dialog.layer_ix = i;
+                // Find the dialog which one needs to show overlay.
+                if dialog.has_overlay() {
+                    show_overlay_ix = Some(i);
+                }
+
+                dialog
+            })
+            .collect::<Vec<_>>();
+
+        if let Some(ix) = show_overlay_ix {
+            if let Some(dialog) = dialogs.get_mut(ix) {
+                dialog.props.overlay_visible = true;
+            }
+        }
+
+        // Menus opened in each dialog paint above its backdrop, while a newer
+        // dialog still covers the older dialog and all of its menus.
+        Some(div().children(dialogs.into_iter().enumerate().map(|(index, dialog)| {
+            gpui::deferred(dialog).with_priority((index + 1) * DIALOG_LAYER_STRIDE)
+        })))
+    }
+
+    pub fn open_dialog<F>(&mut self, build: F, window: &mut Window, cx: &mut Context<'_, Root>)
+    where
+        F: Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
+    {
+        let mut previous_focused_handle = window.focused(cx).map(|h| h.downgrade());
+
+        // Use pending focus restore if available to maintain correct focus chain
+        // when a new dialog is opened immediately after closing another dialog.
+        if let Some(pending_handle) = self.pending_focus_restore.take() {
+            previous_focused_handle = Some(pending_handle);
+        }
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        self.active_dialogs.push(ActiveDialog::new(
+            focus_handle,
+            previous_focused_handle,
+            build,
+        ));
+        // Opening a modal confines selection to it; drop any background
+        // selection so it cannot linger (or be copied) under the modal.
+        self.clear_text_selection(cx);
+        cx.notify();
+    }
+
+    fn close_dialog_internal(&mut self) -> Option<FocusHandle> {
+        self.focused_input = None;
+        self.active_dialogs
+            .pop()
+            .and_then(|d| d.previous_focused_handle)
+            .and_then(|h| h.upgrade())
+    }
+
+    pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Root>) {
+        if let Some(handle) = self.close_dialog_internal() {
+            window.focus(&handle, cx);
+        }
+        self.clear_text_selection(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn defer_close_dialog(&mut self, window: &mut Window, cx: &mut Context<'_, Root>) {
+        if let Some(handle) = self.close_dialog_internal() {
+            let dialogs_count = self.active_dialogs.len();
+
+            // Save for new dialogs opened during animation to maintain focus chain
+            self.pending_focus_restore = Some(handle.downgrade());
+
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(*ANIMATION_DURATION).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let current_dialogs_count = this.active_dialogs.len();
+                    // Only restore focus if no new dialogs were opened during animation
+                    if current_dialogs_count == dialogs_count {
+                        window.focus(&handle, cx);
+                    }
+                    this.pending_focus_restore = None;
+                });
+            })
+            .detach();
+        }
+        self.clear_text_selection(cx);
+        cx.notify();
+    }
+
+    pub fn close_all_dialogs(&mut self, window: &mut Window, cx: &mut Context<'_, Root>) {
+        self.focused_input = None;
+        let previous_focused_handle = self
+            .active_dialogs
+            .first()
+            .and_then(|d| d.previous_focused_handle.clone());
+        self.active_dialogs.clear();
+        if let Some(handle) = previous_focused_handle.and_then(|h| h.upgrade()) {
+            window.focus(&handle, cx);
+        }
+        self.clear_text_selection(cx);
+        cx.notify();
+    }
+
+    pub fn open_sheet_at<F>(
+        &mut self,
+        placement: Placement,
+        build: F,
+        window: &mut Window,
+        cx: &mut Context<'_, Root>,
+    ) where
+        F: Fn(Sheet, &mut Window, &mut App) -> Sheet + 'static,
+    {
+        // A sheet opened over another covers it: closing the new one, including
+        // with the back action, returns to the one underneath.
+        let current = self.active_sheet.take();
+        let previous_focused_handle = current
+            .as_ref()
+            .and_then(|s| s.previous_focused_handle.clone())
+            .or_else(|| window.focused(cx).map(|h| h.downgrade()));
+        self.sheet_stack.extend(current);
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        self.active_sheet = Some(ActiveSheet {
+            focus_handle,
+            previous_focused_handle,
+            placement,
+            builder: Rc::new(build),
+        });
+        // Opening a modal confines selection to it; drop any background
+        // selection so it cannot linger (or be copied) under the modal.
+        self.clear_text_selection(cx);
+        cx.notify();
+    }
+
+    pub fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<'_, Root>) {
+        self.focused_input = None;
+        if let Some(below) = self.sheet_stack.pop() {
+            window.focus(&below.focus_handle, cx);
+            self.active_sheet = Some(below);
+        } else {
+            if let Some(previous_handle) = self
+                .active_sheet
+                .as_ref()
+                .and_then(|s| s.previous_focused_handle.as_ref())
+                .and_then(|h| h.upgrade())
+            {
+                window.focus(&previous_handle, cx);
+            }
+            self.active_sheet = None;
+        }
+        self.clear_text_selection(cx);
+        cx.notify();
+    }
+
+    pub fn push_notification(
+        &mut self,
+        note: impl Into<Notification>,
+        window: &mut Window,
+        cx: &mut Context<'_, Root>,
+    ) {
+        self.notification
+            .update(cx, |view, cx| view.push(note, window, cx));
+        cx.notify();
+    }
+
+    /// Removes all notifications whose id matches `T`, including ones registered with
+    /// either [`Notification::id`] or [`Notification::id1`] (any key).
+    pub fn remove_notification<T: Sized + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Root>,
+    ) {
+        self.notification.update(cx, |view, cx| {
+            view.close_by_type(TypeId::of::<T>(), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Removes the notification matching the given type and element id (paired with [`Notification::id1`]).
+    pub fn remove_notification1<T: Sized + 'static>(
+        &mut self,
+        key: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut Context<'_, Root>,
+    ) {
+        let key = key.into();
+        self.notification.update(cx, |view, cx| {
+            view.close((TypeId::of::<T>(), key), window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn clear_notifications(&mut self, window: &mut Window, cx: &mut Context<'_, Root>) {
+        self.notification
+            .update(cx, |view, cx| view.clear(window, cx));
+        cx.notify();
+    }
+
+    /// Get the tooltip overlay entity for this window.
+    pub(crate) fn tooltip_overlay(window: &Window, cx: &App) -> Option<Entity<TooltipOverlay>> {
+        let root = window.root::<Root>()??;
+        Some(root.read(cx).tooltip_overlay.clone())
+    }
+
+    /// Get the fallback native-menu overlay entity for this window.
+    pub(crate) fn native_menu_overlay(
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<FallbackMenuOverlay>> {
+        let root = window.root::<Root>()??;
+        Some(root.read(cx).native_menu_overlay.clone())
+    }
+
+    /// Return the root view of the Root.
+    pub fn view(&self) -> &AnyView {
+        &self.view
+    }
+
+    fn on_action_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_focus(false, window, cx);
+    }
+
+    fn on_action_tab_prev(&mut self, _: &TabPrev, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_focus(true, window, cx);
+    }
+
+    fn move_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let trap = FocusTrapManager::find_active_trap(window, cx);
+        let advance = |window: &mut Window, cx: &mut App| {
+            if reverse { window.focus_prev(cx) } else { window.focus_next(cx) }
+        };
+        advance(window, cx);
+        if let Some(trap) = trap {
+            let first = window.focused(cx);
+            while !trap.contains_focused(window, cx) {
+                advance(window, cx);
+                if window.focused(cx) == first {
+                    trap.focus(window, cx);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn on_action_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.window_selected_text(cx).trim().to_string();
+        if text.is_empty() {
+            cx.propagate();
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+}
+
+impl Styled for Root {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(cx.theme().font_size);
+
+        let inner = div()
+            .id("root")
+            .key_context(CONTEXT)
+            .on_action(cx.listener(Self::on_action_tab))
+            .on_action(cx.listener(Self::on_action_tab_prev))
+            .on_action(cx.listener(Self::on_action_copy))
+            .relative()
+            .size_full()
+            .font_family(cx.theme().font_family.clone())
+            .line_height_auto()
+            .bg(cx.theme().tokens.background)
+            .text_color(cx.theme().foreground)
+            .refine_style(&self.style)
+            .child(TextSelectionController)
+            .child(self.view.clone())
+            .child(self.tooltip_overlay.clone())
+            .child(self.native_menu_overlay.clone());
+
+        if self.bordered {
+            window_border()
+                .shadow_size(self.window_shadow_size)
+                .child(inner)
+                .into_any_element()
+        } else {
+            inner.into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WindowExt;
+    use gpui::{Modifiers, StatefulInteractiveElement as _, TestAppContext, anchored, deferred, point, px};
+    use std::{cell::Cell, time::Duration};
+
+    struct TestView;
+
+    impl Render for TestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    struct DialogLayerTestView;
+
+    impl Render for DialogLayerTestView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // The dialog layer lives in application content, while the library
+            // switcher and its menu paint in deferred layers above that content.
+            div().size_full().child(
+                div()
+                    .ml(px(80.))
+                    .mt(px(60.))
+                    .w(px(200.))
+                    .h(px(160.))
+                    .child(
+                        deferred(anchored().position(point(px(0.), px(0.))).child(div().id("switcher").flex_none().w(window.viewport_size().width).h(window.viewport_size().height).occlude())).with_priority(1),
+                    )
+                    .children(Root::render_dialog_layer(window, cx)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn dialog_layer_centers_in_window_above_switcher(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| DialogLayerTestView);
+            Root::new(view, window, cx).bordered(false)
+        });
+        let clicked = Rc::new(Cell::new(false));
+        let clicked_dialog = clicked.clone();
+        cx.update(|window, cx| {
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                let clicked = clicked_dialog.clone();
+                dialog.min_h_0().gap_0().p_0().footer(div().id("confirmation").debug_selector(|| "confirmation".into()).w_full().h(px(80.)).on_click(move |_, _, _| clicked.set(true)))
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let dialog = cx.debug_bounds("confirmation").unwrap();
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!((dialog.center().x - viewport.width / 2.).abs() <= px(1.));
+        assert!((dialog.center().y - viewport.height / 2.).abs() <= px(1.));
+        cx.simulate_click(dialog.center(), Modifiers::default());
+        assert!(clicked.get(), "the dialog must receive clicks above the switcher");
+    }
+
+    #[gpui::test]
+    fn bordered_builder_toggles_window_border(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+
+        let (default_root, _) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| TestView);
+            Root::new(view, window, cx)
+        });
+        assert!(default_root.read_with(cx, |root, _| root.bordered));
+
+        let (root, _) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| TestView);
+            Root::new(view, window, cx).bordered(false)
+        });
+        assert!(!root.read_with(cx, |root, _| root.bordered));
+
+        let (root, _) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| TestView);
+            Root::new(view, window, cx).bordered(false).bordered(true)
+        });
+        assert!(root.read_with(cx, |root, _| root.bordered));
+    }
+}

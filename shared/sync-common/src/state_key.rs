@@ -1,0 +1,132 @@
+//! Register keys retain book digests as bytes while other identifiers stay text.
+use crate::BookId;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StateKey {
+    Book(BookId),
+    Text(String),
+}
+impl StateKey {
+    pub fn book(&self) -> Option<BookId> {
+        match self {
+            Self::Book(hash) => Some(*hash),
+            Self::Text(_) => None,
+        }
+    }
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Book(_) => None,
+        }
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Book(hash) => hash.as_bytes(),
+            Self::Text(text) => text.as_bytes(),
+        }
+    }
+    pub fn from_storage(kind: &str, bytes: &[u8]) -> Result<Self, String> {
+        if book_kind(kind) {
+            BookId::try_from(bytes).map(Self::Book).map_err(|error| error.to_string())
+        } else {
+            String::from_utf8(bytes.to_vec()).map(Self::Text).map_err(|error| error.to_string())
+        }
+    }
+}
+pub(crate) fn book_kind(kind: &str) -> bool {
+    matches!(kind, "book_add" | "book_content" | "book_lifecycle" | "placement" | "reading_position" | "chapter_read_status")
+}
+impl From<BookId> for StateKey {
+    fn from(value: BookId) -> Self {
+        Self::Book(value)
+    }
+}
+impl From<String> for StateKey {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+impl From<&str> for StateKey {
+    fn from(value: &str) -> Self {
+        Self::Text(value.into())
+    }
+}
+impl fmt::Display for StateKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Book(hash) => hash.fmt(formatter),
+            Self::Text(text) => text.fmt(formatter),
+        }
+    }
+}
+#[cfg(feature = "sqlite")]
+mod sqlite {
+    use super::StateKey;
+    use crate::BookId;
+    use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+    impl ToSql for StateKey {
+        fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+            Ok(ToSqlOutput::Borrowed(match self {
+                StateKey::Book(hash) => ValueRef::Blob(hash.as_bytes()),
+                StateKey::Text(text) => ValueRef::Text(text.as_bytes()),
+            }))
+        }
+    }
+    impl FromSql for StateKey {
+        fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+            match value {
+                ValueRef::Blob(bytes) => BookId::try_from(bytes).map(StateKey::Book).map_err(|error| FromSqlError::Other(Box::new(error))),
+                ValueRef::Text(bytes) => Ok(StateKey::Text(std::str::from_utf8(bytes).map_err(|error| FromSqlError::Other(Box::new(error)))?.into())),
+                _ => Err(FromSqlError::InvalidType),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StateAddress;
+
+    #[test]
+    fn book_addresses_use_binary_digest_keys() {
+        let hash = BookId::from_bytes([0x42; 32]);
+        let address = StateAddress { kind: "book_lifecycle".into(), entity_key: hash.into(), entity_subkey: String::new() };
+        let transport = crate::transport::encode(&address).unwrap();
+        assert_eq!(crate::transport::decode::<StateAddress>(&transport, 1024).unwrap(), address);
+        assert!(transport.windows(32).any(|window| window == hash.as_bytes()));
+        assert!(!transport.windows(64).any(|window| window == hash.to_hex().as_bytes()));
+    }
+
+    #[test]
+    fn book_entries_keep_raw_hash_keys() {
+        let hash = BookId::from_bytes([0xff; 32]);
+        for kind in ["book_add", "book_content", "book_lifecycle", "placement", "reading_position", "chapter_read_status"] {
+            let address = StateAddress { kind: kind.into(), entity_key: hash.into(), entity_subkey: String::new() };
+            assert_eq!(StateKey::from_storage(kind, hash.as_bytes()).unwrap(), StateKey::Book(hash));
+            let transport = crate::transport::encode(&address).unwrap();
+            assert_eq!(crate::transport::decode::<StateAddress>(&transport, 1024).unwrap(), address);
+        }
+    }
+
+    #[test]
+    fn annotation_ids_that_look_like_hashes_stay_text() {
+        let address = StateAddress { kind: "annotation".into(), entity_key: "a".repeat(64).into(), entity_subkey: String::new() };
+        let transport = crate::transport::encode(&address).unwrap();
+        assert_eq!(crate::transport::decode::<StateAddress>(&transport, 1024).unwrap(), address);
+        assert_eq!(StateKey::from_storage("annotation", address.entity_key.as_bytes()).unwrap(), address.entity_key);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_register_keys_preserve_digest_and_text_types() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE registers(kind TEXT,key BLOB,PRIMARY KEY(kind,key))").unwrap();
+        for (kind, key) in [("book_lifecycle", StateKey::Book(BookId::from_bytes([0xff; 32]))), ("annotation", StateKey::Text("note".into()))] {
+            conn.execute("INSERT INTO registers VALUES(?1,?2)", rusqlite::params![kind, key]).unwrap();
+            let stored: StateKey = conn.query_row("SELECT key FROM registers WHERE kind=?1 AND key=?2", rusqlite::params![kind, key], |row| row.get(0)).unwrap();
+            assert_eq!(stored, key);
+        }
+    }
+}

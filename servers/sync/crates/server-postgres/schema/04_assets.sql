@@ -6,11 +6,11 @@
 -- they are adjusted in place by raw SQL ("reserved_bytes=reserved_bytes-$2"
 -- in sql/assets/adjust_reserved.sql), so an arithmetic bug there could drive
 -- a column negative in a way Rust's type system cannot catch. quota_bytes's
--- default is the account creation policy (5 GiB); ensure_exists.sql relies
+-- default is the account creation policy (5 GB); ensure_exists.sql relies
 -- on it by never passing quota_bytes explicitly.
 CREATE TABLE user_storage_account (
     user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    quota_bytes bigint NOT NULL DEFAULT '5368709120'::bigint CHECK (quota_bytes >= 0),
+    quota_bytes bigint NOT NULL DEFAULT '5000000000'::bigint CHECK (quota_bytes >= 0),
     used_bytes bigint NOT NULL DEFAULT 0 CHECK (used_bytes >= 0),
     reserved_bytes bigint NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0)
 );
@@ -20,17 +20,34 @@ CREATE TABLE user_storage_account (
 -- rules. size_bytes is always a validated non-negative cast from a byte length,
 -- never raw-SQL arithmetic, so it doesn't need the same treatment as the quota
 -- columns above.
-CREATE TABLE blob_object (
-    content_hash text PRIMARY KEY,
-    size_bytes bigint NOT NULL,
-    created_at timestamp with time zone NOT NULL DEFAULT now()
+CREATE TABLE canonical_blob_object (
+    byte_checksum bytea PRIMARY KEY CHECK(octet_length(byte_checksum)=32),
+    size_bytes bigint NOT NULL CHECK(size_bytes>0)
 );
+CREATE TABLE user_canonical_charge (
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    byte_checksum bytea NOT NULL REFERENCES canonical_blob_object(byte_checksum) ON DELETE RESTRICT,
+    charged_at timestamp with time zone NOT NULL DEFAULT now(),
+    PRIMARY KEY(user_id,byte_checksum)
+);
+CREATE INDEX user_canonical_charge_checksum ON user_canonical_charge(byte_checksum);
 
+-- Each account maps a book id to the first revision it uploaded. Book files
+-- are stored once per checksum, so accounts can hold different revisions.
 CREATE TABLE user_blob_charge (
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    content_hash text NOT NULL REFERENCES blob_object(content_hash) ON DELETE RESTRICT,
+    content_hash bytea NOT NULL,
+    byte_checksum bytea NOT NULL REFERENCES canonical_blob_object(byte_checksum) ON DELETE RESTRICT,
     charged_at timestamp with time zone NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, content_hash)
+);
+CREATE INDEX user_blob_charge_checksum ON user_blob_charge(byte_checksum);
+
+-- Book files stored under their id before schema 24. Startup moves each one
+-- to its checksum name and deletes the row.
+CREATE TABLE book_file_relocation (
+    content_hash bytea PRIMARY KEY,
+    byte_checksum bytea NOT NULL
 );
 
 -- reference_count keeps its CHECK: sql/assets/apply_blob_reference_deltas.sql
@@ -38,7 +55,7 @@ CREATE TABLE user_blob_charge (
 -- same arithmetic-underflow risk as the quota columns above.
 CREATE TABLE user_blob_reference (
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    content_hash text NOT NULL,
+    content_hash bytea NOT NULL,
     reference_count bigint NOT NULL CHECK (reference_count > 0),
     PRIMARY KEY (user_id, content_hash)
 );
@@ -47,7 +64,7 @@ CREATE TABLE book_upload_reservation (
     id text PRIMARY KEY,
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     library_id text NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-    content_hash text NOT NULL,
+    content_hash bytea NOT NULL,
     size_bytes bigint NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone NOT NULL DEFAULT now(),
@@ -56,29 +73,11 @@ CREATE TABLE book_upload_reservation (
 
 CREATE INDEX idx_book_upload_reservation_expiry ON book_upload_reservation USING btree (expires_at);
 
--- Thumbnails are physically scoped per account, so their quota identity is
--- the user/hash pair rather than the globally deduplicated blob_object row.
--- The first library that uploads a thumbnail owns its usage attribution.
-CREATE TABLE user_thumbnail_charge (
-    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+CREATE TABLE library_blob_claim (
     library_id text NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-    content_hash text NOT NULL,
-    size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
-    charged_at timestamp with time zone NOT NULL DEFAULT now(),
-    PRIMARY KEY (user_id, content_hash)
-);
-
-CREATE INDEX idx_user_thumbnail_charge_library ON user_thumbnail_charge USING btree (library_id);
-
-CREATE TABLE thumbnail_upload_reservation (
-    id text PRIMARY KEY,
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    library_id text NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
-    content_hash text NOT NULL,
-    size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
-    expires_at timestamp with time zone NOT NULL,
-    created_at timestamp with time zone NOT NULL DEFAULT now(),
-    UNIQUE (user_id, content_hash)
+    content_hash bytea NOT NULL,
+    PRIMARY KEY(library_id, content_hash),
+    FOREIGN KEY(user_id, content_hash) REFERENCES user_blob_charge(user_id, content_hash)
 );
-
-CREATE INDEX idx_thumbnail_upload_reservation_expiry ON thumbnail_upload_reservation USING btree (expires_at);
+CREATE INDEX library_blob_claim_user_hash ON library_blob_claim(user_id, content_hash);

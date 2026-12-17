@@ -1,27 +1,27 @@
 use crate::extract::{sync_error, AuthUser};
 use crate::state::AppState;
+use ::wire::typed as wire;
+use account_contract::{DeleteLibraryResponse, LibraryDefinition, NotificationMessage};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use sync_common::api::libraries::{DeleteLibraryResponse, DeletedLibrariesResponse, UpsertLibraryRequest};
-use sync_common::api::notifications::NotificationMessage;
+use std::time::Instant;
 use sync_common::LibraryId;
-use sync_common::{StateInventoryRequest, SyncExchangeRequest};
+use sync_common::SyncExchangeRequest;
 
-pub(super) async fn list_libraries(State(state): State<AppState>, user: AuthUser, headers: HeaderMap) -> Result<Response, axum::http::StatusCode> {
-    let libraries = state.sync.list_libraries(&user.user_id).await.map_err(sync_error)?;
-    server_wire_http::response(&headers, libraries)
+pub(super) async fn create_library(State(state): State<AppState>, user: AuthUser, headers: HeaderMap, body: Bytes) -> Result<Response, axum::http::StatusCode> {
+    let request: LibraryDefinition = server_wire_http::decode_request(&headers, &body, wire::MAX_DECODED_REQUEST_BYTES)?;
+    let outcome = state.sync.create_library(&user.user_id, &request).await.map_err(sync_error)?.ok_or_else(|| sync_error(server_postgres::SyncError::LibraryOwnershipConflict))?;
+    if outcome.changed {
+        state.notifications.publish(&user.user_id, Some(user.credential), NotificationMessage::LibrariesChanged);
+    }
+    server_wire_http::response(&headers, outcome.library)
 }
 
-pub(super) async fn list_deleted_libraries(State(state): State<AppState>, user: AuthUser, headers: HeaderMap) -> Result<Response, axum::http::StatusCode> {
-    let library_ids = state.sync.list_deleted_libraries(&user.user_id).await.map_err(sync_error)?;
-    server_wire_http::response(&headers, DeletedLibrariesResponse { library_ids })
-}
-
-pub(super) async fn upsert_library(State(state): State<AppState>, user: AuthUser, headers: HeaderMap, body: Bytes) -> Result<Response, axum::http::StatusCode> {
-    let request: UpsertLibraryRequest = server_wire_http::decode_request(&headers, &body, wire::MAX_DECODED_REQUEST_BYTES)?;
-    let outcome = state.sync.upsert_library(&user.user_id, &request).await.map_err(sync_error)?.ok_or_else(|| sync_error(server_postgres::SyncError::LibraryOwnershipConflict))?;
+pub(super) async fn rename_library(State(state): State<AppState>, user: AuthUser, headers: HeaderMap, body: Bytes) -> Result<Response, axum::http::StatusCode> {
+    let request: LibraryDefinition = server_wire_http::decode_request(&headers, &body, wire::MAX_DECODED_REQUEST_BYTES)?;
+    let outcome = state.sync.rename_library(&user.user_id, &request).await.map_err(sync_error)?.ok_or_else(|| sync_error(server_postgres::SyncError::LibraryOwnershipConflict))?;
     if outcome.changed {
         state.notifications.publish(&user.user_id, Some(user.credential), NotificationMessage::LibrariesChanged);
     }
@@ -37,17 +37,15 @@ pub(super) async fn delete_library(State(state): State<AppState>, user: AuthUser
 }
 
 pub(super) async fn exchange_events(State(state): State<AppState>, user: AuthUser, headers: HeaderMap, body: Bytes) -> Result<Response, axum::http::StatusCode> {
+    let started = Instant::now();
     let request: SyncExchangeRequest = server_wire_http::decode_request(&headers, &body, wire::MAX_DECODED_REQUEST_BYTES)?;
-    let library_id = request.library_id.clone();
+    tracing::debug!(target: "sync_performance", phase = "decode_exchange", elapsed_ms = started.elapsed().as_secs_f64() * 1000.0, library_id = %request.library_id, push_count = request.mutations.len(), cursor = ?request.cursor);
+    let library_id = request.library_id;
+    let started = Instant::now();
     let response = state.sync.exchange(&user.user_id, &request).await.map_err(sync_error)?;
-    if !response.push.accepted.is_empty() {
+    tracing::debug!(target: "sync_performance", phase = "database_exchange", elapsed_ms = started.elapsed().as_secs_f64() * 1000.0, accepted = request.mutations.len().saturating_sub(response.push.rejected.len()), rejected = response.push.rejected.len(), has_more = response.pull.has_more);
+    if request.mutations.len() > response.push.rejected.len() {
         state.notifications.publish(&user.user_id, Some(user.credential.clone()), NotificationMessage::LibraryChanged { library_id });
     }
-    server_wire_http::response(&headers, response)
-}
-
-pub(super) async fn compare_state_inventory(State(state): State<AppState>, user: AuthUser, headers: HeaderMap, body: Bytes) -> Result<Response, axum::http::StatusCode> {
-    let request: StateInventoryRequest = server_wire_http::decode_request(&headers, &body, wire::MAX_DECODED_REQUEST_BYTES)?;
-    let response = state.sync.compare_state_inventory(&user.user_id, &request).await.map_err(sync_error)?;
     server_wire_http::response(&headers, response)
 }

@@ -1,0 +1,37 @@
+[package]
+name = "pdf-reader-core"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[features]
+default = []
+# Use the Flatpak application prefix instead of the executable-relative package.
+packaged-pdfium = []
+
+[dependencies]
+operation-failure = { path = "../../shared/operation-failure", features = ["web"] }
+blake3 = "1"
+log = "0.4"
+image = { workspace = true }
+pdf-view-common = { path = "../pdf-view-common" }
+book-model = { path = "../../shared/book-model", default-features = false }
+pdfium-render = { workspace = true, features = ["pdfium_latest", "thread_safe"] }
+
+[build-dependencies]
+sha2 = "0.10"
+serde_json = "1"
+toml = "0.8"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+concurrent-queue = "2"
+futures-channel = "0.3"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-channel = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+pdfium-render = { workspace = true, features = ["static"] }

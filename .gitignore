@@ -1,6 +1,9 @@
 # Rust build output
 /target/
 **/target/
+# Local build, profiling and scratch output.
+/artifacts/
+/work/
 # Dedicated Cargo target directory used for local Android deployment builds.
 # Keep this explicit: its name does not match the standard `target/` rule and
 # it can grow to several gigabytes.
@@ -19,17 +22,26 @@ perf.data
 perf.data.old
 flamegraph.svg
 
-# Workspace members use the root lockfile. The independently built server and
-# Kobo installer keep their own lockfiles so application and release builds
-# remain reproducible.
+# Scratch analysis runs and test scratch directories. These hold multi-gigabyte
+# extracts and built wasm bundles, so they must never be staged.
+/tmp/
+/.tmp/
+/.test-tmp/
+/client/.test-tmp/
+/.orphan-sql-report
+
+# Keep generated Cargo lockfiles local.
 **/Cargo.lock
-!/Cargo.lock
-!/servers/sync/Cargo.lock
-!/apps/kobo-installer/Cargo.lock
+
+# Local design and planning documents are excluded from the public repository.
+/docs/
+/.agents/
+/BACKEND_REFACTOR_HANDOFF.md
+/DATABASE_REFACTOR_HANDOFF.md
+/.restore_split_schemas.py
 
 # JavaScript dependencies, generated output, and tool caches
 **/node_modules/
-**/.svelte-kit/
 **/coverage/
 *.tsbuildinfo
 .npm/
@@ -108,17 +120,33 @@ venv/
 
 # Local books, large test assets, and external reference checkouts
 *.epub
+!/client/book-content/tests/fixtures/annotation-toc.epub
+!/client/library-backend/crates/book-inspection/tests/fixtures/*.epub
 /TestData/
-/client/backend/tests/test_folder/
+/client/app/tests/test_folder/
 /reference/plato/
 /data-analysis/
-/apps/mobile/dummy-non-existing-folder/
 
 # Shared upstream Web Platform Tests checkout. Engine fixtures and GPUI ledgers
 # live outside this directory.
 /apps/renderers/html/testdata/wpt/
+/apps/reader/crates/html/testdata/wpt/
 # Screenshots emitted by ignored, human-inspection rendering tests.
 /apps/renderers/html/visual-artifacts/
 # Keep pre-migration external WPT checkouts ignored in place. Set
 # HTML_WPT_ROOT to use them without moving local data automatically.
 /HtmlRenderer/testdata/wpt/
+
+# Verified PDFium dependency cache and prepared platform inputs
+/.pdfium-cache/
+/.pdfium/
+/.linux-toolchain/
+
+# Generated output from in-memory annotation databases.
+:memory:.annotation-export-baselines/
+
+# Generated JVM heap dumps.
+*.hprof
+
+# Nested native speech compiler cache.
+/vendor/sherpa-onnx-sys/.tmp/

@@ -1,0 +1,117 @@
+//! Recording evidence shared by scanning, Audible lookup and chapter alignment.
+//! Recording release dates remain separate from original book dates.
+use book_model::AudiobookChapter;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingEvidence {
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub narrators: Vec<String>,
+    #[serde(default)]
+    pub asins: Vec<String>,
+    #[serde(default)]
+    pub isbns: Vec<String>,
+    #[serde(default)]
+    pub publishers: Vec<String>,
+    /// Raw file date: it must not be promoted to a recording release date.
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub recording_release_date: Option<String>,
+    /// Four-digit recording release year, when the source supplies only a year.
+    #[serde(default)]
+    pub recording_release_year: Option<i32>,
+}
+
+/// The backend sends bibliographic evidence, never local paths or content hashes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupRequest {
+    pub title: String,
+    pub authors: Vec<String>,
+    pub duration_ms: u64,
+    pub recording: RecordingEvidence,
+    pub chapters: Vec<AudiobookChapter>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Candidate {
+    pub asin: String,
+    pub region: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub authors: Vec<String>,
+    pub narrators: Vec<String>,
+    pub publisher: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub release_date: Option<String>,
+    pub isbns: Vec<String>,
+    pub abridged: Option<bool>,
+    pub provider_duration_ms: Option<u64>,
+    /// Measured from the provider chapter tree, not rounded provider minutes.
+    pub duration_ms: Option<u64>,
+    pub chapters: Vec<AudiobookChapter>,
+    pub source: DiscoverySource,
+    /// Provider provenance is independent of how the ASIN was discovered.
+    #[serde(default = "default_metadata_provider")]
+    pub metadata_provider: String,
+    #[serde(default)]
+    pub chapter_provider: Option<String>,
+}
+
+fn default_metadata_provider() -> String {
+    "audible".into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverySource {
+    EmbeddedAsin,
+    Api,
+    Website,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LookupResponse {
+    pub status: LookupStatus,
+    pub candidates: Vec<Candidate>,
+    pub selected_asin: Option<String>,
+    pub selected_region: Option<String>,
+    pub chapter_plan: Option<ChapterPlan>,
+    pub used_website_fallback: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupStatus {
+    NoMatch,
+    Unavailable,
+    Ambiguous,
+    Supported,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChapterPlan {
+    pub method: AlignmentMethod,
+    pub chapters: Vec<AudiobookChapter>,
+    pub renamed: usize,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignmentMethod {
+    EqualCountNames,
+    SectionAnchors,
+    DurationPattern,
+    ImportedBoundaries,
+}
+
+pub mod selection;
+
+pub mod chapters;

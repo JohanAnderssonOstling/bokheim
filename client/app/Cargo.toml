@@ -1,0 +1,58 @@
+[package]
+name = "app"
+version = "0.1.0"
+description = "Bokheim application backend"
+edition = "2021"
+autotests = false
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+kobo = ["client-platform-runtime/kobo", "app-preferences/kobo"]
+
+[dependencies]
+account-contract = { path = "../../shared/account-contract" }
+operation-failure = { path = "../../shared/operation-failure", features = ["http", "sqlite"] }
+cpu-host = { path = "../library-backend/crates/cpu-host" }
+client-platform-runtime = { path = "../platforms/runtime", features = ["host"] }
+library-registry = { path = "../library-management/crates/registry" }
+app-preferences = { path = "../preferences", features = ["store"] }
+library-backend = { path = "../library-backend" }
+library-management = { path = "../library-management" }
+library-database = { path = "../library-backend/crates/library-database" }
+library-model = { path = "../library-model" }
+library-services = { path = "../library-backend/crates/library-services" }
+account-client = { path = "../account-client" }
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+web-time = "1"
+uuid = { version = "1.0", features = ["v4"] }
+tokio = { version = "1.0", features = ["macros", "rt", "sync", "time"] }
+futures-util = { version = "0.3", features = ["io"] }
+async-channel = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+update-client = { path = "../updates/core" }
+subject-projection = { path = "../../shared/subject-projection" }
+futures-channel = "0.3"
+# Enable browser entropy for transitive dependencies using these getrandom versions.
+getrandom-02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom-04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["console", "Event", "EventTarget", "File", "DedicatedWorkerGlobalScope", "MessageChannel", "MessageEvent", "MessageEventInit", "MessagePort", "Response", "WorkerGlobalScope", "Worker", "WorkerOptions", "WorkerType"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1.0", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+book-model = { path = "../../shared/book-model" }
+sync-common = { path = "../../shared/sync-common" }
+content-address = { path = "../../shared/content-address" }
+tempfile = "3"

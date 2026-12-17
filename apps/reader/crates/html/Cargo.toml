@@ -1,0 +1,44 @@
+[package]
+name = "html-pipeline-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+
+[lib]
+path = "src/book.rs"
+
+[features]
+default = ["tools"]
+tools = ["dep:html-pipeline", "dep:html-style", "dep:scraper", "dep:lightningcss"]
+
+[dependencies]
+async-channel = "2"
+book-content = { path = "../../../../client/book-content" }
+book-model = { path = "../../../../shared/book-model", default-features = false }
+futures-lite = "2"
+html.workspace = true
+html-parse = { package = "skrift-parse", path = "../../../../../HtmlEngine/crates/02-html-parse" }
+html-dom = { package = "skrift-dom", path = "../../../../../HtmlEngine/crates/html-dom" }
+html-resources = { package = "skrift-resources", path = "../../../../../HtmlEngine/crates/html-resources" }
+skrift-column-paginator.workspace = true
+html-pipeline = { package = "skrift-pipeline", path = "../../../../../HtmlEngine/crates/html-pipeline", optional = true }
+html-style = { package = "skrift-style", path = "../../../../../HtmlEngine/crates/03-html-style", optional = true }
+scraper = { workspace = true, optional = true }
+lightningcss = { workspace = true, optional = true }
+
+[dev-dependencies]
+base64 = "0.22"
+html-pipeline = { package = "skrift-pipeline", path = "../../../../../HtmlEngine/crates/html-pipeline" }
+image = { workspace = true, features = ["png"] }
+zip.workspace = true
+
+[[bin]]
+name = "css_audit"
+path = "src/bin/css_audit.rs"
+required-features = ["tools"]
+
+[[bin]]
+name = "pipeline_profile"
+path = "src/bin/pipeline_profile.rs"
+required-features = ["tools"]

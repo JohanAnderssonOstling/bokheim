@@ -5,12 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthenticatedUser {
-    pub user_id: String,
-    pub email: String,
-}
+pub use account_contract::{AccountIdentity, SessionRevocation};
 
 /// A newly issued opaque server-side session. The raw token crosses the
 /// boundary exactly once; persistence adapters store only its digest.
@@ -20,7 +15,7 @@ pub struct IssuedSession {
     pub expires_at: DateTime<Utc>,
     pub refresh_token: String,
     pub refresh_expires_at: DateTime<Utc>,
-    pub user: AuthenticatedUser,
+    pub user: AccountIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,26 +27,34 @@ pub struct AccountSession {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SessionRevocation {
-    pub revoked: bool,
-    pub signed_out: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthAttempt {
     Login,
+    DeleteAccount,
     PublicRegistration,
     ResendVerification,
     VerifyEmail,
     RequestPasswordReset,
     ResetPassword,
-    AdminRead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountEmailKind {
     VerifyEmail,
     ResetPassword,
+}
+
+impl AccountEmailKind {
+    /// The outbox's stored `message_kind`, also bound into the token's AAD.
+    pub(crate) const fn stored_name(self) -> &'static str {
+        match self {
+            Self::VerifyEmail => "verify_email",
+            Self::ResetPassword => "reset_password",
+        }
+    }
+
+    pub(crate) fn from_stored_name(name: &str) -> Option<Self> {
+        [Self::VerifyEmail, Self::ResetPassword].into_iter().find(|kind| kind.stored_name() == name)
+    }
 }
 
 /// Sensitive, short-lived mail work. Implementations must not log `token` and
@@ -69,8 +72,6 @@ pub enum AuthError {
     InvalidCredentials,
     #[error("email already taken")]
     EmailTaken,
-    #[error("forbidden")]
-    Forbidden,
     #[error("password must be at least {min_characters} characters and at most {max_bytes} bytes")]
     InvalidPassword { min_characters: usize, max_bytes: usize },
     #[error("email address is invalid")]

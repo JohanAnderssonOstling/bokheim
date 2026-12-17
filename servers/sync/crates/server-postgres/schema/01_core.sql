@@ -2,23 +2,17 @@
 -- file's foreign keys ultimately point back to users/libraries, so this
 -- file must be applied first.
 --
--- This is the complete protocol-v14 baseline schema. Databases created from
--- it carry an explicit baseline marker; `sync-server upgrade` accepts that
--- marker and applies only immutable post-v14 migrations.
-
-CREATE TABLE bokheim_schema_migration (
-    version text PRIMARY KEY,
-    applied_at timestamp with time zone NOT NULL DEFAULT now()
+-- A new installation starts at schema version 24 (every library uses cloud storage).
+CREATE TABLE bokheim_schema_version (
+    version integer PRIMARY KEY CHECK (version = 24)
 );
-
-INSERT INTO bokheim_schema_migration(version) VALUES ('14-baseline');
+INSERT INTO bokheim_schema_version(version) VALUES (24);
 
 CREATE TABLE users (
     id text PRIMARY KEY,
     created_at timestamp with time zone NOT NULL DEFAULT now(),
     password_hash text,
-    email text,
-    is_admin boolean NOT NULL DEFAULT false
+    email text
 );
 
 CREATE UNIQUE INDEX idx_users_email ON users USING btree (email) WHERE (email IS NOT NULL);
@@ -27,7 +21,7 @@ CREATE TABLE libraries (
     id text PRIMARY KEY,
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at timestamp with time zone NOT NULL DEFAULT now(),
-    name text NOT NULL DEFAULT 'Library'::text,
+    name text NOT NULL,
     -- A deleted UUID is retained permanently so stale replicas cannot
     -- recreate the same logical library through upsert or implicit sync.
     deleted_at timestamp with time zone

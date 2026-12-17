@@ -1,0 +1,67 @@
+[package]
+name = "browser-ui"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["graph"]
+graph = ["ui-components/graph", "dep:ui-graph-layout"]
+filesystem-libraries = []
+kobo = ["mobile", "annotation-editor/kobo", "app/kobo", "dep:gpui_kobo", "dep:kobo-device", "dep:kobo-update", "ui-components/kobo", "ui-paginator/kobo", "gpui-image-eviction/kobo"]
+mobile = ["ui-components/mobile", "ui-paginator/mobile"]
+
+[dependencies]
+library-database = { path = "../../client/library-backend/crates/library-database" }
+annotation-editor = { path = "../../client/annotation-editor" }
+content-address = { path = "../../shared/content-address" }
+ui-html-components = { path = "../ui/html-components" }
+ui-paginator = { path = "../ui/paginator" }
+ui-graph-layout = { path = "../ui/graph-layout", optional = true }
+operation-failure = { path = "../../shared/operation-failure" }
+ui-text = { path = "../ui-text" }
+dictionary-settings = { path = "../dictionary-settings" }
+update-client = { path = "../../client/updates/core" }
+library-backend = { path = "../../client/library-backend" }
+library-management = { path = "../../client/library-management" }
+book-model = { path = "../../shared/book-model" }
+async-channel = "2"
+account-contract = { path = "../../shared/account-contract" }
+account-client = { path = "../../client/account-client" }
+app-preferences = { path = "../../client/preferences", features = ["store"] }
+dictionary = { path = "../../client/dictionaries/core", features = ["store"] }
+app = { path = "../../client/app", default-features = false }
+ui-components = { path = "../components", default-features = false }
+gpui.workspace = true
+gpui-image-eviction = { path = "../../../HtmlEngine/adapters/gpui-image-eviction" }
+gpui-component.workspace = true
+gpui_kobo = { workspace = true, optional = true }
+kobo-update = { path = "../../client/updates/kobo", optional = true }
+kobo-device = { path = "../kobo-device", optional = true }
+image = { workspace = true }
+library-model = { path = "../../client/library-model" }
+log = "0.4"
+sys-locale = { version = "0.3", features = ["js"] }
+futures-util = { version = "0.3", features = ["io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+web-time = "1"
+zune-core = "0.5"
+zune-jpeg = "0.5"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+client-platform-runtime = { path = "../../client/platforms/runtime" }
+embedded-browser = { path = "../../client/embedded-browser" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui_android = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-callback = { path = "../../client/platforms/web/crates/wasm-callback" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"

@@ -1,0 +1,55 @@
+Wikipedia reader stylesheet snapshots — 2026-11-30
+
+These files derive from all 12 ResourceLoader modules referenced by the inspected
+English Wikipedia REST articles Earth, Albert Einstein, and Python (programming
+language). sources.json records the module list, request URLs and SHA-256 hashes.
+The left-to-right snapshot uses lang=en; the right-to-left snapshot uses lang=ar
+on the same en.wikipedia.org endpoint. Both use the vector skin.
+
+The snapshots supply shared reading styles. They do not include every module or
+site customization from every Wikipedia language edition. Article-specific
+inline style elements and style attributes remain in the fetched HTML. External
+CSS links and @imports are not fetched at runtime. The existing ../wikipedia.css
+provides the reader's final layout adaptations.
+
+Non-data asset URLs were made absolute against their original stylesheet URL.
+Image URLs still use normal image loading. No JavaScript is bundled.
+Print-only @media blocks and rules requiring skin-theme-clientpref-* classes were
+removed: the reader uses screen media and its own theme adaptation. Empty rules
+were removed. Exact duplicate selector/declaration rules within identical media
+and supports contexts retain only their last occurrence, preserving cascade order.
+Adjacent simple .mw-highlight token selectors with identical declarations share
+a declaration block; rules were not moved across intervening rules.
+Website chrome, editing UI and website preference rules were removed. JavaScript
+playback widgets, pronunciation buttons, volume icons, TOC toggles and slideshow
+buttons are not created by the reader; their styling and the two playback
+keyframe animations were removed. Static media sizing, pronunciation text, TOC
+content and gallery layout remain. The rule hiding .printfooter was retained.
+For duplicate detection, screen/all media terms are treated as unconditional,
+while viewport and supports conditions are retained. The last duplicate remains
+at its original cascade position. LTR and RTL bundles remain separate so their
+direction-specific declarations keep their original ordering.
+To update, fetch the URLs in sources.json, repeat the URL normalization and CSS
+pruning described above, preserve license notices, and update the retrieval date,
+hashes, byte sizes and top-level rule counts. No network step is needed to build
+or run the bundled styles. Revisit pruning if the reader adds print media or
+Wikipedia skin theme classes.
+
+MediaWiki core and Math, Cite, ImageMap, SyntaxHighlight, TimedMediaHandler and
+Phonos extensions: copyright their respective contributors, GPL-2.0-or-later.
+COPYING-MEDIAWIKI.txt contains the GPL and MediaWiki copyright notice.
+Source repositories and contributor histories:
+https://github.com/wikimedia/mediawiki
+https://github.com/wikimedia/mediawiki-extensions-Math
+https://github.com/wikimedia/mediawiki-extensions-Cite
+https://github.com/wikimedia/mediawiki-extensions-ImageMap
+https://github.com/wikimedia/mediawiki-extensions-SyntaxHighlight_GeSHi
+https://github.com/wikimedia/mediawiki-extensions-TimedMediaHandler
+https://github.com/wikimedia/mediawiki-extensions-Phonos
+Pygments-derived syntax styles: copyright Pygments contributors, BSD-2-Clause;
+see LICENSE-PYGMENTS.txt and https://github.com/pygments/pygments.
+
+English Wikipedia site.styles includes community-authored site CSS under
+CC-BY-SA-4.0; see LICENSE-CC-BY-SA-4.0.txt. Attribution and revision histories:
+https://en.wikipedia.org/wiki/MediaWiki:Common.css
+https://en.wikipedia.org/wiki/MediaWiki:Vector.css

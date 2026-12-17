@@ -1,0 +1,13 @@
+[package]
+name = "book-storage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+book-model = { path = "../book-model" }
+metadata-contract = { path = "../metadata-contract" }
+rusqlite = "0.40.0"

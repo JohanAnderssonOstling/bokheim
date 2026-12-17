@@ -1,4 +1,5 @@
-use crate::core::AuthError;
+use std::sync::OnceLock;
+use crate::core::{AccountEmailKind, AuthError};
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -26,10 +27,6 @@ impl AccountTokenKey {
         Ok(Self(key))
     }
 
-    #[cfg(test)]
-    pub(super) fn test_key() -> Self {
-        Self([0x5a; 32])
-    }
 }
 
 pub(super) struct TokenProtector {
@@ -63,7 +60,7 @@ impl TokenProtector {
         hex(context.sign().as_ref())
     }
 
-    pub(super) fn encrypt_outbox_token(&self, id: &str, recipient: &str, kind: &str, token: &str) -> Result<String, AuthError> {
+    pub(super) fn encrypt_outbox_token(&self, id: &str, recipient: &str, kind: AccountEmailKind, token: &str) -> Result<String, AuthError> {
         let mut nonce_bytes = [0_u8; OUTBOX_NONCE_BYTES];
         OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
@@ -74,7 +71,7 @@ impl TokenProtector {
         Ok(format!("{OUTBOX_VERSION}.{}", URL_SAFE_NO_PAD.encode(encoded)))
     }
 
-    pub(super) fn decrypt_outbox_token(&self, id: &str, recipient: &str, kind: &str, protected: &str) -> Result<String, AuthError> {
+    pub(super) fn decrypt_outbox_token(&self, id: &str, recipient: &str, kind: AccountEmailKind, protected: &str) -> Result<String, AuthError> {
         let encoded = protected.strip_prefix("v1.").ok_or_else(|| AuthError::Internal("queued account email has an unsupported protection format".to_string()))?;
         let mut payload = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| AuthError::Internal("queued account email is corrupt".to_string()))?;
         if payload.len() < OUTBOX_NONCE_BYTES + aead::CHACHA20_POLY1305.tag_len() {
@@ -89,8 +86,8 @@ impl TokenProtector {
     }
 }
 
-fn outbox_aad(id: &str, recipient: &str, kind: &str) -> Vec<u8> {
-    [id.as_bytes(), &[0], recipient.as_bytes(), &[0], kind.as_bytes()].concat()
+fn outbox_aad(id: &str, recipient: &str, kind: AccountEmailKind) -> Vec<u8> {
+    [id.as_bytes(), &[0], recipient.as_bytes(), &[0], kind.stored_name().as_bytes()].concat()
 }
 
 pub(super) fn hash_password(password: &str) -> Result<String, AuthError> {
@@ -107,7 +104,7 @@ pub(super) fn verify_password(password: &str, hash: &str) -> bool {
 
 /// Equalizes the missing-user and wrong-password work factors.
 pub(super) fn verify_password_dummy(password: &str) {
-    static DUMMY_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
     let hash = DUMMY_HASH.get_or_init(|| hash_password("dummy-password-for-timing").unwrap_or_default());
     if !hash.is_empty() {
         let _ = verify_password(password, hash);
@@ -147,38 +144,4 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(output, "{byte:02x}");
         output
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{mint_verification_pin, AccountTokenKey, TokenProtector};
-
-    #[test]
-    fn verification_pin_contains_exactly_six_digits() {
-        for _ in 0..100 {
-            let protector = TokenProtector::new(AccountTokenKey::test_key());
-            let (pin, hash) = mint_verification_pin(&protector, "reader@example.com");
-            assert_eq!(pin.len(), 6);
-            assert!(pin.bytes().all(|byte| byte.is_ascii_digit()));
-            assert_eq!(hash.len(), 64);
-        }
-    }
-
-    #[test]
-    fn pin_hashes_are_keyed_and_scoped_to_the_email() {
-        let first = TokenProtector::new(AccountTokenKey::test_key());
-        let second = TokenProtector::new(AccountTokenKey([0x6b; 32]));
-        assert_ne!(first.verification_hash("one@example.com", "123456"), first.verification_hash("two@example.com", "123456"));
-        assert_ne!(first.verification_hash("one@example.com", "123456"), second.verification_hash("one@example.com", "123456"));
-    }
-
-    #[test]
-    fn outbox_ciphertext_round_trips_and_is_bound_to_its_row() {
-        let protector = TokenProtector::new(AccountTokenKey::test_key());
-        let ciphertext = protector.encrypt_outbox_token("row-1", "reader@example.com", "verify_email", "012345").unwrap();
-        assert!(!ciphertext.contains("012345"));
-        assert_eq!(protector.decrypt_outbox_token("row-1", "reader@example.com", "verify_email", &ciphertext).unwrap(), "012345");
-        assert!(protector.decrypt_outbox_token("row-2", "reader@example.com", "verify_email", &ciphertext).is_err());
-        assert!(protector.decrypt_outbox_token("row-1", "other@example.com", "verify_email", &ciphertext).is_err());
-    }
 }

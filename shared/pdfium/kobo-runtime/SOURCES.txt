@@ -1,0 +1,27 @@
+The Kobo package includes a private ARMv7 hard-float glibc 2.23 runtime,
+rebuilt with a Linux 2.6.32 minimum kernel ABI. These libraries remain separate
+from the application executable and can be replaced in .adds/bokheim/runtime.
+The package does not replace Kobo firmware libraries. An ABI note is not a
+substitute for physical-device testing of application syscalls and drivers.
+
+glibc: 2.23
+Source: https://ftp.gnu.org/gnu/glibc/glibc-2.23.tar.xz
+SHA256: 94efeb00e4603c8546209cefb3e1a50a5315c86fa9b078b6fad758e187ce13e9
+The source archive is included in .adds/bokheim/third-party-source/.
+License: LICENSE-glibc-LGPL-2.1.txt and LICENSE-glibc.txt
+
+libgcc: GCC 5.4.0
+Source: https://ftp.gnu.org/gnu/gcc/gcc-5.4.0/gcc-5.4.0.tar.bz2
+License: LICENSE-libgcc-GPL-3.0.txt and LICENSE-libgcc-exception.txt
+
+Compiler toolchain archive (its stock libc is not bundled):
+https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2017.05-toolchains-1-1.tar.bz2
+SHA256: 8ee10ed4c8110a72423229d212bff1047577bc21ce27e68e1b3a304c6c2c1e69
+
+Bootlin toolchain build configurations, patches and source archives:
+https://toolchains.bootlin.com/downloads/releases/sources/
+https://github.com/bootlin/toolchains-builder
+
+Runtime preparation and all source pins:
+apps/desktop-gpui/scripts/prepare-kobo-runtime.py
+apps/desktop-gpui/kobo/sources.json

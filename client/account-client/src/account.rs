@@ -1,0 +1,159 @@
+use crate::http::{authenticated_request, decode_response, with_body};
+use crate::session::{AuthError, Session, validate_email, validate_identity};
+use account_contract::{
+    AccountEntitlementsResponse, AccountSnapshotResponse, BookStorageUsage, DeleteLibraryResponse, LibraryDefinition, LibraryId, MAX_ACCOUNT_STORAGE_BOOKS,
+    AccountIdentity, OtherSessionsRevocationResponse, SessionRevocation, SessionSummary,
+};
+use reqwest::Method;
+
+pub async fn current_account(session: &Session) -> Result<AccountIdentity, AuthError> {
+    let account: AccountIdentity = decode_response(authenticated_request(session, Method::GET, "api/auth/me")?).await?;
+    validate_identity(&account.user_id, "user id")?;
+    validate_email(&account.email)?;
+    if account.user_id != session.user_id() || account.email != session.email() {
+        return Err(AuthError::InvalidData("session identity does not match the identity authority".to_owned()));
+    }
+    Ok(account)
+}
+
+pub async fn account_snapshot(session: &Session) -> Result<AccountSnapshotResponse, AuthError> {
+    decode_response(authenticated_request(session, Method::GET, "api/account/snapshot")?).await
+}
+
+/// Older servers may not expose billing yet. Missing data is not proof of a
+/// free account; callers should keep using the existing storage snapshot.
+pub async fn account_entitlements(session: &Session) -> Result<Option<AccountEntitlementsResponse>, AuthError> {
+    match decode_response(authenticated_request(session, Method::GET, "api/account/entitlements")?).await {
+        Ok(entitlements) => Ok(Some(entitlements)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub async fn book_storage_usage(session: &Session) -> Result<Vec<BookStorageUsage>, AuthError> {
+    let books: Vec<BookStorageUsage> = decode_response(authenticated_request(session, Method::GET, "api/account/storage/books")?).await?;
+    let mut seen = std::collections::HashSet::new();
+    if books.len() > MAX_ACCOUNT_STORAGE_BOOKS || books.iter().any(|book| !seen.insert(book.book_id)) {
+        return Err(AuthError::InvalidData("invalid account book storage response".into()));
+    }
+    Ok(books)
+}
+
+pub async fn list_account_sessions(session: &Session) -> Result<Vec<SessionSummary>, AuthError> {
+    decode_response(authenticated_request(session, Method::GET, "api/auth/sessions")?).await
+}
+
+pub async fn revoke_account_session(session: &Session, session_id: &str) -> Result<SessionRevocation, AuthError> {
+    validate_identity(session_id, "session id")?;
+    let endpoint = format!("api/auth/sessions/{}", urlencoding::encode(session_id));
+    decode_response(authenticated_request(session, Method::DELETE, &endpoint)?).await
+}
+
+pub async fn revoke_other_account_sessions(session: &Session) -> Result<OtherSessionsRevocationResponse, AuthError> {
+    decode_response(authenticated_request(session, Method::DELETE, "api/auth/sessions")?).await
+}
+
+pub async fn create_library(session: &Session, library_id: LibraryId, library_name: String) -> Result<LibraryDefinition, AuthError> {
+    let request = LibraryDefinition { library_id, library_name };
+    decode_response(with_body(authenticated_request(session, Method::POST, "api/libraries")?, &request)?).await
+}
+
+pub async fn rename_library(session: &Session, library_id: LibraryId, library_name: String) -> Result<LibraryDefinition, AuthError> {
+    let request = LibraryDefinition { library_id, library_name };
+    decode_response(with_body(authenticated_request(session, Method::PUT, "api/libraries")?, &request)?).await
+}
+
+pub async fn delete_library(session: &Session, library_id: &LibraryId) -> Result<DeleteLibraryResponse, AuthError> {
+    decode_response(authenticated_request(session, Method::DELETE, &format!("api/libraries/{library_id}"))?).await
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::Url;
+    use account_contract::http as wire;
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::Path;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::routing::{delete, get, post};
+
+    const TEST_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const LIBRARY_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn check_auth(headers: &HeaderMap) {
+        assert_eq!(headers.get(header::AUTHORIZATION).unwrap(), format!("Bearer {TEST_TOKEN}").as_str());
+        assert_eq!(headers.get(header::ACCEPT).unwrap(), wire::MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn account_book_storage_preserves_auth_and_server_prefix_and_rejects_duplicate_books() {
+        use account_contract::BookStorageUsage;
+        use content_address::BookId;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let duplicate = Arc::new(AtomicBool::new(false));
+        let mode = duplicate.clone();
+        let expected = vec![BookStorageUsage { book_id: BookId::from_bytes([1; 32]), used_bytes: 1234 }];
+        let response = expected.clone();
+        let app = Router::new().route(
+            "/prefix/api/account/storage/books",
+            get(move |headers: HeaderMap| {
+                check_auth(&headers);
+                let mut books = response.clone();
+                if mode.load(Ordering::SeqCst) {
+                    books.push(books[0].clone());
+                }
+                async move { wire::encode(&books).unwrap() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}/prefix/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = Session::try_new(origin, "user-1".into(), "reader@example.com".into(), TEST_TOKEN.into(), i64::MAX - 1, "r".repeat(43), i64::MAX).unwrap();
+        assert_eq!(book_storage_usage(&session).await.unwrap(), expected);
+        duplicate.store(true, Ordering::SeqCst);
+        assert!(matches!(book_storage_usage(&session).await, Err(AuthError::InvalidData(_))));
+        server.abort();
+    }
+
+    async fn write_library(method: Method, headers: HeaderMap, body: Bytes) -> Vec<u8> {
+        check_auth(&headers);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), wire::MEDIA_TYPE);
+        let request: LibraryDefinition = wire::decode(&body, wire::MAX_DECODED_REQUEST_BYTES).unwrap();
+        assert_eq!(request.library_id.to_string(), LIBRARY_ID);
+        assert_eq!(request.library_name, if method == Method::POST { "Classics" } else { "Renamed" });
+        wire::encode(&LibraryDefinition { library_id: request.library_id, library_name: request.library_name }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn account_mutations_preserve_methods_headers_bodies_and_status_errors() {
+        let app = Router::new().route("/api/libraries", post(write_library).put(write_library)).route(
+            "/api/libraries/:id",
+            delete(|Path(id): Path<LibraryId>, headers: HeaderMap| async move {
+                check_auth(&headers);
+                assert!(headers.get(header::CONTENT_TYPE).is_none());
+                if id.is_nil() {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                assert_eq!(id.to_string(), LIBRARY_ID);
+                wire::encode(&DeleteLibraryResponse { library_id: id }).unwrap().into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = Session::try_new(origin, "user-1".into(), "reader@example.com".into(), TEST_TOKEN.into(), i64::MAX - 1, "r".repeat(43), i64::MAX).unwrap();
+        let id = LIBRARY_ID.parse().unwrap();
+
+        assert_eq!(create_library(&session, id, "Classics".into()).await.unwrap(), LibraryDefinition { library_id: id, library_name: "Classics".into() });
+        assert_eq!(rename_library(&session, id, "Renamed".into()).await.unwrap(), LibraryDefinition { library_id: id, library_name: "Renamed".into() });
+        assert_eq!(delete_library(&session, &id).await.unwrap().library_id, id);
+        assert!(delete_library(&session, &LibraryId::nil()).await.unwrap_err().is_unauthorized());
+        server.abort();
+    }
+}

@@ -1,0 +1,93 @@
+[package]
+name = "library-backend"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+app-integration-tests = []
+default = ["desktop"]
+desktop = ["watcher"]
+scanner = ["library-database/scanner"]
+watcher = ["scanner", "dep:notify"]
+
+[dependencies]
+account-contract = { path = "../../shared/account-contract" }
+rusqlite = { version = "0.40.0", features = ["bundled", "functions"] }
+blake3 = "1"
+audiobook-archive = { path = "../../shared/audiobook-archive" }
+book-normalization = { path = "../book-normalization" }
+metadata-contract = { path = "../../shared/metadata-contract" }
+reader-interop = { path = "../reader-interop" }
+thiserror = "2"
+url = "2"
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
+content-address = { path = "../../shared/content-address" }
+operation-failure = { path = "../../shared/operation-failure", features = ["http", "sqlite"] }
+book-model = { path = "../../shared/book-model" }
+book-inspection = { path = "crates/book-inspection" }
+library-files = { path = "crates/library-files" }
+client-platform-runtime = { path = "../platforms/runtime" }
+book-access = { path = "crates/book-access", features = ["pdf"] }
+remote-book-access = { path = "crates/remote-book-access" }
+reqwest = { workspace = true, features = ["stream"] }
+http-response = { workspace = true }
+book-content = { path = "../book-content" }
+cpu-contract = { path = "../cpu-contract" }
+library-annotation-export = { path = "crates/library-annotation-export" }
+library-catalog = { path = "crates/library-catalog" }
+library-model = { path = "../library-model" }
+library-services = { path = "crates/library-services" }
+library-database = { path = "crates/library-database" }
+library-mutations = { path = "../library-mutations" }
+library-replica = { path = "crates/library-replica" }
+account-client = { path = "../account-client" }
+sync-transport = { path = "crates/sync-transport" }
+log = "0.4"
+web-time = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1.0", features = ["v4", "v5"] }
+tokio = { version = "1.0", features = ["macros", "rt", "sync", "time"] }
+futures-util = { version = "0.3", features = ["io", "sink"] }
+async-channel = "2"
+sync-common = { path = "../../shared/sync-common" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+client-platform-web = { path = "../platforms/web" }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pdf-reader-core = { path = "../pdf-reader-core" }
+futures-lite = "2"
+dirs = "6"
+md-5 = "0.10.6"
+filesystem-scanner = { path = "crates/filesystem-scanner" }
+client-platform-native = { path = "../platforms/native" }
+tempfile = "3"
+tokio = { version = "1.0", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+notify = { version = "6.1", optional = true }
+
+[dev-dependencies]
+axum = "0.7"
+zip.workspace = true
+thumbnail = { path = "crates/thumbnail" }
+library-registry = { path = "../library-management/crates/registry" }
+cpu-host = { path = "crates/cpu-host" }
+rusqlite = { version = "0.40.0", features = ["bundled", "functions"] }
+wasm-bindgen-futures = "0.4"
+audiobook-folder = { path = "crates/audiobook-folder" }
+image = { workspace = true, features = ["png"] }
+library-database = { path = "crates/library-database" }
+library-replica = { path = "crates/library-replica" }
+lopdf = { version = "0.44", default-features = false }
+tempfile = "3"
+
+[[example]]
+name = "epub_opening_checks"
+crate-type = ["cdylib"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1.0", features = ["test-util"] }

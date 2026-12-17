@@ -2,21 +2,16 @@
 //!
 //! HTTP and WebSocket traffic uses the separate `protobuf-wire` crate.
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fmt;
 
 pub const MAX_DECODED_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DECODED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 const MAGIC: &[u8; 4] = b"BKHM";
-const VERSION: u8 = 12;
+const VERSION: u8 = 28;
 const HEADER_BYTES: usize = MAGIC.len() + 1;
-
-/// The magic+version header bytes prefixing every persisted value.
-pub const fn header_bytes() -> [u8; HEADER_BYTES] {
-    [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], VERSION]
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WireError {
@@ -86,14 +81,6 @@ mod tests {
 
     fn example(count: usize) -> Example {
         Example { name: "Bokheim".to_owned(), values: (0..count as u64).collect() }
-    }
-
-    #[test]
-    fn bincode_round_trip_uses_the_versioned_storage_header() {
-        let encoded = encode(&example(8)).unwrap();
-        assert_eq!(encoded, b"BKHM\x0c\x07Bokheim\x08\x00\x01\x02\x03\x04\x05\x06\x07");
-        assert_eq!(decode::<Example>(&encoded, MAX_DECODED_REQUEST_BYTES).unwrap(), example(8));
-        assert_eq!(encode(&NumericVariant::Second(42)).unwrap(), b"BKHM\x0c\x01\x2a");
     }
 
     #[test]

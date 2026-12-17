@@ -1,0 +1,244 @@
+use operation_failure::{Classified, Failure};
+use crate::Url;
+use account_contract::http::WireError;
+use reqwest::StatusCode;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt::{self, Formatter};
+use url::ParseError;
+use web_time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug)]
+pub enum AuthError {
+    Http(reqwest::Error),
+    /// The native HTTP I/O runtime could not be initialized.
+    Runtime(std::io::Error),
+    Storage(std::io::Error),
+    Wire(WireError),
+    Url(ParseError),
+    InvalidData(String),
+    PasswordTooLong,
+    /// No usable session: none is stored, or it can no longer be refreshed.
+    SignInRequired(&'static str),
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(error) => error.fmt(formatter),
+            Self::Runtime(error) => write!(formatter, "could not initialize HTTP runtime: {error}"),
+            Self::Storage(error) => error.fmt(formatter),
+            Self::Wire(error) => error.fmt(formatter),
+            Self::Url(error) => error.fmt(formatter),
+            Self::InvalidData(message) => write!(formatter, "invalid authentication data: {message}"),
+            Self::PasswordTooLong => formatter.write_str("password exceeds the maximum length"),
+            Self::SignInRequired(reason) => write!(formatter, "sign-in required: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Http(error) => Some(error),
+            Self::Runtime(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::Wire(WireError::UnsupportedVersion(_)) => Some(&Failure::ClientUpgradeRequired),
+            Self::Wire(error) => Some(error),
+            Self::Url(error) => Some(error),
+            Self::SignInRequired(_) => Some(&Failure::SignInRequired),
+            Self::InvalidData(_) | Self::PasswordTooLong => None,
+        }
+    }
+}
+
+impl AuthError {
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Http(error) if error.status() == Some(StatusCode::NOT_FOUND))
+    }
+
+    pub fn is_upgrade_required(&self) -> bool {
+        matches!(self, Self::Http(error) if error.status() == Some(StatusCode::UPGRADE_REQUIRED))
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Http(error) if error.status() == Some(StatusCode::UNAUTHORIZED))
+    }
+}
+
+impl From<std::io::Error> for AuthError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<reqwest::Error> for AuthError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error)
+    }
+}
+
+impl From<WireError> for AuthError {
+    fn from(error: WireError) -> Self {
+        Self::Wire(error)
+    }
+}
+
+impl From<ParseError> for AuthError {
+    fn from(error: ParseError) -> Self {
+        Self::Url(error)
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename = "StoredSession")]
+pub struct Session {
+    server_url: Url,
+    user_id: String,
+    email: String,
+    token: String,
+    expires_at: i64,
+    refresh_token: String,
+    refresh_expires_at: i64,
+}
+
+#[derive(Deserialize)]
+struct StoredSession {
+    server_url: Url,
+    user_id: String,
+    email: String,
+    token: String,
+    expires_at: i64,
+    refresh_token: String,
+    refresh_expires_at: i64,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Session")
+            .field("server_url", &self.server_url)
+            .field("user_id", &self.user_id)
+            .field("email", &self.email)
+            .field("token", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("refresh_token", &"[redacted]")
+            .field("refresh_expires_at", &self.refresh_expires_at)
+            .finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for Session {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = StoredSession::deserialize(deserializer)?;
+        Self::try_new(stored.server_url, stored.user_id, stored.email, stored.token, stored.expires_at, stored.refresh_token, stored.refresh_expires_at).map_err(serde::de::Error::custom)
+    }
+}
+
+pub(crate) fn validate_identity(value: &str, name: &str) -> Result<(), AuthError> {
+    if value.is_empty() || value.len() > 255 || value.chars().any(|character| character.is_control() || character == '/' || character == '\\') {
+        return Err(AuthError::InvalidData(format!("{name} must be non-empty, bounded text without control characters or path separators")));
+    }
+    Ok(())
+}
+
+pub fn validate_user_id(value: &str) -> Result<(), AuthError> {
+    validate_identity(value, "user id")
+}
+
+pub(crate) fn validate_email(value: &str) -> Result<(), AuthError> {
+    if value.is_empty() || value.len() > account_contract::EMAIL_MAX_BYTES {
+        return Err(AuthError::InvalidData("email must be a non-empty, bounded address".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_token(value: &str) -> Result<(), AuthError> {
+    if value.len() != 43 || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        return Err(AuthError::InvalidData("bearer token has an invalid shape".to_string()));
+    }
+    Ok(())
+}
+
+fn expiry_within(expires_at: i64, seconds: i64) -> bool {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs() as i64).unwrap_or(i64::MAX);
+    expires_at <= now.saturating_add(seconds.max(0))
+}
+
+impl Session {
+    pub fn try_new(server_url: Url, user_id: String, email: String, token: String, expires_at: i64, refresh_token: String, refresh_expires_at: i64) -> Result<Self, AuthError> {
+        validate_identity(&user_id, "user id")?;
+        validate_email(&email)?;
+        validate_token(&token)?;
+        if expires_at <= 0 {
+            return Err(AuthError::InvalidData("session expiry must be a positive Unix timestamp".to_string()));
+        }
+        validate_token(&refresh_token)?;
+        if refresh_expires_at <= 0 {
+            return Err(AuthError::InvalidData("refresh expiry must be a positive Unix timestamp".to_string()));
+        }
+        Ok(Self { server_url, user_id, email, token, expires_at, refresh_token, refresh_expires_at })
+    }
+
+    pub fn server_url(&self) -> &Url {
+        &self.server_url
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    /// Stable account key used by persisted library ownership and sync state.
+    pub fn identity(&self) -> String {
+        format!("{}|{}", self.server_url, self.user_id)
+    }
+
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+
+    pub fn refresh_token(&self) -> &str {
+        &self.refresh_token
+    }
+
+    pub fn refresh_expires_at(&self) -> i64 {
+        self.refresh_expires_at
+    }
+
+    pub fn expires_within(&self, seconds: i64) -> bool {
+        expiry_within(self.expires_at, seconds)
+    }
+
+    pub fn refresh_expires_within(&self, seconds: i64) -> bool {
+        expiry_within(self.refresh_expires_at, seconds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn debug_redacts_token_and_expiry_is_validated() {
+        let session = Session::try_new(Url::parse("https://example.com").unwrap(), "user-1".into(), "reader@example.com".into(), TEST_TOKEN.into(), i64::MAX - 1, "r".repeat(43), i64::MAX).unwrap();
+        assert!(!format!("{session:?}").contains(TEST_TOKEN));
+        let restored: Session = serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        assert_eq!(restored.server_url(), session.server_url());
+        assert_eq!(restored.token(), session.token());
+        let invalid = serde_json::json!({ "server_url": "https://example.com", "user_id": "user-1", "email": "reader@example.com", "token": TEST_TOKEN, "expires_at": 0, "refresh_token": null, "refresh_expires_at": null });
+        assert!(serde_json::from_value::<Session>(invalid).is_err());
+    }
+}
+
+impl Classified for AuthError {
+    fn failure(&self) -> Option<Failure> { Failure::from_error(self) }
+}

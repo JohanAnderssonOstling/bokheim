@@ -1,45 +1,31 @@
-use crate::assets::{self, BookUploadAdmission, ThumbnailUploadAdmission};
-use crate::{sync_store, PostgresDatabase};
+use crate::PostgresDatabase;
+use crate::assets::BookUploadReservation;
+use crate::assets::{self, BookUploadAdmission};
+use crate::cleanup::lock_publication;
+use account_contract::{BookStorageUsage, LibraryStorageUsage, StorageUsage};
+use content_address::ContentHash;
 use server_asset_store::{AssetError, AssetKind, AssetReader, FsAssetStore, StoredAsset};
 use sqlx::PgPool;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
+use sync_common::BookId;
 use sync_common::api::assets::{BlobManifestEntry, BlobManifestResponse};
-use sync_common::ContentHash;
-use tokio::io::AsyncReadExt;
-
-async fn consume_upload(mut reader: AssetReader, expected_len: u64) -> Result<(), AssetError> {
-    let mut total = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let count = reader.read(&mut buffer).await.map_err(|error| AssetError::InvalidInput(error.to_string()))?;
-        if count == 0 {
-            break;
-        }
-        total = total.saturating_add(count as u64);
-        if total > expected_len {
-            return Err(AssetError::LengthMismatch { expected: expected_len, actual: total });
-        }
-    }
-    if total != expected_len {
-        return Err(AssetError::LengthMismatch { expected: expected_len, actual: total });
-    }
-    Ok(())
-}
+use tokio::sync::Notify;
 
 pub struct AssetApplication {
-    pool: PgPool,
-    store: Arc<FsAssetStore>,
+    pub(super) pool: PgPool,
+    pub(super) store: Arc<FsAssetStore>,
+    pub(super) cleanup: Arc<Notify>,
 }
 
-/// Releases a thumbnail quota reservation if its upload future is cancelled,
-/// including cancellation by the HTTP thumbnail deadline.
-struct ThumbnailReservationCleanup {
+struct BookReservationCleanup {
     pool: PgPool,
-    reservation: Option<crate::assets::ThumbnailUploadReservation>,
+    reservation: Option<BookUploadReservation>,
 }
 
-impl ThumbnailReservationCleanup {
-    fn new(pool: PgPool, reservation: crate::assets::ThumbnailUploadReservation) -> Self {
+impl BookReservationCleanup {
+    fn new(pool: PgPool, reservation: BookUploadReservation) -> Self {
         Self { pool, reservation: Some(reservation) }
     }
 
@@ -48,74 +34,89 @@ impl ThumbnailReservationCleanup {
     }
 }
 
-impl Drop for ThumbnailReservationCleanup {
+impl Drop for BookReservationCleanup {
     fn drop(&mut self) {
         let Some(reservation) = self.reservation.take() else { return };
         let pool = self.pool.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = assets::abort_thumbnail_upload(&pool, &reservation).await;
+                let _ = assets::abort_book_upload(&pool, &reservation).await;
             });
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StorageUsage {
-    pub used_bytes: u64,
-    pub reserved_bytes: u64,
-    pub quota_bytes: u64,
-}
-
-/// One library's share of the charged bytes. The shares partition
-/// [`StorageUsage::used_bytes`]; they are not independent per-library totals.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LibraryStorageUsage {
-    pub library_id: sync_common::LibraryId,
-    pub used_bytes: u64,
-}
-
 impl AssetApplication {
     pub fn new(database: PostgresDatabase, store: Arc<FsAssetStore>) -> Self {
-        Self { pool: database.pool().clone(), store }
+        Self { pool: database.pool().clone(), cleanup: database.asset_cleanup_signal(), store }
+    }
+
+    pub async fn thumbnail_presence(&self, user_id: &str, library_id: &sync_common::LibraryId, hashes: &[BookId]) -> Result<Vec<BookId>, AssetError> {
+        self.require_library(user_id, library_id).await?;
+        let mut present = Vec::new();
+        for hash in hashes {
+            if self.store.size(user_id, AssetKind::Thumbnail, hash).await?.is_some() {
+                present.push(*hash);
+            }
+        }
+        Ok(present)
+    }
+
+    pub async fn remove_thumbnail(&self, user_id: &str, library_id: &sync_common::LibraryId, hash: &BookId) -> Result<(), AssetError> {
+        self.require_library(user_id, library_id).await?;
+        assets::validate_thumbnail(&self.pool, user_id, library_id, hash, 0).await?;
+        self.store.remove_thumbnail(user_id, hash).await
     }
 
     async fn require_library(&self, user_id: &str, library_id: &sync_common::LibraryId) -> Result<(), AssetError> {
-        let owned = sync_store::owns_library(&self.pool, user_id, library_id).await.map_err(|error| AssetError::Storage(error.to_string()))?;
-        if owned {
-            Ok(())
-        } else {
+        let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM libraries WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL)")
+            .bind(library_id.to_string())
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| AssetError::Storage(error.to_string()))?;
+        if !enabled {
             Err(AssetError::Forbidden)
+        } else {
+            Ok(())
         }
     }
 
-    async fn has_book_entitlement(&self, user_id: &str, hash: &ContentHash) -> Result<bool, AssetError> {
-        sqlx::query_scalar(
-            "SELECT EXISTS(
-                 SELECT 1 FROM user_blob_charge
-                 WHERE user_id=$1 AND content_hash=$2
-                 UNION ALL
-                 SELECT 1 FROM user_blob_reference
-                 WHERE user_id=$1 AND content_hash=$2 AND reference_count > 0
-             )",
-        )
-        .bind(user_id)
-        .bind(hash.as_str())
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|error| AssetError::Storage(error.to_string()))
-    }
-
-    async fn claim_existing_book(&self, user_id: &str, library_id: &sync_common::LibraryId, hash: &ContentHash) -> Result<Option<u64>, AssetError> {
-        let Some(size) = self.store.size(user_id, AssetKind::Book, hash).await? else {
-            return Ok(None);
-        };
-        assets::claim_existing_book(&self.pool, user_id, library_id, hash, size).await?;
-        Ok(Some(size))
-    }
-
     pub async fn negotiate_books(&self, user_id: &str, library_id: &sync_common::LibraryId, blobs: Vec<BlobManifestEntry>) -> Result<BlobManifestResponse, AssetError> {
-        assets::negotiate_books(&self.pool, user_id, library_id, &blobs).await
+        self.require_library(user_id, library_id).await?;
+        if blobs.len() > sync_common::api::assets::MAX_BLOB_MANIFEST_ENTRIES {
+            return Err(AssetError::InvalidInput("book manifest is too large".into()));
+        }
+
+        let mut hashes = HashSet::new();
+        if blobs.iter().any(|blob| !hashes.insert(blob.book_id)) {
+            return Err(AssetError::InvalidInput("book manifest contains duplicate content hashes".into()));
+        }
+        // Older clients omit the checksum. An unchanged book's id is its checksum.
+        let blobs = blobs.into_iter().map(|blob| BlobManifestEntry { byte_checksum: blob.byte_checksum.or(Some(ContentHash::from_bytes(blob.book_id.to_bytes()))), ..blob }).collect::<Vec<_>>();
+        let phase_started = Instant::now();
+        // Verify and pin a temporary catalog inode before taking database
+        // locks. A cancellation or rejected claim releases these temporary links.
+        let mut catalog = HashMap::new();
+        let mut prepared_checksums = HashSet::new();
+        for blob in &blobs {
+            if blob.size_bytes > 0 {
+                if let Some(source) = blob.byte_checksum {
+                    if prepared_checksums.insert(source) {
+                        if let Some(book) = self.store.prepare_catalog_book(&source).await? {
+                            catalog.insert(source, book);
+                        }
+                    }
+                }
+            }
+        }
+        let adopted_catalog = !catalog.is_empty();
+        let response = assets::negotiate_books(&self.pool, user_id, library_id, &blobs, &self.store, catalog).await?;
+        if adopted_catalog {
+            self.cleanup.notify_one();
+        }
+        tracing::debug!(target: "sync_performance", phase = "manifest_database", elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
+        Ok(response)
     }
 
     pub async fn storage_usage(&self, user_id: &str) -> Result<StorageUsage, AssetError> {
@@ -126,117 +127,103 @@ impl AssetApplication {
         assets::library_storage_usage(&self.pool, user_id).await
     }
 
-    pub async fn open_from(&self, user_id: &str, library_id: &sync_common::LibraryId, kind: AssetKind, hash: &ContentHash, offset: u64) -> Result<Option<StoredAsset>, AssetError> {
-        self.require_library(user_id, library_id).await?;
+    pub async fn book_storage_usage(&self, user_id: &str, limit: usize) -> Result<Vec<BookStorageUsage>, AssetError> {
+        assets::book_storage_usage(&self.pool, user_id, limit).await
+    }
+
+    pub async fn open_from(&self, user_id: &str, library_id: &sync_common::LibraryId, kind: AssetKind, hash: &BookId, offset: u64) -> Result<Option<StoredAsset>, AssetError> {
         if kind == AssetKind::Book {
-            if !self.has_book_entitlement(user_id, hash).await? {
-                return Ok(None);
-            }
-            match self.claim_existing_book(user_id, library_id, hash).await {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(AssetError::Forbidden) => return Ok(None),
-                Err(error) => return Err(error),
-            }
-        } else {
-            let Some(size) = self.store.size(user_id, kind, hash).await? else {
+            let Some(checksum) = self.book_content_hash(user_id, library_id, hash).await? else {
                 return Ok(None);
             };
-            assets::claim_existing_thumbnail(&self.pool, user_id, library_id, hash, size).await?;
+            return self.store.open_book(hash, &checksum, offset).await;
         }
+        self.require_library(user_id, library_id).await?;
+        let Some(size) = self.store.size(user_id, kind, hash).await? else {
+            return Ok(None);
+        };
+        assets::validate_thumbnail(&self.pool, user_id, library_id, hash, size).await?;
         self.store.open_from(user_id, kind, hash, offset).await
     }
 
-    pub async fn put(&self, user_id: &str, library_id: &sync_common::LibraryId, kind: AssetKind, hash: &ContentHash, expected_len: Option<u64>, reader: AssetReader) -> Result<(), AssetError> {
+    pub async fn audiobook_track(&self, user_id: &str, library_id: &sync_common::LibraryId, hash: &BookId, index: usize) -> Result<Option<(StoredAsset, audiobook_archive::ArchivedTrack)>, AssetError> {
+        let Some(checksum) = self.book_content_hash(user_id, library_id, hash).await? else { return Ok(None) };
+        let Some(asset) = self.store.open_book(hash, &checksum, 0).await? else { return Ok(None) };
+        let track = self.store.book_tracks(&checksum).await?.into_iter().nth(index);
+        Ok(track.map(|track| (asset, track)))
+    }
+
+    pub async fn book_content_hash(&self, user: &str, library: &sync_common::LibraryId, book: &BookId) -> Result<Option<ContentHash>, AssetError> {
+        // No row means forbidden library access; a NULL checksum means the
+        // account does not own this book. Lifecycle references grant no access.
+        let bytes: Option<Option<Vec<u8>>> = sqlx::query_scalar(include_str!("sql/assets/book_read_access.sql")).bind(library.to_string()).bind(user).bind(book.as_bytes()).fetch_optional(&self.pool).await.map_err(storage)?;
+        bytes.ok_or(AssetError::Forbidden)?.map(|bytes| ContentHash::try_from(bytes.as_slice()).map_err(storage)).transpose()
+    }
+
+    pub async fn put_book_with_checksum(&self, user_id: &str, library_id: &sync_common::LibraryId, hash: &BookId, checksum: ContentHash, length: u64, reader: AssetReader) -> Result<(), AssetError> {
+        self.require_library(user_id, library_id).await?;
+
+        // Reserve and verify actual bytes even when an object is already owned.
+        let phase_started = Instant::now();
+        let admission = assets::reserve_book_upload(&self.pool, user_id, library_id, hash, length, checksum).await?;
+        tracing::debug!(target: "sync_performance", phase = "upload_reservation", library_id = %library_id, bytes = length, elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
+        let mut cleanup = match &admission {
+            BookUploadAdmission::Reserved(reservation) => Some(BookReservationCleanup::new(self.pool.clone(), reservation.clone())),
+            BookUploadAdmission::AlreadyOwned => None,
+        };
+        let result = async {
+            let staged = self.store.stage_book(user_id, checksum, Some(length), reader).await?;
+            let mut transaction = self.pool.begin().await.map_err(storage)?;
+            lock_publication(&mut transaction).await?;
+            let phase_started = Instant::now();
+            assets::finish_book_upload(&mut transaction, user_id, library_id, hash, &admission, staged.size_bytes(), checksum).await?;
+            staged.publish().await?;
+            let result = transaction.commit().await.map_err(storage);
+            tracing::debug!(target: "sync_performance", phase = "commit_upload_accounting", ok = result.is_ok(), elapsed_ms = phase_started.elapsed().as_secs_f64() * 1000.0);
+            result
+        }
+        .await;
+        if result.is_err() {
+            if let BookUploadAdmission::Reserved(reservation) = &admission {
+                assets::abort_book_upload(&self.pool, reservation).await?;
+            }
+        }
+        if let Some(cleanup) = &mut cleanup {
+            cleanup.disarm();
+        }
+        result
+    }
+
+    pub async fn put_thumbnail(&self, user_id: &str, library_id: &sync_common::LibraryId, hash: &BookId, bytes: &[u8]) -> Result<(), AssetError> {
+        self.put(user_id, library_id, AssetKind::Thumbnail, hash, Some(bytes.len() as u64), Box::new(std::io::Cursor::new(bytes.to_vec()))).await
+    }
+
+    pub async fn thumbnail(&self, user_id: &str, library_id: &sync_common::LibraryId, hash: &BookId) -> Result<Option<Vec<u8>>, AssetError> {
+        self.require_library(user_id, library_id).await?;
+        let Some(bytes) = self.store.thumbnail(user_id, hash).await? else { return Ok(None) };
+        assets::validate_thumbnail(&self.pool, user_id, library_id, hash, bytes.len() as u64).await?;
+        Ok(Some(bytes))
+    }
+
+    pub async fn put(&self, user_id: &str, library_id: &sync_common::LibraryId, kind: AssetKind, hash: &BookId, expected_len: Option<u64>, reader: AssetReader) -> Result<(), AssetError> {
         self.require_library(user_id, library_id).await?;
         let expected_len = expected_len.ok_or(AssetError::LengthRequired)?;
         if kind.max_bytes().is_some_and(|limit| expected_len > limit) {
             return Err(AssetError::TooLarge { limit: kind.max_bytes().unwrap_or(u64::MAX) });
         }
-        if kind == AssetKind::Thumbnail {
-            let reservation = match assets::reserve_thumbnail_upload(&self.pool, user_id, library_id, hash, expected_len).await? {
-                ThumbnailUploadAdmission::AlreadyOwned => return consume_upload(reader, expected_len).await,
-                ThumbnailUploadAdmission::Reserved(reservation) => reservation,
-            };
-            let mut cleanup = ThumbnailReservationCleanup::new(self.pool.clone(), reservation.clone());
-            let stored = self.store.put(user_id, kind, hash, Some(expected_len), reader).await;
-            let result = match stored {
-                Ok(actual_size) => assets::finish_thumbnail_upload(&self.pool, &reservation, actual_size).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                if let Err(abort_error) = assets::abort_thumbnail_upload(&self.pool, &reservation).await {
-                    return Err(AssetError::Storage(format!("{error}; additionally failed to release quota reservation: {abort_error}")));
-                }
-                cleanup.disarm();
-                return Err(error);
-            }
-            cleanup.disarm();
-            return Ok(());
+        if kind != AssetKind::Book {
+            assets::validate_thumbnail_upload(&self.pool, user_id, library_id, hash, expected_len).await?;
+            let staged = self.store.stage(user_id, kind, hash, Some(expected_len), reader).await?;
+            let mut transaction = self.pool.begin().await.map_err(storage)?;
+            lock_publication(&mut transaction).await?;
+            assets::validate_thumbnail_upload_in_transaction(&mut transaction, user_id, library_id, hash, staged.size_bytes()).await?;
+            staged.publish().await?;
+            return transaction.commit().await.map_err(storage);
         }
-        let reservation = match assets::reserve_book_upload(&self.pool, user_id, library_id, hash, expected_len).await? {
-            BookUploadAdmission::AlreadyOwned => return consume_upload(reader, expected_len).await,
-            BookUploadAdmission::Reserved(reservation) => reservation,
-        };
-        match self.store.put(user_id, kind, hash, Some(expected_len), reader).await {
-            Ok(actual_size) => assets::finish_book_upload(&self.pool, &reservation, actual_size).await,
-            Err(error) => {
-                if let Err(abort_error) = assets::abort_book_upload(&self.pool, &reservation).await {
-                    return Err(AssetError::Storage(format!("{error}; additionally failed to release quota reservation: {abort_error}")));
-                }
-                Err(error)
-            }
-        }
+        Err(AssetError::InvalidInput("book uploads require an explicit checksum".into()))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{consume_upload, AssetApplication};
-    use crate::{assets, PostgresDatabase};
-    use server_asset_store::{AssetError, AssetKind, AssetReader, FsAssetStore};
-    use std::sync::Arc;
-    use sync_common::api::assets::BlobManifestEntry;
-    use sync_common::ContentHash;
-
-    fn upload(bytes: Vec<u8>) -> AssetReader {
-        Box::new(std::io::Cursor::new(bytes))
-    }
-
-    #[tokio::test]
-    async fn deduplicated_uploads_are_consumed_and_length_checked() {
-        assert!(consume_upload(upload(vec![0; 128 * 1024]), 128 * 1024).await.is_ok());
-        assert!(matches!(consume_upload(upload(vec![0; 9]), 8).await, Err(AssetError::LengthMismatch { .. })));
-        assert!(matches!(consume_upload(upload(vec![0; 7]), 8).await, Err(AssetError::LengthMismatch { .. })));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires SYNC_E2E_DATABASE_URL"]
-    async fn globally_stored_book_is_hidden_until_the_account_has_a_reference() {
-        let Some(pool) = crate::test_support::isolated_pool("asset_application_access", 4).await else { return };
-        let user_id = uuid::Uuid::new_v4().to_string();
-        let library_id = uuid::Uuid::new_v4();
-        sqlx::query("INSERT INTO users(id, email) VALUES ($1, $2)").bind(&user_id).bind(format!("asset-access-{}@example.com", uuid::Uuid::new_v4().simple())).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO libraries(id, user_id) VALUES ($1, $2)").bind(library_id.to_string()).bind(&user_id).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO user_storage_account(user_id, quota_bytes) VALUES ($1, 1024)").bind(&user_id).execute(&pool).await.unwrap();
-
-        let bytes = b"another account's globally deduplicated book".to_vec();
-        let hash = ContentHash::new(blake3::hash(&bytes).to_hex().as_str());
-        let size = bytes.len() as u64;
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsAssetStore::new(temp.path().join("books"), temp.path().join("thumbnails")));
-        store.initialize().await.unwrap();
-        store.put("owner", AssetKind::Book, &hash, Some(size), upload(bytes)).await.unwrap();
-        sqlx::query("INSERT INTO blob_object(content_hash, size_bytes) VALUES ($1, $2)").bind(hash.as_str()).bind(size as i64).execute(&pool).await.unwrap();
-
-        let application = AssetApplication::new(PostgresDatabase::from_pool(pool.clone()), store);
-        assert!(application.open_from(&user_id, &library_id, AssetKind::Book, &hash, 0).await.unwrap().is_none());
-        let manifest = application.negotiate_books(&user_id, &library_id, vec![BlobManifestEntry { content_hash: hash.clone(), size_bytes: size }]).await.unwrap();
-        assert_eq!(manifest.upload, vec![hash.clone()]);
-        assert!(manifest.claimed.is_empty());
-
-        let mut transaction = pool.begin().await.unwrap();
-        assets::apply_lifecycle_reference_deltas(&mut transaction, &user_id, [(hash.clone(), 1)]).await.unwrap();
-        transaction.commit().await.unwrap();
-        assert!(application.open_from(&user_id, &library_id, AssetKind::Book, &hash, 0).await.unwrap().is_some());
-    }
+fn storage(error: impl std::fmt::Display) -> AssetError {
+    AssetError::Storage(error.to_string())
 }

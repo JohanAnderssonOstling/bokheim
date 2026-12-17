@@ -1,60 +1,70 @@
-name: Sync PostgreSQL E2E
+name: Shared release tests (own runner)
 
+# Never execute untrusted pull requests automatically on the private runner.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/sync-e2e.yml"
-      - "client/backend/**"
-      - "servers/sync/**"
-      - "shared/account-contract/**"
-      - "shared/protocol-test-support/**"
-      - "shared/sync-common/**"
-      - "shared/wire/**"
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/sync-e2e.yml"
-      - "client/backend/**"
-      - "servers/sync/**"
-      - "shared/account-contract/**"
-      - "shared/protocol-test-support/**"
-      - "shared/sync-common/**"
-      - "shared/wire/**"
+  workflow_call:
 
 permissions:
   contents: read
+  statuses: write
+
+concurrency:
+  group: shared-tests-${{ github.sha }}-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  sync-e2e:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_DB: sync_e2e
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d sync_e2e"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+  shared-tests:
+    runs-on: [self-hosted, linux, x64, bokheim-shared]
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: bokheim
     env:
-      SYNC_E2E_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sync_e2e
+      RUSTC_BOOTSTRAP: '1'
       CARGO_TERM_COLOR: always
-
+      GH_TOKEN: ${{ github.token }}
+      REPORT_REPOSITORY: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust
+      - uses: actions/checkout@v6
+        with:
+          path: bokheim
+      # Shared release inputs are loaded from the checked-out source.
+      - name: Load release configuration
+        shell: python {0}
+        env:
+          BOKHEIM_UPDATE_PUBLIC_KEY_HEX: ${{ vars.BOKHEIM_UPDATE_PUBLIC_KEY_HEX }}
+          BOKHEIM_UPDATE_KEY_ID: ${{ vars.BOKHEIM_UPDATE_KEY_ID }}
+          BOKHEIM_UPDATE_ENDPOINT: ${{ vars.BOKHEIM_UPDATE_ENDPOINT }}
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          rustup default 1.95.0
-
-      - name: Run synchronization E2E suite
-        run: client/backend/tests/run_sync_e2e.sh
+          import os, subprocess, sys
+          from pathlib import Path
+          source = Path(os.environ['GITHUB_WORKSPACE']) / 'bokheim'
+          subprocess.run([sys.executable, str(source / 'scripts/ci/release_config.py'), '--github-env'], check=True)
+      - uses: actions/checkout@v6
+        with:
+          repository: JohanAnderssonOstling/GPUI-Fork
+          ref: ${{ env.GPUI_FORK_REF }}
+          path: GPUI-Fork
+      - uses: actions/checkout@v6
+        with:
+          repository: JohanAnderssonOstling/HtmlEngine
+          ref: ${{ env.HTML_ENGINE_REF }}
+          path: HtmlEngine
+      - uses: actions/checkout@v6
+        with:
+          repository: JohanAnderssonOstling/HtmlViewCore
+          ref: ${{ env.HTML_VIEW_CORE_REF }}
+          path: HtmlViewCore
+      - name: Install configured Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Run shared suite and report this commit
+        run: |
+          # Independent platform runs reuse a successful result for this exact SHA.
+          if python3 scripts/ci/require-shared-tests.py "$REPORT_REPOSITORY" "$GITHUB_SHA"; then
+            exit 0
+          fi
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/bokheim/target"
+          export SYNC_E2E_BACKEND_TARGET_DIR="$CARGO_TARGET_DIR"
+          export SYNC_E2E_SERVER_TARGET_DIR="$GITHUB_WORKSPACE/bokheim/servers/sync/target"
+          python3 scripts/ci/shared-tests.py --report "$REPORT_REPOSITORY"

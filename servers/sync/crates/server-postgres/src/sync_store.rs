@@ -1,75 +1,46 @@
-use crate::sync::LibraryUpsertOutcome;
-use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
+use crate::sync::{LibraryNameOutcome, SyncError, internal};
+use account_contract::LibraryDefinition;
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
-use sync_common::api::libraries::{LibrarySummary, UpsertLibraryRequest};
-use sync_common::StateCell;
-use sync_common::{ContentHash, LibraryId, LibraryRevision, MutationId, MutationRejection, MutationRejectionReason, ReplicaId, ReplicaSeq, ServerMutation, SyncCursor, UnixMillis, WireMutation, MAX_PULL_CHANGES};
+use sync_common::StateAddress;
+use sync_common::StateKey;
+use sync_common::{
+    BookId, ConflictRank, LibraryId, LibraryRevision, MAX_PULL_BATCH_BYTES, MutationRejection, MutationRejectionReason, OpaquePublication, ReplicaId, ReplicaSeq, STATE_DELIVERY_OVERHEAD_BYTES, StateDelivery, SyncCursor, SyncGeneration,
+    UnixMillis, VersionKey,
+};
 
-const FETCH_PAGE_SQL: &str = include_str!("sql/sync/fetch_page.sql");
-const FETCH_READING_POSITION_PAGE_SQL: &str = include_str!("sql/sync/fetch_reading_position_page.sql");
+const FETCH_LIFECYCLE_PAGE_SQL: &str = include_str!("sql/sync/fetch_lifecycle_page.sql");
+const FETCH_FIELD_PAGE_SQL: &str = include_str!("sql/sync/fetch_field_page.sql");
 
-pub(super) async fn list_libraries(pool: &PgPool, user_id: &str) -> Result<Vec<LibrarySummary>, sqlx::Error> {
+pub(super) async fn list_libraries(pool: &PgPool, user_id: &str) -> Result<Vec<LibraryDefinition>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (String, String)>(include_str!("sql/sync/list_libraries.sql")).bind(user_id).fetch_all(pool).await?;
-    rows.into_iter().map(|(id, name)| Ok(LibrarySummary { library_id: LibraryId::parse_str(&id).map_err(decode_err)?, library_name: name })).collect()
+    rows.into_iter().map(|(id, name)| Ok(LibraryDefinition { library_id: LibraryId::parse_str(&id).map_err(decode_err)?, library_name: name })).collect()
 }
 
-pub(super) async fn upsert_library(pool: &PgPool, user_id: &str, request: &UpsertLibraryRequest) -> Result<Option<LibraryUpsertOutcome>, sqlx::Error> {
+fn library_outcome((id, name, changed): (String, String, bool)) -> Result<LibraryNameOutcome, sqlx::Error> {
+    Ok(LibraryNameOutcome { library: LibraryDefinition { library_id: LibraryId::parse_str(&id).map_err(decode_err)?, library_name: name }, changed })
+}
+
+pub(super) async fn create_library(pool: &PgPool, user_id: &str, request: &LibraryDefinition) -> Result<Option<LibraryNameOutcome>, sqlx::Error> {
     let library_id = request.library_id.to_string();
-    let row = sqlx::query_as::<_, (String, String, bool)>(include_str!("sql/sync/upsert_library.sql")).bind(library_id).bind(user_id).bind(&request.library_name).fetch_optional(pool).await?;
-    row.map(|(id, name, changed)| Ok(LibraryUpsertOutcome { library: LibrarySummary { library_id: LibraryId::parse_str(&id).map_err(decode_err)?, library_name: name }, changed })).transpose()
-}
-
-pub(super) async fn ensure_library(pool: &PgPool, user_id: &str, library_id: &LibraryId) -> Result<bool, sqlx::Error> {
-    let library_id = library_id.to_string();
-    if let Some(owner) = sqlx::query_scalar::<_, String>(include_str!("sql/sync/get_library_owner.sql")).bind(&library_id).fetch_optional(pool).await? {
-        return Ok(owner == user_id);
+    let mut row = sqlx::query_as::<_, (String, String, bool)>(include_str!("sql/sync/create_library.sql")).bind(&library_id).bind(user_id).bind(&request.library_name).fetch_optional(pool).await?;
+    // A conflicting insert may commit after the INSERT snapshot was taken.
+    if row.is_none() {
+        row = sqlx::query_as::<_, (String, String, bool)>("SELECT id, name, FALSE FROM libraries WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL").bind(&library_id).bind(user_id).fetch_optional(pool).await?;
     }
-    let owner = sqlx::query_scalar::<_, String>(include_str!("sql/sync/ensure_library.sql")).bind(&library_id).bind(user_id).fetch_optional(pool).await?;
-    Ok(owner.as_deref() == Some(user_id))
+    row.map(library_outcome).transpose()
 }
 
-pub(super) async fn owns_library(pool: &PgPool, user_id: &str, library_id: &LibraryId) -> Result<bool, sqlx::Error> {
-    let library_id = library_id.to_string();
-    Ok(sqlx::query_scalar::<_, bool>(include_str!("sql/sync/owns_library.sql")).bind(library_id).bind(user_id).fetch_one(pool).await?)
-}
-
-pub(super) async fn missing_state_cells(pool: &PgPool, library_id: &LibraryId, cells: &[StateCell]) -> Result<Vec<StateCell>, sqlx::Error> {
-    if cells.is_empty() {
-        return Ok(Vec::new());
-    }
-    let kinds = cells.iter().map(|cell| cell.kind.clone()).collect::<Vec<_>>();
-    let keys = cells.iter().map(|cell| cell.entity_key.clone()).collect::<Vec<_>>();
-    let subkeys = cells.iter().map(|cell| cell.entity_subkey.clone()).collect::<Vec<_>>();
-    let rows = sqlx::query(
-        "WITH requested(kind, entity_key, entity_subkey) AS (
-             SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[])
-         )
-         SELECT requested.kind, requested.entity_key, requested.entity_subkey
-         FROM requested
-         WHERE NOT EXISTS (
-             SELECT 1 FROM sync_state
-             WHERE library_id=$1 AND sync_state.kind=requested.kind
-               AND sync_state.entity_key=requested.entity_key
-               AND sync_state.entity_subkey=requested.entity_subkey
-         ) AND NOT EXISTS (
-             SELECT 1 FROM sync_reading_state
-             WHERE library_id=$1 AND sync_reading_state.kind=requested.kind
-               AND sync_reading_state.entity_key=requested.entity_key
-               AND sync_reading_state.entity_subkey=requested.entity_subkey
-         )",
-    )
-    .bind(library_id.to_string())
-    .bind(kinds)
-    .bind(keys)
-    .bind(subkeys)
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter().map(|row| Ok(StateCell { kind: row.try_get("kind")?, entity_key: row.try_get("entity_key")?, entity_subkey: row.try_get("entity_subkey")? })).collect()
+pub(super) async fn rename_library(pool: &PgPool, user_id: &str, request: &LibraryDefinition) -> Result<Option<LibraryNameOutcome>, sqlx::Error> {
+    let library_id = request.library_id.to_string();
+    let row = sqlx::query_as::<_, (String, String, bool)>(include_str!("sql/sync/rename_library.sql")).bind(library_id).bind(user_id).bind(&request.library_name).fetch_optional(pool).await?;
+    row.map(library_outcome).transpose()
 }
 
 pub(super) struct InsertChangesResult {
-    pub accepted: Vec<MutationId>,
+    pub accepted: Vec<ReplicaSeq>,
     pub rejected: Vec<MutationRejection>,
 }
 
@@ -77,151 +48,220 @@ pub(super) fn server_now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis() as u64).unwrap_or(0)
 }
 
-pub(super) fn storage_rejection(change: &WireMutation, server_now_ms: u64) -> Option<MutationRejectionReason> {
-    if change.changed_at > server_now_ms.saturating_add(sync_common::MAX_LWW_FUTURE_SKEW_MS) {
-        return Some(MutationRejectionReason::TimestampTooFarFuture);
-    }
-    // The service never decodes `value`, so a lifecycle mutation's declared
-    // reference is its only statement about whether the book's bytes are still
-    // held. Admitting one without it stores an undeclared presence that the
-    // quota ledger cannot interpret. Declaring `present: false` is how a client
-    // says "no blob", so requiring the field costs it nothing.
-    if change.kind == sync_common::mutation_kind::BOOK_LIFECYCLE && change.blob_reference.is_none() {
-        return Some(MutationRejectionReason::InvalidPayload);
+pub(super) fn storage_rejection(change: &OpaquePublication) -> Option<MutationRejectionReason> {
+    // The quota ledger charges a lifecycle's book, so it must be named and be
+    // the book's own.
+    if change.state.value.address.kind == "book_lifecycle" {
+        let identity = change.state.value.address.entity_key.book();
+        if identity.is_none() || identity != change.state.value.book || !change.state.value.address.entity_subkey.is_empty() {
+            return Some(MutationRejectionReason::InvalidPayload);
+        }
     }
     None
 }
 
-pub(super) fn supports_atomic_singleton(change: &WireMutation) -> bool {
-    change.kind == sync_common::mutation_kind::READING_POSITION
-}
-
 #[derive(Debug)]
 struct StoredLifecycleReference {
-    /// `None` is an undeclared presence, not corruption: rows written before a
-    /// lifecycle declaration was mandatory have it. It must decode, or that one
-    /// cell answers every later exchange for its library with an internal
-    /// error. Absent means the cell holds no reference to release.
-    present: Option<bool>,
-    content_hash: Option<String>,
+    book_id: Option<Vec<u8>>,
     changed_at: i64,
     version_rank: i16,
     replica_id: String,
     replica_seq: i64,
-    event_id: String,
 }
 
 fn decode_lifecycle_reference(row: PgRow) -> Result<StoredLifecycleReference, sqlx::Error> {
     Ok(StoredLifecycleReference {
-        present: row.try_get("present").map_err(decode_err)?,
-        content_hash: row.try_get("content_hash").map_err(decode_err)?,
+        book_id: row.try_get("content_hash").map_err(decode_err)?,
         changed_at: row.try_get("changed_at").map_err(decode_err)?,
         version_rank: row.try_get("version_rank").map_err(decode_err)?,
         replica_id: row.try_get("replica_id").map_err(decode_err)?,
         replica_seq: row.try_get("replica_seq").map_err(decode_err)?,
-        event_id: row.try_get("event_id").map_err(decode_err)?,
     })
 }
 
-fn lifecycle_batch_order(change: &WireMutation) -> (UnixMillis, u8, u64, MutationId) {
-    (change.changed_at, change.conflict_rank, change.replica_seq.get(), change.mutation_id)
+/// All writes share the library lock held by the caller. Resolve lifecycle
+/// first, remove retired fields, then admit ordinary updates against that final
+/// existence state. Ignored updates are acknowledged so offline clients drain.
+pub(super) async fn insert_changes(tx: &mut Transaction<'_, Postgres>, user_id: &str, library_id: &LibraryId, replica_id: &ReplicaId, changes: &[OpaquePublication]) -> Result<InsertChangesResult, sqlx::Error> {
+    let lifecycles = changes.iter().filter(|c| c.state.value.address.kind == "book_lifecycle").collect::<Vec<_>>();
+    // Other devices must be able to open every book they see, so a book
+    // becomes visible only once this library holds its file.
+    let books = lifecycles.iter().filter(|c| c.state.version.conflict_rank != ConflictRank::Purge).filter_map(|c| c.state.value.book.map(|book| book.as_bytes().to_vec())).collect::<Vec<_>>();
+    let claimed: HashSet<Vec<u8>> = sqlx::query_scalar::<_, Vec<u8>>("SELECT content_hash FROM library_blob_claim WHERE library_id=$1 AND content_hash=ANY($2)").bind(library_id.to_string()).bind(&books).fetch_all(&mut **tx).await?.into_iter().collect();
+    let (lifecycles, missing): (Vec<_>, Vec<_>) =
+        lifecycles.into_iter().partition(|c| c.state.version.conflict_rank == ConflictRank::Purge || c.state.value.book.is_none_or(|book| claimed.contains(book.as_bytes())));
+    let mut result = insert_admitted_changes(tx, user_id, library_id, replica_id, &lifecycles).await?;
+    result.rejected.extend(missing.iter().map(|c| MutationRejection { publisher_seq: c.publisher_seq, reason: MutationRejectionReason::BookFileMissing }));
+    let lifecycles = lifecycles.into_iter().chain(missing).collect::<Vec<_>>();
+    // Purge removes every field owned by the book.
+    // A stale purge does nothing because these queries inspect the LWW winner.
+    if !lifecycles.is_empty() {
+        sqlx::query(
+            "DELETE FROM sync_state field USING sync_state lifecycle
+             WHERE lifecycle.library_id=$1 AND lifecycle.kind='book_lifecycle' AND lifecycle.entity_subkey=''
+               AND lifecycle.entity_key=ANY($2) AND lifecycle.version_rank=2
+               AND field.library_id=lifecycle.library_id AND field.kind<>'book_lifecycle' AND field.content_hash=lifecycle.entity_key",
+        )
+        .bind(library_id.to_string())
+        .bind(lifecycles.iter().map(|c| c.state.value.address.entity_key.as_bytes().to_vec()).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?;
+    }
+    // A losing purge has already removed the sender's entire local book.
+    // Redeliver all surviving fields, even those behind its cursor. Preserve
+    // the canonical value/version; only delivery revisions advance. The caller
+    // still holds the library lock, including the field update.
+    let purged = lifecycles.iter().filter(|c| c.state.version.conflict_rank == ConflictRank::Purge && result.accepted.contains(&c.publisher_seq)).map(|c| c.state.value.address.entity_key.as_bytes().to_vec()).collect::<Vec<_>>();
+    if !purged.is_empty() {
+        sqlx::query(
+            "UPDATE sync_state field SET server_seq=nextval('sync_server_sequence')
+             FROM sync_state lifecycle
+             WHERE lifecycle.library_id=$1 AND lifecycle.kind='book_lifecycle' AND lifecycle.entity_subkey=''
+               AND lifecycle.entity_key=ANY($2) AND lifecycle.version_rank<>2
+               AND field.library_id=lifecycle.library_id AND field.kind<>'book_lifecycle' AND field.content_hash=lifecycle.entity_key",
+        )
+        .bind(library_id.to_string())
+        .bind(&purged)
+        .execute(&mut **tx)
+        .await?;
+    }
+    let mut fields = Vec::new();
+    let owners = changes.iter().filter_map(|c| c.state.value.book.map(|book| book.as_bytes().to_vec())).collect::<Vec<_>>();
+    let existing: HashSet<Vec<u8>> = sqlx::query_scalar::<_, Vec<u8>>("SELECT entity_key FROM sync_state WHERE library_id=$1 AND kind='book_lifecycle' AND entity_subkey='' AND version_rank<>2 AND entity_key=ANY($2)")
+        .bind(library_id.to_string())
+        .bind(owners)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
+    for change in changes.iter().filter(|c| c.state.value.address.kind != "book_lifecycle") {
+        if let Some(reason) = storage_rejection(change) {
+            result.rejected.push(MutationRejection { publisher_seq: change.publisher_seq, reason });
+            continue;
+        }
+        let owner = change.state.value.book;
+        if owner.as_ref().is_some_and(|hash| !existing.contains(hash.as_bytes())) {
+            let failed_creation = lifecycles.iter().filter(|c| c.state.value.address.entity_key.book() == owner).find_map(|c| result.rejected.iter().find(|r| r.publisher_seq == c.publisher_seq).map(|r| r.reason));
+            if let Some(reason) = failed_creation {
+                result.rejected.push(MutationRejection { publisher_seq: change.publisher_seq, reason });
+            } else {
+                result.accepted.push(change.publisher_seq);
+            }
+        } else {
+            fields.push(change);
+        }
+    }
+    let inserted = insert_admitted_changes(tx, user_id, library_id, replica_id, &fields).await?;
+    result.accepted.extend(inserted.accepted);
+    result.rejected.extend(inserted.rejected);
+    let accepted = result.accepted.into_iter().collect::<HashSet<_>>();
+    result.accepted = changes.iter().filter(|c| accepted.contains(&c.publisher_seq)).map(|c| c.publisher_seq).collect();
+    Ok(result)
 }
 
-/// Stores opaque wire rows. The only routing knowledge is that reading state
-/// belongs to the hot table; cold kinds need no server-side enum arm.
-pub(super) async fn insert_changes(tx: &mut Transaction<'_, Postgres>, user_id: &str, library_id: &LibraryId, replica_id: &ReplicaId, changes: &[WireMutation]) -> Result<InsertChangesResult, sqlx::Error> {
+/// Stores borrowed publications as opaque rows without copying payload buffers.
+async fn insert_admitted_changes(tx: &mut Transaction<'_, Postgres>, user_id: &str, library_id: &LibraryId, _replica_id: &ReplicaId, changes: &[&OpaquePublication]) -> Result<InsertChangesResult, sqlx::Error> {
+    if changes.is_empty() {
+        return Ok(InsertChangesResult { accepted: Vec::new(), rejected: Vec::new() });
+    }
     let now = server_now_ms();
-    let (accepted, rejected): (Vec<_>, Vec<_>) = changes.iter().partition(|change| storage_rejection(change, now).is_none());
-    let rejected = rejected.into_iter().map(|change| MutationRejection { mutation_id: change.mutation_id, reason: storage_rejection(change, now).expect("partitioned rejection") }).collect::<Vec<_>>();
+    let (accepted, rejected): (Vec<_>, Vec<_>) = changes.iter().copied().partition(|change| storage_rejection(change).is_none());
+    let rejected = rejected.into_iter().map(|change| MutationRejection { publisher_seq: change.publisher_seq, reason: storage_rejection(change).expect("partitioned rejection") }).collect::<Vec<_>>();
+    let versions = accepted
+        .iter()
+        .map(|change| {
+            let mut version = change.state.version.clone();
+            if version.changed_at > now.saturating_add(sync_common::MAX_LWW_FUTURE_SKEW_MS) {
+                version.changed_at = now;
+            }
+            version
+        })
+        .collect::<Vec<_>>();
 
     // The server reads only declared lifecycle facts. It never decodes the
     // opaque value to maintain quota references.
     let mut lifecycle_deltas = Vec::new();
-    let mut lifecycle_winners = HashMap::<(&str, &str, &str), &WireMutation>::new();
-    for change in accepted.iter().copied().filter(|change| change.kind == sync_common::mutation_kind::BOOK_LIFECYCLE) {
-        let cell = (change.kind.as_str(), change.entity_key.as_str(), change.entity_subkey.as_str());
+    let mut lifecycle_winners = HashMap::<(&str, &StateKey, &str), usize>::new();
+    for (index, change) in accepted.iter().enumerate().filter(|(_, change)| change.state.value.address.kind == "book_lifecycle") {
+        let cell = (change.state.value.address.kind.as_str(), &change.state.value.address.entity_key, change.state.value.address.entity_subkey.as_str());
         lifecycle_winners
             .entry(cell)
             .and_modify(|winner| {
-                if lifecycle_batch_order(change) > lifecycle_batch_order(winner) {
-                    *winner = change;
+                if versions[index] > versions[*winner] {
+                    *winner = index;
                 }
             })
-            .or_insert(change);
+            .or_insert(index);
     }
-    let incoming_replica_id = replica_id.to_string();
-    for change in lifecycle_winners.into_values() {
-        let existing = sqlx::query(include_str!("sql/sync/get_lifecycle_reference_state.sql"))
-            .bind(library_id.to_string())
-            .bind(&change.entity_key)
-            .bind(&change.entity_subkey)
-            .fetch_optional(&mut **tx)
-            .await?
-            .map(decode_lifecycle_reference)
-            .transpose()?;
-        let incoming_event_id = change.mutation_id.to_string();
-        let incoming = (i64::try_from(change.changed_at).map_err(decode_err)?, change.conflict_rank as i16, incoming_replica_id.as_str(), change.replica_seq.get() as i64, incoming_event_id.as_str());
-        let wins = existing.as_ref().is_none_or(|stored| incoming > (stored.changed_at, stored.version_rank, stored.replica_id.as_str(), stored.replica_seq, stored.event_id.as_str()));
+    let keys = lifecycle_winners.values().map(|index| accepted[*index].state.value.address.entity_key.as_bytes().to_vec()).collect::<Vec<_>>();
+    let mut existing_states = HashMap::new();
+    if !keys.is_empty() {
+        for row in sqlx::query(include_str!("sql/sync/get_lifecycle_reference_state.sql")).bind(library_id.to_string()).bind(&keys).fetch_all(&mut **tx).await? {
+            let key: Vec<u8> = row.try_get("entity_key")?;
+            let subkey: String = row.try_get("entity_subkey")?;
+            existing_states.insert((key, subkey), decode_lifecycle_reference(row)?);
+        }
+    }
+    let mut released_claims = Vec::new();
+    for index in lifecycle_winners.into_values() {
+        let change = accepted[index];
+        let address = &change.state.value.address;
+        let existing = existing_states.remove(&(address.entity_key.as_bytes().to_vec(), address.entity_subkey.clone()));
+        let incoming = &versions[index];
+        let wins = match existing.as_ref() {
+            None => true,
+            Some(stored) => {
+                let stored_replica = ReplicaId::parse_str(&stored.replica_id).map_err(decode_err)?;
+                let stored_changed_at = u64::try_from(stored.changed_at).map_err(decode_err)?;
+                let stored_rank = ConflictRank::try_from(u8::try_from(stored.version_rank).map_err(decode_err)?).map_err(decode_err)?;
+                let stored_seq = ReplicaSeq::new(u64::try_from(stored.replica_seq).map_err(decode_err)?).map_err(decode_err)?;
+                incoming > &VersionKey::new(stored_changed_at, stored_rank, stored_replica, stored_seq)
+            }
+        };
         if !wins {
             continue;
         }
-        if let Some(hash) = existing.as_ref().filter(|stored| stored.present == Some(true)).and_then(|stored| stored.content_hash.as_ref()) {
-            lifecycle_deltas.push((ContentHash::new(hash), -1));
+        // A lifecycle holds its book's bytes unless it is a purge.
+        let held = change.state.value.book.filter(|_| change.state.version.conflict_rank != ConflictRank::Purge);
+        if let Some(hash) = existing.as_ref().filter(|stored| stored.version_rank != i16::from(u8::from(ConflictRank::Purge))).and_then(|stored| stored.book_id.as_ref()) {
+            lifecycle_deltas.push((BookId::try_from(hash.as_slice()).map_err(decode_err)?, -1));
+            if !held.is_some_and(|next| next.as_bytes() == hash) {
+                released_claims.push(hash.clone());
+            }
         }
-        if let Some(hash) = change.blob_reference.as_ref().filter(|reference| reference.present).and_then(|reference| reference.content_hash.clone()) {
+        if let Some(hash) = held {
             lifecycle_deltas.push((hash, 1));
         }
     }
-    crate::assets::apply_lifecycle_reference_deltas(tx, user_id, lifecycle_deltas).await?;
-
-    for (table, rows) in [
-        ("sync_state", accepted.iter().copied().filter(|change| change.kind != sync_common::mutation_kind::READING_POSITION).collect::<Vec<_>>()),
-        ("sync_reading_state", accepted.iter().copied().filter(|change| change.kind == sync_common::mutation_kind::READING_POSITION).collect::<Vec<_>>()),
-    ] {
-        if rows.is_empty() {
-            continue;
-        }
-        let kinds = rows.iter().map(|change| change.kind.clone()).collect::<Vec<_>>();
-        let keys = rows.iter().map(|change| change.entity_key.clone()).collect::<Vec<_>>();
-        let subkeys = rows.iter().map(|change| change.entity_subkey.clone()).collect::<Vec<_>>();
-        let values = rows.iter().map(|change| change.value.clone()).collect::<Vec<_>>();
-        let present = rows.iter().map(|change| change.blob_reference.as_ref().map(|reference| reference.present)).collect::<Vec<_>>();
-        let hashes = rows.iter().map(|change| change.blob_reference.as_ref().and_then(|reference| reference.content_hash.as_ref()).map(|hash| hash.as_str().to_owned())).collect::<Vec<_>>();
-        let changed = rows.iter().map(|change| i64::try_from(change.changed_at)).collect::<Result<Vec<_>, _>>().map_err(decode_err)?;
-        let sequences = rows.iter().map(|change| change.replica_seq.get() as i64).collect::<Vec<_>>();
-        let ranks = rows.iter().map(|change| change.conflict_rank as i16).collect::<Vec<_>>();
-        let events = rows.iter().map(|change| change.mutation_id.to_string()).collect::<Vec<_>>();
-        let statement = include_str!("sql/sync/upsert_state_batch.sql").replace("{{TABLE}}", table);
-        sqlx::query(&statement)
-            .bind(library_id.to_string())
-            .bind(kinds)
-            .bind(keys)
-            .bind(subkeys)
-            .bind(values)
-            .bind(present)
-            .bind(hashes)
-            .bind(changed)
-            .bind(sequences)
-            .bind(ranks)
-            .bind(events)
-            .bind(replica_id.to_string())
-            .execute(&mut **tx)
-            .await?;
+    if !released_claims.is_empty() {
+        sqlx::query("DELETE FROM library_blob_claim WHERE library_id=$1 AND content_hash=ANY($2)").bind(library_id.to_string()).bind(&released_claims).execute(&mut **tx).await?;
     }
-    Ok(InsertChangesResult { accepted: accepted.into_iter().map(|change| change.mutation_id).collect(), rejected })
+    if !lifecycle_deltas.is_empty() {
+        crate::assets::apply_lifecycle_reference_deltas(tx, user_id, lifecycle_deltas).await?;
+    }
+
+    {
+        let rows = &accepted;
+        if rows.is_empty() {
+            return Ok(InsertChangesResult { accepted: Vec::new(), rejected });
+        }
+        let kinds = rows.iter().map(|change| change.state.value.address.kind.clone()).collect::<Vec<_>>();
+        let keys = rows.iter().map(|change| change.state.value.address.entity_key.as_bytes().to_vec()).collect::<Vec<_>>();
+        let subkeys = rows.iter().map(|change| change.state.value.address.entity_subkey.clone()).collect::<Vec<_>>();
+        let values = rows.iter().map(|change| change.state.value.bytes.as_slice()).collect::<Vec<_>>();
+        let books = rows.iter().map(|change| change.state.value.book.map(|book| book.as_bytes().to_vec())).collect::<Vec<_>>();
+        let changed = versions.iter().map(|version| i64::try_from(version.changed_at)).collect::<Result<Vec<_>, _>>().map_err(decode_err)?;
+        let sequences = versions.iter().map(|version| i64::try_from(version.replica_seq.get())).collect::<Result<Vec<_>, _>>().map_err(decode_err)?;
+        let ranks = rows.iter().map(|change| i16::from(u8::from(change.state.version.conflict_rank))).collect::<Vec<_>>();
+        let replicas = versions.iter().map(|version| version.replica_id.to_string()).collect::<Vec<_>>();
+        let statement = include_str!("sql/sync/upsert_state_batch.sql");
+        sqlx::query(statement).bind(library_id.to_string()).bind(kinds).bind(keys).bind(subkeys).bind(values).bind(books).bind(changed).bind(sequences).bind(ranks).bind(replicas).execute(&mut **tx).await?;
+    }
+    Ok(InsertChangesResult { accepted: accepted.into_iter().map(|change| change.publisher_seq).collect(), rejected })
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum FetchChangesError {
-    #[error(transparent)]
-    Database(#[from] sqlx::Error),
-    #[error("client cursor is ahead of server state")]
-    CursorAhead,
-    #[error("corrupt stored state at revision {revision}: {reason}")]
-    CorruptStoredEvent { revision: i64, reason: &'static str },
-}
 pub(super) struct FetchChangesPage {
-    pub changes: Vec<ServerMutation>,
+    pub changes: Vec<StateDelivery>,
     pub next_cursor: SyncCursor,
     pub has_more: bool,
 }
@@ -242,364 +282,154 @@ fn revision(value: Option<LibraryRevision>) -> i64 {
     value.map(|revision| i64::try_from(revision.get()).unwrap_or(i64::MAX)).unwrap_or(0)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PullHeads {
-    reading: i64,
-    state: i64,
+/// A cursor is valid at or below the committed head, with its field component
+/// never past its lifecycle component.
+fn cursor_is_ahead(cursor: SyncCursor, head: i64) -> bool {
+    revision(cursor.lifecycle_revision) > head || revision(cursor.field_revision) > revision(cursor.lifecycle_revision)
 }
 
-fn cursor_is_ahead(cursor: SyncCursor, heads: PullHeads) -> bool {
-    revision(cursor.reading_revision) > heads.reading || revision(cursor.state_revision) > heads.state
+fn corrupt_stored_state(revision: i64, reason: &str) -> SyncError {
+    internal(format!("corrupt stored state at revision {revision}: {reason}"))
 }
 
-fn protocol_revision(value: i64) -> Result<Option<LibraryRevision>, FetchChangesError> {
+fn protocol_revision(value: i64) -> Result<Option<LibraryRevision>, SyncError> {
     if value == 0 {
         Ok(None)
     } else {
-        LibraryRevision::new(u64::try_from(value).map_err(|_| FetchChangesError::CorruptStoredEvent { revision: value, reason: "negative channel revision" })?)
+        LibraryRevision::new(u64::try_from(value).map_err(|_| corrupt_stored_state(value, "negative channel revision"))?)
             .map(Some)
-            .map_err(|_| FetchChangesError::CorruptStoredEvent { revision: value, reason: "invalid channel revision" })
+            .map_err(|_| corrupt_stored_state(value, "invalid channel revision"))
     }
 }
 
-fn head_cursor(heads: PullHeads) -> Result<SyncCursor, FetchChangesError> {
-    Ok(SyncCursor { state_revision: protocol_revision(heads.state)?, reading_revision: protocol_revision(heads.reading)? })
-}
-
-async fn fetch_projected_page<'e, E: sqlx::Executor<'e, Database = Postgres>>(executor: E, statement: &str, library: &LibraryId, since: SyncCursor, heads: PullHeads) -> Result<FetchChangesPage, FetchChangesError> {
-    let rows =
-        sqlx::query(statement).bind(library.to_string()).bind(revision(since.state_revision)).bind(revision(since.reading_revision)).bind(heads.state).bind(heads.reading).bind((MAX_PULL_CHANGES + 1) as i64).fetch_all(executor).await?;
-    let mut changes = Vec::with_capacity(rows.len());
-    for row in rows {
-        let raw: i64 = row.try_get("server_seq")?;
-        let corrupt = |reason| FetchChangesError::CorruptStoredEvent { revision: raw, reason };
-        let changed_at = millis(row.try_get::<i64, _>("changed_at")?).map_err(|_| corrupt("invalid timestamp"))?;
-        let replica_id = ReplicaId::parse_str(&row.try_get::<String, _>("replica_id")?).map_err(|_| corrupt("invalid replica identity"))?;
-        let replica_seq = ReplicaSeq::new(u64::try_from(row.try_get::<i64, _>("replica_seq")?).map_err(|_| corrupt("negative replica sequence"))?).map_err(|_| corrupt("invalid replica sequence"))?;
-        let revision = LibraryRevision::new(u64::try_from(raw).map_err(|_| corrupt("negative library revision"))?).map_err(|_| corrupt("invalid library revision"))?;
-        let mutation_id = MutationId::parse(&row.try_get::<String, _>("event_id")?).map_err(|_| corrupt("invalid mutation identity"))?;
-        let present: Option<bool> = row.try_get("present")?;
-        let content_hash: Option<String> = row.try_get("content_hash")?;
-        let blob_reference = match (present, content_hash) {
-            (Some(present), content_hash) => Some(sync_common::DeclaredBlobReference { present, content_hash: content_hash.map(|hash| ContentHash::new(&hash)) }),
-            (None, None) => None,
-            (None, Some(_)) => return Err(corrupt("hash declaration without presence")),
-        };
-        let mutation = WireMutation {
-            mutation_id,
+fn decode_change(row: &PgRow) -> Result<StateDelivery, SyncError> {
+    let raw: i64 = row.try_get("server_seq")?;
+    let corrupt = |reason| corrupt_stored_state(raw, reason);
+    let changed_at = millis(row.try_get::<i64, _>("changed_at")?).map_err(|_| corrupt("invalid timestamp"))?;
+    let replica_id = ReplicaId::parse_str(&row.try_get::<String, _>("replica_id")?).map_err(|_| corrupt("invalid replica identity"))?;
+    let replica_seq = ReplicaSeq::new(u64::try_from(row.try_get::<i64, _>("replica_seq")?).map_err(|_| corrupt("negative replica sequence"))?).map_err(|_| corrupt("invalid replica sequence"))?;
+    let revision = LibraryRevision::new(u64::try_from(raw).map_err(|_| corrupt("negative library revision"))?).map_err(|_| corrupt("invalid library revision"))?;
+    let book = row.try_get::<Option<Vec<u8>>, _>("content_hash")?.map(|hash| BookId::try_from(hash.as_slice()).map_err(|_| corrupt("invalid book hash"))).transpose()?;
+    let conflict_rank = u8::try_from(row.try_get::<i16, _>("version_rank")?).ok().and_then(|rank| ConflictRank::try_from(rank).ok()).ok_or_else(|| corrupt("invalid conflict rank"))?;
+    let version = VersionKey::new(changed_at, conflict_rank, replica_id, replica_seq);
+    let value = sync_common::OpaqueStateEntry {
+        address: StateAddress {
             kind: row.try_get("kind")?,
-            entity_key: row.try_get("entity_key")?,
+            entity_key: StateKey::from_storage(&row.try_get::<String, _>("kind")?, &row.try_get::<Vec<u8>, _>("entity_key")?).map_err(|_| corrupt("invalid register key"))?,
             entity_subkey: row.try_get("entity_subkey")?,
-            value: row.try_get("value")?,
-            conflict_rank: u8::try_from(row.try_get::<i16, _>("version_rank")?).map_err(|_| corrupt("invalid conflict rank"))?,
-            blob_reference,
-            changed_at,
-            replica_seq,
-        };
-        changes.push(ServerMutation { mutation, replica_id, revision });
+        },
+        bytes: row.try_get("value")?,
+        book,
+    };
+    Ok(StateDelivery { state: sync_common::Versioned { value, version }, revision })
+}
+
+/// Delivers every lifecycle after the lifecycle cursor before any field, and
+/// fields only at or below the lifecycle cursor, so a replica always holds a
+/// field's book before the field. Callers read `head` and both pages from one
+/// consistent view: under the library lock, or in one snapshot.
+fn append_page_row(changes: &mut Vec<StateDelivery>, bytes_left: &mut usize, row: &PgRow) -> Result<bool, SyncError> {
+    let bytes: i64 = row.try_get("row_bytes")?;
+    let bytes = usize::try_from(bytes).map_err(|_| corrupt_stored_state(row.get("server_seq"), "invalid state byte length"))?;
+    if !changes.is_empty() && bytes > *bytes_left {
+        return Ok(false);
     }
-    let has_more = changes.len() > MAX_PULL_CHANGES;
-    changes.truncate(MAX_PULL_CHANGES);
+    changes.push(decode_change(row)?);
+    *bytes_left = bytes_left.saturating_sub(bytes);
+    Ok(true)
+}
+
+// Every candidate charges at least the shared per-delivery allowance. This
+// bounds SQL work by the byte budget, with lookahead to detect another page;
+// it never cuts off rows that could fit in that budget.
+fn pull_candidate_row_limit(bytes_left: usize) -> i64 {
+    (bytes_left / STATE_DELIVERY_OVERHEAD_BYTES + 2) as i64
+}
+
+async fn fetch_page(connection: &mut PgConnection, library: &LibraryId, since: SyncCursor, head: i64, generation: SyncGeneration) -> Result<FetchChangesPage, SyncError> {
+    let mut changes = Vec::new();
+    let mut bytes_left = MAX_PULL_BATCH_BYTES;
     let mut next_cursor = since;
-    for change in &changes {
-        if change.mutation.kind == sync_common::mutation_kind::READING_POSITION {
-            next_cursor.reading_revision = Some(change.revision);
-        } else {
-            next_cursor.state_revision = Some(change.revision);
+    next_cursor.generation = Some(generation);
+    let lifecycle_since = revision(since.lifecycle_revision);
+    if lifecycle_since < head {
+        let rows = sqlx::query(FETCH_LIFECYCLE_PAGE_SQL)
+            .bind(library.to_string())
+            .bind(lifecycle_since)
+            .bind(head)
+            .bind(pull_candidate_row_limit(bytes_left))
+            .bind(bytes_left as i64)
+            .bind(true)
+            .bind(STATE_DELIVERY_OVERHEAD_BYTES as i64)
+            .fetch_all(&mut *connection)
+            .await?;
+        for row in &rows {
+            if !append_page_row(&mut changes, &mut bytes_left, row)? {
+                next_cursor.lifecycle_revision = changes.last().map(|change| change.revision);
+                return Ok(FetchChangesPage { changes, next_cursor, has_more: true });
+            }
+            next_cursor.lifecycle_revision = changes.last().map(|change| change.revision);
         }
     }
-    if !has_more {
-        next_cursor = head_cursor(heads)?;
+    next_cursor.lifecycle_revision = protocol_revision(head)?;
+    let field_since = revision(since.field_revision);
+    if field_since < head {
+        let rows = sqlx::query(FETCH_FIELD_PAGE_SQL)
+            .bind(library.to_string())
+            .bind(field_since)
+            .bind(head)
+            .bind(pull_candidate_row_limit(bytes_left))
+            .bind(bytes_left as i64)
+            .bind(changes.is_empty())
+            .bind(STATE_DELIVERY_OVERHEAD_BYTES as i64)
+            .fetch_all(&mut *connection)
+            .await?;
+        for row in &rows {
+            if !append_page_row(&mut changes, &mut bytes_left, row)? {
+                // A lifecycle-only non-final page ends at its actual last
+                // delivery. The next pass has a fresh byte budget for fields.
+                if let Some(last) = changes.last().filter(|row| row.state.value.address.kind == "book_lifecycle") {
+                    next_cursor.lifecycle_revision = Some(last.revision);
+                }
+                return Ok(FetchChangesPage { changes, next_cursor, has_more: true });
+            }
+            next_cursor.field_revision = changes.last().map(|change| change.revision);
+        }
     }
-    Ok(FetchChangesPage { changes, next_cursor, has_more })
+    next_cursor.field_revision = protocol_revision(head)?;
+    Ok(FetchChangesPage { changes, next_cursor, has_more: false })
 }
 
-async fn fetch_page<'e, E: sqlx::Executor<'e, Database = Postgres>>(executor: E, library: &LibraryId, since: SyncCursor, heads: PullHeads) -> Result<FetchChangesPage, FetchChangesError> {
-    fetch_projected_page(executor, FETCH_PAGE_SQL, library, since, heads).await
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PullRoute {
-    Empty,
-    ReadingOnly,
-    Full,
-}
-
-fn pull_route(since: SyncCursor, heads: PullHeads) -> PullRoute {
-    let reading_since = revision(since.reading_revision);
-    let state_since = revision(since.state_revision);
-    if heads.reading <= reading_since && heads.state <= state_since {
-        PullRoute::Empty
-    } else if heads.state <= state_since {
-        PullRoute::ReadingOnly
-    } else {
-        PullRoute::Full
+pub(super) async fn fetch_changes(pool: &PgPool, user: &str, library: &LibraryId, _replica_id: &ReplicaId, since: SyncCursor) -> Result<FetchChangesResult, SyncError> {
+    // Without the library lock, one snapshot keeps a concurrent lifecycle move
+    // from hiding a book whose field this page still delivers.
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *transaction).await?;
+    let head = sqlx::query_as::<_, (i64, SyncGeneration)>(include_str!("sql/sync/get_pull_heads.sql")).bind(library.to_string()).bind(user).fetch_optional(&mut *transaction).await?;
+    let Some((head, generation)) = head else { return Ok(FetchChangesResult::Unauthorized) };
+    if !since.belongs_to(generation) {
+        return Err(SyncError::HistoryMismatch);
     }
-}
-
-async fn fetch_reading_position_page<'e, E: sqlx::Executor<'e, Database = Postgres>>(executor: E, library: &LibraryId, since: SyncCursor, heads: PullHeads) -> Result<FetchChangesPage, FetchChangesError> {
-    fetch_projected_page(executor, FETCH_READING_POSITION_PAGE_SQL, library, since, heads).await
-}
-
-pub(super) async fn fetch_changes(pool: &PgPool, user: &str, library: &LibraryId, _replica_id: &ReplicaId, since: SyncCursor) -> Result<FetchChangesResult, FetchChangesError> {
-    let library_str = library.to_string();
-    let heads = sqlx::query_as::<_, (i64, i64)>(include_str!("sql/sync/get_pull_heads.sql")).bind(library_str).bind(user).fetch_optional(pool).await?;
-    let Some((reading_revision, other_revision)) = heads else { return Ok(FetchChangesResult::Unauthorized) };
-    let heads = PullHeads { reading: reading_revision, state: other_revision };
-    if cursor_is_ahead(since, heads) {
-        return Err(FetchChangesError::CursorAhead);
+    if cursor_is_ahead(since, head) {
+        return Err(SyncError::CursorAhead);
     }
-    let page = match pull_route(since, heads) {
-        PullRoute::Empty => FetchChangesPage { changes: Vec::new(), next_cursor: head_cursor(heads)?, has_more: false },
-        PullRoute::ReadingOnly => fetch_reading_position_page(pool, library, since, heads).await?,
-        PullRoute::Full => fetch_page(pool, library, since, heads).await?,
-    };
+    let page = fetch_page(&mut transaction, library, since, head, generation).await?;
+    transaction.commit().await?;
     Ok(FetchChangesResult::Page(page))
 }
 
-pub(super) async fn validate_owned_cursor(tx: &mut Transaction<'_, Postgres>, library: &LibraryId, since: SyncCursor) -> Result<(), FetchChangesError> {
-    let library_str = library.to_string();
-    let (reading, state) = sqlx::query_as(include_str!("sql/sync/validate_owned_cursor.sql")).bind(library_str).fetch_one(&mut **tx).await?;
-    if cursor_is_ahead(since, PullHeads { reading, state }) {
-        return Err(FetchChangesError::CursorAhead);
+pub(super) async fn validate_owned_cursor(tx: &mut Transaction<'_, Postgres>, library: &LibraryId, since: SyncCursor) -> Result<(), SyncError> {
+    let (head, generation) = sqlx::query_as::<_, (i64, SyncGeneration)>(include_str!("sql/sync/validate_owned_cursor.sql")).bind(library.to_string()).fetch_one(&mut **tx).await?;
+    if !since.belongs_to(generation) {
+        return Err(SyncError::HistoryMismatch);
+    }
+    if cursor_is_ahead(since, head) {
+        return Err(SyncError::CursorAhead);
     }
     Ok(())
 }
 
-pub(super) async fn fetch_owned_changes(tx: &mut Transaction<'_, Postgres>, library: &LibraryId, since: SyncCursor) -> Result<FetchChangesPage, FetchChangesError> {
-    let (reading, state) = sqlx::query_as(include_str!("sql/sync/validate_owned_cursor.sql")).bind(library.to_string()).fetch_one(&mut **tx).await?;
-    let heads = PullHeads { reading, state };
-    match pull_route(since, heads) {
-        PullRoute::Empty => Ok(FetchChangesPage { changes: Vec::new(), next_cursor: head_cursor(heads)?, has_more: false }),
-        PullRoute::ReadingOnly => fetch_reading_position_page(&mut **tx, library, since, heads).await,
-        PullRoute::Full => fetch_page(&mut **tx, library, since, heads).await,
-    }
-}
-
-pub(super) enum AtomicSingletonExchange {
-    Unauthorized,
-    CursorAhead,
-    Handled(FetchChangesPage),
-}
-pub(super) async fn exchange_authorized_singleton(
-    tx: &mut Transaction<'_, Postgres>, user_id: &str, library: &LibraryId, replica_id: &ReplicaId, change: &WireMutation, since: SyncCursor,
-) -> Result<AtomicSingletonExchange, FetchChangesError> {
-    if change.kind != sync_common::mutation_kind::READING_POSITION {
-        unreachable!()
-    }
-    let library_str = library.to_string();
-    let row = sqlx::query(include_str!("sql/sync/exchange_authorized_reading_position.sql"))
-        .bind(library_str)
-        .bind(user_id)
-        .bind(&change.kind)
-        .bind(&change.entity_key)
-        .bind(&change.entity_subkey)
-        .bind(&change.value)
-        .bind(change.blob_reference.as_ref().map(|reference| reference.present))
-        .bind(change.blob_reference.as_ref().and_then(|reference| reference.content_hash.as_ref()).map(|hash| hash.as_str()))
-        .bind(i64::try_from(change.changed_at).map_err(decode_err)?)
-        .bind(replica_id.to_string())
-        .bind(change.replica_seq.get() as i64)
-        .bind(change.conflict_rank as i16)
-        .bind(change.mutation_id.to_string())
-        .bind(revision(since.state_revision))
-        .bind(revision(since.reading_revision))
-        .fetch_one(&mut **tx)
-        .await?;
-    if !row.try_get::<Option<bool>, _>("authorized")?.unwrap_or(false) {
-        return Ok(AtomicSingletonExchange::Unauthorized);
-    }
-    if row.try_get::<Option<bool>, _>("cursor_ahead")?.unwrap_or(false) {
-        return Ok(AtomicSingletonExchange::CursorAhead);
-    }
-
-    let changed_revision = row.try_get::<Option<i64>, _>("server_seq")?;
-    let prior_reading = row.try_get::<Option<i64>, _>("reading_revision")?.unwrap_or(0);
-    let prior_other = row.try_get::<Option<i64>, _>("other_revision")?.unwrap_or(0);
-    // The row that now owns the cell is this mutation only when it beat the
-    // stored version. Otherwise `lww_guard` republished the stored winner under
-    // the allocated sequence, and echoing the submitted change would hand the
-    // caller its own discarded value as though the server had accepted it.
-    let applied = row.try_get::<Option<String>, _>("event_id")?.is_some_and(|event_id| event_id == change.mutation_id.to_string());
-    if applied && row.try_get::<Option<bool>, _>("caught_up")?.unwrap_or(false) {
-        let changes = if let Some(raw) = changed_revision {
-            vec![ServerMutation { mutation: change.clone(), replica_id: replica_id.clone(), revision: LibraryRevision::new(raw as u64).map_err(|_| FetchChangesError::CorruptStoredEvent { revision: raw, reason: "invalid revision" })? }]
-        } else {
-            Vec::new()
-        };
-        let heads = PullHeads { reading: changed_revision.map_or(prior_reading, |revision| std::cmp::max(prior_reading, revision)), state: prior_other };
-        return Ok(AtomicSingletonExchange::Handled(FetchChangesPage { changes, next_cursor: head_cursor(heads)?, has_more: false }));
-    }
-
-    let reading_after_write = changed_revision.map_or(prior_reading, |revision| std::cmp::max(prior_reading, revision));
-    let heads = PullHeads { reading: reading_after_write, state: prior_other };
-    let page = match pull_route(since, heads) {
-        PullRoute::Empty => FetchChangesPage { changes: Vec::new(), next_cursor: head_cursor(heads)?, has_more: false },
-        PullRoute::ReadingOnly => fetch_reading_position_page(&mut **tx, library, since, heads).await?,
-        PullRoute::Full => fetch_page(&mut **tx, library, since, heads).await?,
-    };
-    Ok(AtomicSingletonExchange::Handled(page))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{cursor_is_ahead, decode_lifecycle_reference, missing_state_cells, pull_route, storage_rejection, PullHeads, PullRoute};
-    use sync_common::{LibraryRevision, MutationId, MutationRejectionReason, ReplicaSeq, StateCell, SyncCursor, WireMutation, MAX_LWW_FUTURE_SKEW_MS};
-
-    fn cursor(state: u64, reading: u64) -> SyncCursor {
-        SyncCursor { state_revision: LibraryRevision::new(state).ok(), reading_revision: LibraryRevision::new(reading).ok() }
-    }
-
-    fn heads(state: i64, reading: i64) -> PullHeads {
-        PullHeads { state, reading }
-    }
-
-    fn reading_mutation(changed_at: u64) -> WireMutation {
-        WireMutation {
-            mutation_id: MutationId::new(),
-            kind: "reading_position".to_owned(),
-            entity_key: "1".to_owned(),
-            entity_subkey: String::new(),
-            value: vec![1, 2, 3],
-            conflict_rank: 0,
-            blob_reference: None,
-            changed_at,
-            replica_seq: ReplicaSeq::new(1).unwrap(),
-        }
-    }
-
-    #[test]
-    fn pull_routing_advances_channels_independently() {
-        assert_eq!(pull_route(cursor(10, 10), heads(10, 10)), PullRoute::Empty);
-        assert_eq!(pull_route(cursor(10, 10), heads(10, 11)), PullRoute::ReadingOnly);
-        assert_eq!(pull_route(cursor(10, 10), heads(11, 10)), PullRoute::Full);
-        assert_eq!(pull_route(cursor(10, 12), heads(11, 12)), PullRoute::Full);
-        assert_eq!(pull_route(SyncCursor::default(), heads(0, 1)), PullRoute::ReadingOnly);
-        assert_eq!(pull_route(SyncCursor::default(), heads(1, 0)), PullRoute::Full);
-        assert_eq!(pull_route(cursor(10, 22), heads(21, 22)), PullRoute::Full, "advancing reading must not consume unseen state");
-    }
-
-    #[test]
-    fn a_cursor_may_equal_but_never_exceed_the_server_head() {
-        assert!(!cursor_is_ahead(SyncCursor::default(), heads(0, 0)));
-        assert!(!cursor_is_ahead(cursor(10, 10), heads(10, 10)));
-        assert!(cursor_is_ahead(cursor(11, 10), heads(10, 10)));
-        assert!(cursor_is_ahead(cursor(10, 11), heads(10, 10)));
-    }
-
-    #[test]
-    fn server_admission_rejects_future_wall_clock() {
-        let server_now = 1_000_000;
-        assert_eq!(storage_rejection(&reading_mutation(server_now + MAX_LWW_FUTURE_SKEW_MS + 1), server_now), Some(MutationRejectionReason::TimestampTooFarFuture),);
-        assert_eq!(storage_rejection(&reading_mutation(server_now), server_now), None);
-    }
-
-    /// The declared reference is the whole of what the service knows about a
-    /// book's bytes, so a lifecycle mutation that omits it cannot be stored:
-    /// its row would leave the quota ledger unable to say what the cell holds.
-    /// Retrying cannot fix a malformed payload, so the rejection is permanent.
-    #[test]
-    fn server_admission_requires_a_lifecycle_blob_declaration() {
-        let server_now = 1_000_000;
-        let mut lifecycle = reading_mutation(server_now);
-        lifecycle.kind = sync_common::mutation_kind::BOOK_LIFECYCLE.to_owned();
-
-        assert_eq!(storage_rejection(&lifecycle, server_now), Some(MutationRejectionReason::InvalidPayload));
-        assert!(!MutationRejectionReason::InvalidPayload.is_transient(), "a client cannot make a malformed payload valid by retrying it");
-
-        lifecycle.blob_reference = Some(sync_common::DeclaredBlobReference { present: false, content_hash: None });
-        assert_eq!(storage_rejection(&lifecycle, server_now), None, "declaring that no blob is referenced is itself a complete declaration");
-
-        // Every other kind is opaque and carries no blob accounting at all.
-        assert_eq!(storage_rejection(&reading_mutation(server_now), server_now), None);
-    }
-
-    const LWW_TRIGGER_SQL: &str = include_str!("../schema/03_sync.sql");
-    const LWW_MIGRATION_SQL: &str = include_str!("../schema/migrations/15_lww_loser_republish.sql");
-
-    #[test]
-    fn postgres_winner_order_begins_with_wall_clock_time() {
-        let comparison = LWW_TRIGGER_SQL.split("IF (").nth(1).expect("LWW predicate");
-        assert!(comparison.trim_start().starts_with("NEW.changed_at,"));
-        assert!(!LWW_TRIGGER_SQL.contains("hlc_"));
-    }
-
-    /// A fresh install gets the merge guard from the v14 baseline while an
-    /// already-deployed database gets it from the migration, so the two bodies
-    /// must not drift: a server left on the older one silently discards losing
-    /// pushes and strands their author on a value nothing will ever correct.
-    #[test]
-    fn the_upgrade_path_installs_the_same_merge_guard_as_the_baseline() {
-        fn guard_body(sql: &str) -> &str {
-            let start = sql.find("FUNCTION enforce_lww_order()").expect("merge guard definition");
-            let body = &sql[start..];
-            &body[..body.find("\n$$;").expect("merge guard terminator")]
-        }
-
-        assert_eq!(guard_body(LWW_MIGRATION_SQL), guard_body(LWW_TRIGGER_SQL));
-        assert!(LWW_MIGRATION_SQL.contains("CREATE OR REPLACE FUNCTION enforce_lww_order()"), "an already-deployed database must replace its installed guard");
-        // The runner wraps every migration in one transaction and takes the
-        // schema advisory lock itself.
-        assert!(!LWW_MIGRATION_SQL.contains("BEGIN;") && !LWW_MIGRATION_SQL.contains("COMMIT;"), "a migration must not manage its own transaction");
-    }
-
-    #[tokio::test]
-    #[ignore = "requires SYNC_E2E_DATABASE_URL"]
-    async fn inventory_returns_only_state_cells_absent_from_both_server_tables() {
-        let Some(pool) = crate::test_support::isolated_pool("state_inventory", 2).await else { return };
-        let user_id = uuid::Uuid::new_v4().to_string();
-        let library_id = sync_common::LibraryId::new_v4();
-        sqlx::query("INSERT INTO users(id,email) VALUES($1,$2)").bind(&user_id).bind(format!("{user_id}@example.com")).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO libraries(id,user_id,name) VALUES($1,$2,'Books')").bind(library_id.to_string()).bind(&user_id).execute(&pool).await.unwrap();
-        for (table, kind, key) in [("sync_state", "book_lifecycle", "book"), ("sync_reading_state", "reading_position", "reading")] {
-            let statement = format!("INSERT INTO {table}(library_id,kind,entity_key,value,changed_at,replica_id,replica_seq,version_rank,event_id) VALUES($1,$2,$3,''::bytea,1,$4,1,0,$5)");
-            sqlx::query(&statement).bind(library_id.to_string()).bind(kind).bind(key).bind(uuid::Uuid::new_v4().to_string()).bind(uuid::Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
-        }
-        let cells = vec![
-            StateCell { kind: "book_lifecycle".into(), entity_key: "book".into(), entity_subkey: String::new() },
-            StateCell { kind: "reading_position".into(), entity_key: "reading".into(), entity_subkey: String::new() },
-            StateCell { kind: "placement".into(), entity_key: "book".into(), entity_subkey: "shelf".into() },
-        ];
-
-        assert_eq!(missing_state_cells(&pool, &library_id, &cells).await.unwrap(), vec![cells[2].clone()]);
-    }
-
-    #[tokio::test]
-    #[ignore = "requires SYNC_E2E_DATABASE_URL"]
-    async fn malformed_lifecycle_reference_metadata_is_not_defaulted() {
-        let Some(pool) = crate::test_support::isolated_pool("lifecycle_decode", 2).await else { return };
-        let row = sqlx::query(
-            "SELECT TRUE AS present, NULL::text AS content_hash,
-                    'not-a-timestamp'::text AS changed_at, 0::smallint AS version_rank,
-                    'replica'::text AS replica_id, 1::bigint AS replica_seq,
-                    'event'::text AS event_id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        assert!(matches!(decode_lifecycle_reference(row), Err(sqlx::Error::Decode(_))), "invalid persisted winner metadata must abort accounting instead of becoming a default value");
-    }
-
-    /// An undeclared presence is not corruption, and the two must not share a
-    /// failure mode: a row written before the declaration was mandatory has
-    /// `present = NULL`, and refusing to decode it makes that one cell answer
-    /// every later exchange for its library with an internal error forever.
-    #[tokio::test]
-    #[ignore = "requires SYNC_E2E_DATABASE_URL"]
-    async fn an_undeclared_lifecycle_presence_decodes_as_holding_no_reference() {
-        let Some(pool) = crate::test_support::isolated_pool("lifecycle_null_present", 2).await else { return };
-        let row = sqlx::query(
-            "SELECT NULL::boolean AS present, NULL::text AS content_hash,
-                    1::bigint AS changed_at, 0::smallint AS version_rank,
-                    'replica'::text AS replica_id, 1::bigint AS replica_seq,
-                    'event'::text AS event_id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        let decoded = decode_lifecycle_reference(row).expect("an absent declaration must decode");
-        assert_eq!(decoded.present, None, "absent stays absent rather than becoming a default `false`");
-    }
+pub(super) async fn fetch_owned_changes(tx: &mut Transaction<'_, Postgres>, library: &LibraryId, since: SyncCursor) -> Result<FetchChangesPage, SyncError> {
+    let (head, generation) = sqlx::query_as::<_, (i64, SyncGeneration)>(include_str!("sql/sync/read_owned_head.sql")).bind(library.to_string()).fetch_one(&mut **tx).await?;
+    fetch_page(tx, library, since, head, generation).await
 }

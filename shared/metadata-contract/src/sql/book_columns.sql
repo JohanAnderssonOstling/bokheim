@@ -1,0 +1,6 @@
+ row_id INTEGER PRIMARY KEY,
+ content_hash BLOB NOT NULL UNIQUE CHECK(length(content_hash)=32),
+ title TEXT,subtitle TEXT,author TEXT NOT NULL DEFAULT '',
+ search_title TEXT NOT NULL DEFAULT '',search_author TEXT NOT NULL DEFAULT '',
+ format INTEGER,size_bytes INTEGER CHECK(size_bytes>0),duration_ms INTEGER CHECK(duration_ms>=0),
+ year INTEGER,

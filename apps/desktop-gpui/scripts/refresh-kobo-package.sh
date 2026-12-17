@@ -1,7 +1,6 @@
 #!/bin/sh
-# Rebuild the committed Kobo package. The ARMv7 musl cross toolchain is only
-# available from musl.cc, a single volunteer-run host that is regularly
-# unreachable, so the package is cross-compiled here and committed to the
+# Rebuild the committed Kobo package with ARM PDFium and its bundled glibc
+# runtime. The package is cross-compiled here and committed to the
 # repository instead of being built or downloaded by CI. The installer
 # workflow embeds whatever this script last committed, so run it whenever the
 # Kobo application changes.
@@ -11,14 +10,15 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)
-COMMITTED="$REPO_ROOT/apps/kobo-installer/package/Bokheim-Kobo-Libra2-armv7.tar.gz"
+COMMITTED="$REPO_ROOT/apps/kobo-installer/package/Bokheim-Kobo-armv7.tar.gz"
 
 cd "$REPO_ROOT"
 
-KOBO_CPU_PROFILE=${KOBO_CPU_PROFILE:-libra2}
+KOBO_CPU_PROFILE=generic
 export KOBO_CPU_PROFILE
 ARCHIVE=$("$SCRIPT_DIR/package-kobo.sh")
 test -s "$ARCHIVE"
+python3 "$SCRIPT_DIR/verify-kobo-package.py" "$ARCHIVE" --multi-device
 
 # A package missing the launcher or holding a host-architecture binary bricks
 # nothing, but it wastes a release and a device round trip to discover, and
@@ -26,9 +26,13 @@ test -s "$ARCHIVE"
 listing=$(tar -tzf "$ARCHIVE")
 for required in \
     ./.adds/bokheim/desktop-gpui-kobo \
+    ./.adds/bokheim/taxonomy.sqlite3 \
     ./.adds/bokheim/fbink \
     ./.adds/bokheim/run.sh \
     ./.adds/bokheim/run-monitored.sh \
+    ./.adds/bokheim/pdfium/libpdfium.so \
+    ./.adds/bokheim/runtime/ld-linux-armhf.so.3 \
+    ./.adds/bokheim/runtime/libc.so.6 \
     ./.adds/nm/desktop-gpui-kobo; do
     printf '%s\n' "$listing" | grep -Fxq "$required" || {
         printf 'The package is missing %s\n' "$required" >&2
@@ -49,5 +53,5 @@ cp "$ARCHIVE" "$COMMITTED"
 
 printf 'Updated %s\n' "$COMMITTED"
 printf 'Commit it so the installer workflow embeds this build:\n'
-printf '  git add %s\n' "apps/kobo-installer/package/Bokheim-Kobo-Libra2-armv7.tar.gz"
+printf '  git add %s\n' "apps/kobo-installer/package/Bokheim-Kobo-armv7.tar.gz"
 printf '  git commit -m "Refresh the committed Kobo package"\n'
